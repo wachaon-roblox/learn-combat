@@ -1,15 +1,18 @@
 --!strict
 -- 左クリック: 3連撃コンボ（右クリックが押されていない場合）
--- 右クリック押下中 + 左クリック: 前蹴り（FrontKick・ガード崩し）
+-- 1撃目後、2発目に右クリック押下中 + 左クリック: Mma Kick_R6_Custom 派生（2連撃で終了・ガード崩し）
+-- ニュートラル時（または2撃目後）に右クリック押下中 + 左クリック: 前蹴り（FrontKick・ガード崩し）
 -- 右クリック長押し: 盾ガード（剣撃防御・微量ガードバック・ガード側有利フレーム・移動速度半分）
 -- 被弾/弾かれ時: やられモーション（大・中・小）再生・硬直制御・ヒット演出表示
 -- ※ ダメージ（30）・ガード設定・当たり判定・アニメーションID・前進設定は ReplicatedStorage.CombatConfig の冒頭で変更できます
 
+local ContentProvider = game:GetService("ContentProvider")
 local Debris = game:GetService("Debris")
 local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local SoundService = game:GetService("SoundService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 
@@ -23,6 +26,7 @@ type CharacterTrackBundle = {
 	character: Model,
 	slashTracks: { [number]: AnimationTrack },
 	kickTrack: AnimationTrack?,
+	mmaKickTrack: AnimationTrack?,
 	guardTrack: AnimationTrack?,
 	hitReactTracks: { [string]: AnimationTrack },
 	activeAttackTrack: AnimationTrack?,
@@ -78,7 +82,7 @@ local localFinishCooldownUntil = 0
 local localStunnedUntil = 0
 local localGuardStunnedUntil = 0
 local isLocalKicking = false
-local queuedNextAttack: ("Slash" | "Kick")? = nil
+local queuedNextAttack: ("Slash" | "Kick" | "MmaKick")? = nil
 
 local function isRightClickHeld(): boolean
 	return isRightMouseDown or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
@@ -134,6 +138,7 @@ local function loadLocalCharacterTracks(character: Model)
 	end
 
 	local kickTrack = loadTrack(animator, CombatConfig.KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local mmaKickTrack = loadTrack(animator, CombatConfig.MMA_KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local guardTrack = loadTrack(animator, CombatConfig.GUARD_ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 
 	local hitReactTracks: { [string]: AnimationTrack } = {}
@@ -155,6 +160,7 @@ local function loadLocalCharacterTracks(character: Model)
 		character = character,
 		slashTracks = slashTracks,
 		kickTrack = kickTrack,
+		mmaKickTrack = mmaKickTrack,
 		guardTrack = guardTrack,
 		hitReactTracks = hitReactTracks,
 		activeAttackTrack = nil,
@@ -210,9 +216,15 @@ local function setLocalGuardState(wantGuard: boolean, suppressServerNotify: bool
 	end
 	isLocalGuarding = wantGuard
 	if wantGuard then
+		-- 1撃目直後のコンボ受付中は右クリック→左クリックの MmaKick 派生を成立させるため comboStep=1 を維持する
+		if not (localComboStep == 1 and os.clock() <= localComboResetAt) then
+			localComboStep = 0
+			localComboResetAt = 0
+		end
+		queuedNextAttack = nil
+	elseif not suppressServerNotify then
 		localComboStep = 0
 		localComboResetAt = 0
-		queuedNextAttack = nil
 	end
 
 	syncGuardAnimation(wantGuard)
@@ -327,6 +339,119 @@ local function stopActiveLunge(keepMovementLocked: boolean?)
 	end
 end
 
+-- 前進開始時に正面付近の生存ターゲットを探索し、軽い追尾方向を返す
+local function findSoftMagnetDirection(character: Model, rootPart: BasePart, baseDirXZ: Vector3): Vector3
+	local contactCfg = CombatConfig.LUNGE_CONTACT_SETTINGS
+	if not contactCfg.ENABLE_SOFT_MAGNET then
+		return baseDirXZ
+	end
+
+	local myPos = rootPart.Position
+	local bestDir: Vector3? = nil
+	local bestScore = math.huge
+
+	for _, child in workspace:GetChildren() do
+		if child == character or not child:IsA("Model") then
+			continue
+		end
+		local hum = child:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then
+			continue
+		end
+		local targetRoot = child:FindFirstChild("HumanoidRootPart") or child.PrimaryPart
+		if not targetRoot or not targetRoot:IsA("BasePart") then
+			continue
+		end
+		if math.abs(targetRoot.Position.Y - myPos.Y) > 6 then
+			continue
+		end
+
+		local toTarget = Vector3.new(targetRoot.Position.X - myPos.X, 0, targetRoot.Position.Z - myPos.Z)
+		local dist = toTarget.Magnitude
+		if dist <= 0.25 or dist > contactCfg.MAGNET_RANGE then
+			continue
+		end
+
+		local unitToTarget = toTarget / dist
+		local dot = unitToTarget:Dot(baseDirXZ)
+		if dot < contactCfg.MAGNET_CONE_DOT then
+			continue
+		end
+
+		-- 正面寄りかつ近い相手を優先
+		local score = dist * (1.4 - 0.4 * dot)
+		if score < bestScore then
+			bestScore = score
+			bestDir = unitToTarget
+		end
+	end
+
+	return bestDir or baseDirXZ
+end
+
+-- 前進フレームごとに前方の敵との距離を確認し、通り抜けを防ぐよう前進距離をクランプする
+local function clampLungeStepForTargets(character: Model, rootPart: BasePart, dirXZ: Vector3, desiredStep: number): number
+	local contactCfg = CombatConfig.LUNGE_CONTACT_SETTINGS
+	if not contactCfg.ENABLE_TARGET_STOPPER or desiredStep <= 0 then
+		return desiredStep
+	end
+
+	local stopDist = contactCfg.STOP_DISTANCE
+	local stopDistSq = stopDist * stopDist
+	local coneDot = contactCfg.STOP_CONE_DOT
+	local myPos = rootPart.Position
+	local allowedStep = desiredStep
+
+	for _, child in workspace:GetChildren() do
+		if child == character or not child:IsA("Model") then
+			continue
+		end
+		local hum = child:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then
+			continue
+		end
+		local targetRoot = child:FindFirstChild("HumanoidRootPart") or child.PrimaryPart
+		if not targetRoot or not targetRoot:IsA("BasePart") then
+			continue
+		end
+		if math.abs(targetRoot.Position.Y - myPos.Y) > 6 then
+			continue
+		end
+
+		local toTarget = Vector3.new(targetRoot.Position.X - myPos.X, 0, targetRoot.Position.Z - myPos.Z)
+		local dist = toTarget.Magnitude
+		if dist <= 1e-4 then
+			return 0
+		end
+		if dist > stopDist + allowedStep + 1.0 then
+			continue
+		end
+
+		local dot = (toTarget / dist):Dot(dirXZ)
+		if dot < coneDot then
+			continue
+		end
+
+		if dist <= stopDist then
+			return 0
+		end
+
+		local along = toTarget:Dot(dirXZ)
+		local perpSq = math.max(0, dist * dist - along * along)
+		if perpSq < stopDistSq then
+			local maxStep = math.max(0, along - math.sqrt(stopDistSq - perpSq))
+			if maxStep < allowedStep then
+				allowedStep = maxStep
+				if allowedStep <= 0 then
+					return 0
+				end
+			end
+		end
+	end
+
+	return allowedStep
+end
+
 local function startLocalLunge(character: Model, params: LungeParams, startTime: number)
 	local prevJumpEnabled: boolean? = nil
 	if activeLunge and activeLunge.character == character then
@@ -347,6 +472,7 @@ local function startLocalLunge(character: Model, params: LungeParams, startTime:
 	else
 		dirXZ = Vector3.new(0, 0, -1)
 	end
+	dirXZ = findSoftMagnetDirection(character, rootPart, dirXZ)
 
 	local jumpWasEnabled = if prevJumpEnabled ~= nil
 		then prevJumpEnabled
@@ -425,7 +551,8 @@ local function updateActiveLunge(now: number, dt: number)
 			local remaining = 1 - lunge.prevProgress
 			lunge.prevProgress = 1
 			local safeDt = math.max(dt, 1 / 240)
-			local speedThisFrame = (lunge.totalDistance * remaining) / safeDt
+			local stepDist = clampLungeStepForTargets(lunge.character, lunge.rootPart, lunge.directionXZ, lunge.totalDistance * remaining)
+			local speedThisFrame = stepDist / safeDt
 			local velocityXZ = lunge.directionXZ * speedThisFrame
 			lunge.linearVelocity.PlaneVelocity = Vector2.new(velocityXZ.X, velocityXZ.Z)
 		else
@@ -440,9 +567,66 @@ local function updateActiveLunge(now: number, dt: number)
 	lunge.prevProgress = easedProgress
 
 	local safeDt = math.max(dt, 1 / 240)
-	local speedThisFrame = (lunge.totalDistance * deltaProgress) / safeDt
+	local stepDist = clampLungeStepForTargets(lunge.character, lunge.rootPart, lunge.directionXZ, lunge.totalDistance * deltaProgress)
+	local speedThisFrame = stepDist / safeDt
 	local velocityXZ = lunge.directionXZ * speedThisFrame
 	lunge.linearVelocity.PlaneVelocity = Vector2.new(velocityXZ.X, velocityXZ.Z)
+end
+
+-- 戦闘効果音の事前プリロード（初回ヒット時の遅延を防ぐ）
+task.spawn(function()
+	local preloadList: { Instance } = {}
+	for _, sfxCfg in CombatConfig.SOUND_SETTINGS do
+		if sfxCfg.SOUND_ID ~= "" then
+			local tempSound = Instance.new("Sound")
+			tempSound.SoundId = sfxCfg.SOUND_ID
+			table.insert(preloadList, tempSound)
+		end
+	end
+	if #preloadList > 0 then
+		pcall(function()
+			ContentProvider:PreloadAsync(preloadList)
+		end)
+		for _, tempSound in preloadList do
+			tempSound:Destroy()
+		end
+	end
+end)
+
+-- 3D空間（対象キャラクター位置）またはSoundService上で戦闘効果音を再生する
+local function playCombatSound(soundKey: string, targetModel: Model?, pitchOffset: number?)
+	local sfxCfg = CombatConfig.SOUND_SETTINGS[soundKey]
+	if not sfxCfg or sfxCfg.SOUND_ID == "" or sfxCfg.VOLUME <= 0 then
+		return
+	end
+
+	local parentInst: Instance = SoundService
+	if targetModel and targetModel.Parent then
+		local anchor = targetModel:FindFirstChild("HumanoidRootPart")
+			or targetModel:FindFirstChild("Torso")
+			or targetModel.PrimaryPart
+		if anchor and anchor:IsA("BasePart") then
+			parentInst = anchor
+		end
+	end
+
+	local sound = Instance.new("Sound")
+	sound.Name = "CombatSFX_" .. soundKey
+	sound.SoundId = sfxCfg.SOUND_ID
+	sound.Volume = sfxCfg.VOLUME
+	sound.RollOffMinDistance = 10
+	sound.RollOffMaxDistance = 75
+	local jitter = (math.random() * 2 - 1) * sfxCfg.PITCH_VARIATION
+	sound.PlaybackSpeed = math.max(0.25, sfxCfg.PLAYBACK_SPEED + (pitchOffset or 0) + jitter)
+	sound.Parent = parentInst
+	sound:Play()
+
+	sound.Ended:Connect(function()
+		if sound.Parent then
+			sound:Destroy()
+		end
+	end)
+	Debris:AddItem(sound, 4)
 end
 
 -- ヒット／ガード／弾かれ時の視覚演出
@@ -501,13 +685,20 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 		label.TextColor3 = Color3.fromRGB(255, 200, 70)
 		label.TextSize = 25
 	else
-		local sizeTag = if reactionKey == "Large" then "!!" elseif reactionKey == "Medium" then "!" else ""
+		local sizeTag = if reactionKey == "FaceCrumple" or reactionKey == "Large"
+			then "!!"
+			elseif reactionKey == "Medium" then "!"
+			else ""
 		label.Text = string.format("-%d%s", damage, sizeTag)
-		label.TextColor3 = if reactionKey == "Large"
-			then Color3.fromRGB(255, 95, 75)
+		label.TextColor3 = if reactionKey == "FaceCrumple"
+			then Color3.fromRGB(255, 115, 55)
+			elseif reactionKey == "Large" then Color3.fromRGB(255, 95, 75)
 			elseif reactionKey == "Medium" then Color3.fromRGB(255, 165, 85)
 			else Color3.fromRGB(255, 240, 220)
-		label.TextSize = if reactionKey == "Large" then 26 elseif reactionKey == "Medium" then 22 else 20
+		label.TextSize = if reactionKey == "FaceCrumple" or reactionKey == "Large"
+			then 26
+			elseif reactionKey == "Medium" then 22
+			else 20
 	end
 	label.Parent = billboard
 
@@ -599,6 +790,7 @@ local function executeLocalComboStep(step: number, now: number)
 		step = step,
 		startTime = now,
 	}
+	playCombatSound("SwordSwing", character, (step - 1) * 0.05)
 
 	startLocalLunge(character, {
 		startDelay = cfg.LUNGE_START_DELAY,
@@ -610,6 +802,15 @@ local function executeLocalComboStep(step: number, now: number)
 	}, now)
 
 	combatActionEvent:FireServer("Slash", step)
+end
+
+local function clearLocalSwordTrail(character: Model)
+	activeTrails[character] = nil
+	local swordModel = character:FindFirstChild("EquippedMedievalSword")
+	local trail = swordModel and swordModel:FindFirstChild("SlashTrail", true)
+	if trail and trail:IsA("Trail") then
+		trail.Enabled = false
+	end
 end
 
 local function executeLocalFrontKick(now: number)
@@ -628,6 +829,7 @@ local function executeLocalFrontKick(now: number)
 	if isLocalGuarding then
 		setLocalGuardState(false, true)
 	end
+	clearLocalSwordTrail(character)
 
 	isLocalKicking = true
 	localComboStep = 0
@@ -661,6 +863,60 @@ local function executeLocalFrontKick(now: number)
 	combatActionEvent:FireServer("Kick")
 end
 
+local function executeLocalMmaKick(now: number)
+	local character = localPlayer.Character
+	if not character then
+		return
+	end
+
+	if not localBundle or localBundle.character ~= character then
+		loadLocalCharacterTracks(character)
+	end
+
+	local mmaCfg = CombatConfig.MMA_KICK_ATTACK
+	local speed = if mmaCfg.PLAYBACK_SPEED > 0 then mmaCfg.PLAYBACK_SPEED else 1
+	local duration = CombatConfig.getMmaKickDuration()
+	local moveLockDuration = CombatConfig.getMmaKickMoveLockDuration()
+
+	if isLocalGuarding then
+		setLocalGuardState(false, true)
+	end
+	clearLocalSwordTrail(character)
+
+	-- 2発目派生フィニッシュ：2連撃でコンボ終了
+	isLocalKicking = true
+	localComboStep = 0
+	localComboResetAt = 0
+	localAttackStartTime = now
+	localAttackEndTime = now + duration
+	localCanChainAt = now + moveLockDuration
+	localFinishCooldownUntil = now + moveLockDuration + mmaCfg.COOLDOWN
+	queuedNextAttack = nil
+
+	local bundle = localBundle
+	if bundle then
+		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
+			bundle.activeAttackTrack:Stop(mmaCfg.FADE_TIME)
+		end
+		if bundle.mmaKickTrack then
+			bundle.mmaKickTrack:Play(mmaCfg.FADE_TIME, 1, speed)
+			bundle.mmaKickTrack:AdjustSpeed(speed)
+			bundle.activeAttackTrack = bundle.mmaKickTrack
+		end
+	end
+
+	startLocalLunge(character, {
+		startDelay = mmaCfg.LUNGE_START_DELAY / speed,
+		lungeDuration = CombatConfig.getMmaKickLungeDuration(),
+		lockDuration = moveLockDuration,
+		totalDistance = mmaCfg.LUNGE_DISTANCE,
+		easingStyle = mmaCfg.LUNGE_EASING_STYLE,
+		easingDirection = mmaCfg.LUNGE_EASING_DIRECTION,
+	}, now)
+
+	combatActionEvent:FireServer("MmaKick")
+end
+
 local function handleLocalAttackInput()
 	if not canUseCombatInput() then
 		return
@@ -679,13 +935,18 @@ local function handleLocalAttackInput()
 			return
 		end
 		if wantKick then
+			local isMmaBranch = (localComboStep == 1)
 			if now >= localCanChainAt then
-				executeLocalFrontKick(now)
+				if isMmaBranch then
+					executeLocalMmaKick(now)
+				else
+					executeLocalFrontKick(now)
+				end
 			else
 				local curCfg = CombatConfig.getAttackConfig(localComboStep)
 				local elapsed = now - localAttackStartTime
 				if elapsed >= curCfg.DURATION * CombatConfig.COMBO_BUFFER_RATIO then
-					queuedNextAttack = "Kick"
+					queuedNextAttack = if isMmaBranch then "MmaKick" else "Kick"
 				end
 			end
 			return
@@ -706,7 +967,11 @@ local function handleLocalAttackInput()
 	end
 
 	if wantKick then
-		executeLocalFrontKick(now)
+		if localComboStep == 1 and now <= localComboResetAt then
+			executeLocalMmaKick(now)
+		else
+			executeLocalFrontKick(now)
+		end
 		return
 	end
 
@@ -741,7 +1006,7 @@ end)
 UserInputService.InputEnded:Connect(function(input: InputObject)
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then
 		isRightMouseDown = false
-		if queuedNextAttack == "Kick" then
+		if queuedNextAttack == "Kick" or queuedNextAttack == "MmaKick" then
 			queuedNextAttack = nil
 		end
 		setLocalGuardState(false)
@@ -763,11 +1028,13 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		if not character then
 			return
 		end
+		local step = if typeof(arg2) == "number" then arg2 else 1
 		activeTrails[character] = {
 			character = character,
-			step = if typeof(arg2) == "number" then arg2 else 1,
+			step = step,
 			startTime = os.clock(),
 		}
+		playCombatSound("SwordSwing", character, (step - 1) * 0.05)
 	elseif action == "HitReact" or action == "AttackRecoil" then
 		-- 被弾 または 盾に弾かれたとき: 攻撃・前進・ガードを即座に中断して硬直＋モーション＋押し戻し
 		local reactionKey = if typeof(arg1) == "string" then arg1 else "Small"
@@ -829,7 +1096,18 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			local damage = if typeof(arg2) == "number" then arg2 else 0
 			local reactionKey = if typeof(arg3) == "string" then arg3 else "Small"
 			local hitKind = if typeof(arg4) == "string" then arg4 else "Hit"
+			local attackKind = if typeof(arg5) == "string" then arg5 else "Slash"
 			playHitVisualEffect(arg1, damage, reactionKey, hitKind)
+
+			if hitKind == "Blocked" then
+				playCombatSound("GuardBlock", arg1)
+			elseif hitKind == "Hit" or hitKind == "GuardBreak" then
+				if attackKind == "Kick" then
+					playCombatSound("KickHit", arg1)
+				else
+					playCombatSound("SwordHit", arg1)
+				end
+			end
 		end
 	end
 end)
@@ -878,7 +1156,9 @@ RunService.Stepped:Connect(function(_, dt: number)
 	end
 
 	if queuedNextAttack and now >= localCanChainAt and canUseCombatInput() then
-		if queuedNextAttack == "Kick" or isRightClickHeld() then
+		if queuedNextAttack == "MmaKick" or (isRightClickHeld() and localComboStep == 1) then
+			executeLocalMmaKick(now)
+		elseif queuedNextAttack == "Kick" or isRightClickHeld() then
 			executeLocalFrontKick(now)
 		elseif not isLocalGuarding and localComboStep > 0 and localComboStep < CombatConfig.MAX_COMBO_STEP then
 			executeLocalComboStep(localComboStep + 1, now)

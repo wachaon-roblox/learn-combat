@@ -4,8 +4,12 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
+local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
+
 -- ログイン前は自動でキャラクターをスポーンさせない
 Players.CharacterAutoLoads = false
+-- 練習用のため死亡後2秒（CombatConfig.RESPAWN_DELAY）で復活させる
+Players.RespawnTime = CombatConfig.RESPAWN_DELAY
 
 local function getOrCreateRemotesFolder(): Folder
 	local existing = ReplicatedStorage:FindFirstChild("Remotes")
