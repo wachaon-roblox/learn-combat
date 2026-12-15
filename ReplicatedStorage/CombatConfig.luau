@@ -16,6 +16,7 @@ export type HitReactionConfig = {
 	ANIMATION_ID: string,
 	DURATION: number,
 	STUN_DURATION: number,
+	COUNTER_STUN_DURATION: number,
 	KNOCKBACK_SPEED: number,
 	KNOCKBACK_DURATION: number,
 }
@@ -197,14 +198,18 @@ local CombatConfig = {
 	},
 
 	-- ========================================
-	-- やられモーション（小・中・大）設定テーブル
+	-- やられモーション（小・中・大・崩れダウン）設定テーブル
+	-- ※ 1発目(Small) STUN 0.40s > 1→2間隔 0.33s（最速2発目が連続ヒット）
+	-- ※ 2発目(Medium) 通常 STUN 0.34s < 2→3間隔 0.41〜0.53s（3発目ガード可）
+	-- ※ 2発目(Medium) カウンター STUN 0.62s > 2→3間隔 0.53s（3発目が連続ヒット）
 	-- ========================================
 	HIT_REACTIONS = {
 		Small = {
 			NAME = "HitReact_Small",
 			ANIMATION_ID = "rbxassetid://130184290550544",
-			DURATION = 0.30, -- モーション長さ [秒]
-			STUN_DURATION = 0.22, -- 被弾時の硬直時間 [秒]
+			DURATION = 0.30, -- 元モーション長さ [秒]
+			STUN_DURATION = 0.40, -- 通常被弾時の硬直時間 [秒]（最速2発目が連続ヒット）
+			COUNTER_STUN_DURATION = 0.58, -- カウンターヒット時の延長硬直時間 [秒]
 			KNOCKBACK_SPEED = 20, -- 押し戻し速度 [studs/sec]（1撃目前進4.0の80% = 約3.2スタッド）
 			KNOCKBACK_DURATION = 0.16, -- 押し戻し時間 [秒]
 		},
@@ -212,7 +217,8 @@ local CombatConfig = {
 			NAME = "HitReact_Medium",
 			ANIMATION_ID = "rbxassetid://110066931672621",
 			DURATION = 0.46,
-			STUN_DURATION = 0.38,
+			STUN_DURATION = 0.34, -- 通常被弾時の硬直時間 [秒]（3発目にガードが間に合う）
+			COUNTER_STUN_DURATION = 0.62, -- カウンターヒット時の延長硬直時間 [秒]（3発目が連続ヒット）
 			KNOCKBACK_SPEED = 20, -- 2撃目前進4.5の80% = 約3.6スタッド
 			KNOCKBACK_DURATION = 0.18,
 		},
@@ -221,6 +227,7 @@ local CombatConfig = {
 			ANIMATION_ID = "rbxassetid://76064191171145",
 			DURATION = 0.68,
 			STUN_DURATION = 0.58,
+			COUNTER_STUN_DURATION = 0.82,
 			KNOCKBACK_SPEED = 22, -- 3撃目前進5.5の80% = 約4.4スタッド
 			KNOCKBACK_DURATION = 0.20,
 		},
@@ -230,6 +237,7 @@ local CombatConfig = {
 			ANIMATION_ID = "rbxassetid://120874821664777",
 			DURATION = 2.75, -- モーション長さ [秒]（顔面直撃→約1秒ゆっくり脱力ハング→崩れダウン→起き上がり）
 			STUN_DURATION = 2.45, -- 被弾時の硬直時間 [秒]（ハング〜ダウン中に追撃可能）
+			COUNTER_STUN_DURATION = 2.75,
 			KNOCKBACK_SPEED = 6, -- 追撃しやすいよう、その場付近で崩れる軽めの押し戻し [studs/sec]
 			KNOCKBACK_DURATION = 0.12, -- 押し戻し時間 [秒]
 		},
@@ -239,6 +247,36 @@ local CombatConfig = {
 	-- 死亡・リスポーン設定（練習用ダミー・プレイヤー共通）
 	-- ========================================
 	RESPAWN_DELAY = 2.0, -- 体力が0になって死亡してから復活するまでの時間 [秒]
+
+	-- ========================================
+	-- 戦闘 NPC（CombatNPC）AI 設定テーブル（間合い・攻撃/ガード・蹴り傾向を調整できます）
+	-- ========================================
+	NPC_AI_SETTINGS = {
+		DETECT_RANGE = 45, -- プレイヤーを検知して対面行動を始める距離 [studs]
+		WALK_SPEED = 11.5, -- 通常（15スタッド以遠）の歩行速度 [studs/sec]
+		WALK_ANIMATION_ID = "rbxassetid://180426354", -- R6 標準歩行アニメーション
+		OPEN_STRAIGHT_RANGE = 15.0, -- これより遠い間はガードせずまっすぐプレイヤーへ向かう [studs]
+		GUARD_STRAIGHT_RANGE = 10.0, -- 15〜10スタッドの間はガードしてまっすぐプレイヤーへ向かう [studs]
+		CLOSE_COMBAT_RANGE = 5.0, -- 10〜5スタッドはガード＋前後左右ランダムでじわじわ詰め、5スタッド以内で戦闘開始 [studs]
+		ENGAGE_RANGE = 5.5, -- 剣撃が届く近接戦闘間合い [studs]
+		KICK_RANGE = 5.2, -- プレイヤーが継続ガードしているときに前蹴りを打つ射程 [studs]
+		KICK_STUFF_RANGE = 6.5, -- ガード接近中にプレイヤーのキックを剣撃コンボで潰せる反応距離 [studs]
+		KICK_STUFF_CHANCE = 1 / 3, -- ガード接近中にプレイヤーがキックしてきた際、剣撃コンボで潰す確率（約3回に1回）
+		PLAYER_GUARD_KICK_DELAY_MIN = 1.4, -- プレイヤーがガードし続けていたら前蹴りを打つまでの最小時間 [秒]
+		PLAYER_GUARD_KICK_DELAY_MAX = 2.4, -- プレイヤーがガードし続けていたら前蹴りを打つまでの最大時間 [秒]
+		KICK_COOLDOWN = 2.8, -- 前蹴りを打った後の再使用クールダウン [秒]（たまに打つ頻度調整）
+		AFTER_SLASH2_GUARD_CHANCE = 0.50, -- プレイヤーの連撃を2発目まで喰らった後にガードを選ぶ確率（残り50%は2連撃）
+		AFTER_SLASH2_GUARD_DURATION = 0.90, -- 2発目被弾後にガードを選んだ場合のガード維持時間 [秒]
+		STRAFE_SWITCH_MIN = 0.55, -- 前後左右のランダム移動を切り替える最小間隔 [秒]
+		STRAFE_SWITCH_MAX = 1.15, -- 前後左右のランダム移動を切り替える最大間隔 [秒]
+		DECISION_INTERVAL_MIN = 0.85, -- 近距離で通常の剣撃を仕掛ける最小間隔 [秒]
+		DECISION_INTERVAL_MAX = 1.65, -- 近距離で通常の剣撃を仕掛ける最大間隔 [秒]
+		NEUTRAL_SLASH_CHANCE = 0.45, -- ガード接近で間合いを詰めた後に通常剣撃を仕掛ける確率（ガード維持と駆け引き）
+		COUNTER_SLASH_CHANCE = 0.75, -- プレイヤーの剣撃をガード成功した直後に反撃剣撃を出す確率
+		COMBO2_CHANCE = 0.55, -- 通常剣撃で1撃目から2撃目へ連撃する確率
+		COMBO3_CHANCE = 0.35, -- 通常剣撃で2撃目から3撃目へ連撃する確率
+		TURN_RESPONSIVENESS = 14, -- プレイヤーの方向へ向き直す補間スピード
+	},
 
 	-- ========================================
 	-- 移動速度設定

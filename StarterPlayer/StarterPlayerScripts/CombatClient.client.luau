@@ -650,6 +650,7 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 		then Color3.fromRGB(110, 195, 255)
 		elseif hitKind == "Recoil" then Color3.fromRGB(255, 220, 120)
 		elseif hitKind == "GuardBreak" then Color3.fromRGB(255, 175, 45)
+		elseif hitKind == "CounterHit" then Color3.fromRGB(255, 210, 40)
 		else Color3.fromRGB(255, 75, 75)
 	highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
 	highlight.FillTransparency = 0.45
@@ -684,6 +685,10 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 		label.Text = string.format("BREAK! -%d", damage)
 		label.TextColor3 = Color3.fromRGB(255, 200, 70)
 		label.TextSize = 25
+	elseif hitKind == "CounterHit" then
+		label.Text = string.format("COUNTER! -%d", damage)
+		label.TextColor3 = Color3.fromRGB(255, 225, 65)
+		label.TextSize = 26
 	else
 		local sizeTag = if reactionKey == "FaceCrumple" or reactionKey == "Large"
 			then "!!"
@@ -986,30 +991,45 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 	if gameProcessed then
 		return
 	end
+
+	-- 右クリック長押し状態は被弾硬直中でもサーバーへ伝えておき、硬直解除フレームで遅延なくガード復帰できるようにする
+	if input.UserInputType == Enum.UserInputType.MouseButton2 then
+		if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
+			return
+		end
+		isRightMouseDown = true
+		if queuedNextAttack == "Slash" then
+			queuedNextAttack = nil
+		end
+		if canUseCombatInput() and not activeLunge and os.clock() >= localAttackEndTime then
+			setLocalGuardState(true)
+		else
+			combatActionEvent:FireServer("GuardStart")
+		end
+		return
+	end
+
 	if not canUseCombatInput() then
 		return
 	end
 
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
 		handleLocalAttackInput()
-	elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
-		isRightMouseDown = true
-		if queuedNextAttack == "Slash" then
-			queuedNextAttack = nil
-		end
-		if not activeLunge and os.clock() >= localAttackEndTime then
-			setLocalGuardState(true)
-		end
 	end
 end)
 
 UserInputService.InputEnded:Connect(function(input: InputObject)
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then
+		local wasDown = isRightMouseDown
 		isRightMouseDown = false
 		if queuedNextAttack == "Kick" or queuedNextAttack == "MmaKick" then
 			queuedNextAttack = nil
 		end
-		setLocalGuardState(false)
+		if isLocalGuarding then
+			setLocalGuardState(false)
+		elseif wasDown then
+			combatActionEvent:FireServer("GuardEnd")
+		end
 	end
 end)
 
@@ -1035,6 +1055,17 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			startTime = os.clock(),
 		}
 		playCombatSound("SwordSwing", character, (step - 1) * 0.05)
+	elseif action == "NpcSlash" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
+			return
+		end
+		local step = if typeof(arg2) == "number" then arg2 else 1
+		activeTrails[arg1] = {
+			character = arg1,
+			step = step,
+			startTime = os.clock(),
+		}
+		playCombatSound("SwordSwing", arg1, (step - 1) * 0.05)
 	elseif action == "HitReact" or action == "AttackRecoil" then
 		-- 被弾 または 盾に弾かれたとき: 攻撃・前進・ガードを即座に中断して硬直＋モーション＋押し戻し
 		local reactionKey = if typeof(arg1) == "string" then arg1 else "Small"
@@ -1075,7 +1106,13 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			end
 			local track = bundle.hitReactTracks[reactionKey]
 			if track then
-				track:Play(0.05, 1, 1)
+				local playSpeed = 1
+				if reactionKey ~= "FaceCrumple" then
+					local reactionCfg = CombatConfig.getHitReactionConfig(reactionKey :: CombatConfig.HitReactionKey)
+					playSpeed = math.clamp(reactionCfg.DURATION / math.max(stunDuration, 0.1), 0.50, 1.25)
+				end
+				track:Play(0.05, 1, playSpeed)
+				track:AdjustSpeed(playSpeed)
 			end
 		end
 
@@ -1101,11 +1138,12 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 
 			if hitKind == "Blocked" then
 				playCombatSound("GuardBlock", arg1)
-			elseif hitKind == "Hit" or hitKind == "GuardBreak" then
+			elseif hitKind == "Hit" or hitKind == "GuardBreak" or hitKind == "CounterHit" then
 				if attackKind == "Kick" then
 					playCombatSound("KickHit", arg1)
 				else
-					playCombatSound("SwordHit", arg1)
+					local pitchBoost = if hitKind == "CounterHit" then 0.08 else 0
+					playCombatSound("SwordHit", arg1, pitchBoost)
 				end
 			end
 		end
@@ -1123,6 +1161,7 @@ local function setCharacterSwordTrail(character: Model, enabled: boolean)
 		trail = localBundle.swordTrail
 	else
 		local swordModel = character:FindFirstChild("EquippedMedievalSword")
+			or character:FindFirstChild("MedievalSword")
 		local found = swordModel and swordModel:FindFirstChild("SlashTrail", true)
 		if found and found:IsA("Trail") then
 			trail = found
@@ -1140,9 +1179,9 @@ RunService.Stepped:Connect(function(_, dt: number)
 	-- 硬直・ガード硬直終了時の移動速度・ガード復帰処理
 	if localStunnedUntil > 0 and now >= localStunnedUntil then
 		localStunnedUntil = 0
-		if not activeLunge and isRightClickHeld() and canUseCombatInput() then
-			setLocalGuardState(true)
-		end
+	end
+	if not isLocalGuarding and isRightClickHeld() and not activeLunge and now >= localAttackEndTime and canUseCombatInput() then
+		setLocalGuardState(true)
 	end
 	if localGuardStunnedUntil > 0 and now >= localGuardStunnedUntil then
 		localGuardStunnedUntil = 0

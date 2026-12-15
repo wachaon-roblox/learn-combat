@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- **戦闘 NPC（`Workspace.CombatNPC`）と AI アルゴリズム**
+  - `CombatAnimationRig` と同一外観の戦闘用 NPC を制御する AI モジュールを追加（`ServerScriptService/CombatNpcAI.luau`, `ReplicatedStorage/CombatConfig.luau`）
+  - プレイヤーとの距離に応じた 4 段階の接近・間合い調整アルゴリズムを実装
+    - 15 スタッド以遠：ガードせず通常速度でまっすぐ接近
+    - 15〜10 スタッド：盾ガードしながら半速でまっすぐ接近
+    - 10〜5 スタッド：盾ガードしながら正対し、前後左右にランダム移動しつつじわじわ間合いを詰める
+    - 5〜0 スタッド：ガード＋ランダム移動でじわじわ詰めつつ近接戦闘ロジックを実行
+  - 近接戦闘ロジックを実装（ガード接近中のプレイヤーのキックを約 1/3 で剣撃コンボで潰す、継続ガードに対して前蹴り、蹴り崩し成功時に 3 連撃まで追撃、プレイヤーの連撃 2 発目被弾後に 50% ガード / 50% 2 連撃、ガード成功後の反撃剣撃）
+  - NPC の剣撃に合わせて斬撃トレイル・素振り SFX をクライアント側へ同期再生する仕組みを追加（`CombatServer.server.luau`, `CombatClient.client.luau`）
+- **カウンターヒットシステム**
+  - 剣撃モーション開始〜攻撃判定終了（`0 .. ACTIVE_END`）の間に相手の剣撃を受けるとカウンターヒット扱いとなり、喰らい硬直時間を延長（`COUNTER_STUN_DURATION`）し、`COUNTER! -30` ポップアップを表示するよう実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+
+### Changed
+
+- **蹴り技と剣撃の相性ルール**
+  - 相手が剣撃モーション開始〜攻撃判定終了までの間は、前蹴り・MMA キックの攻撃判定が発生してもヒットしない（一方的に剣撃に負ける）よう変更（`CombatServer.server.luau`, `CombatNpcAI.luau`）
+- **連撃フレームとガード復帰の調整**
+  - 1 発目ヒットからの最速 2 発目は連続ヒット、2 発目がノーマルヒットの場合は 3 発目がガード間に合うようにし、2 発目がカウンターヒットの場合は 3 発目も連続ヒットするよう各硬直時間・キャンセルタイミングを調整（`CombatConfig.luau`）
+  - 被弾硬直中に右クリックを押しっぱなしにしていた場合、硬直終了フレームで遅延なくガードへ復帰するようサーバー側ガード入力保持処理を追加（`CombatServer.server.luau`, `CombatClient.client.luau`）
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
@@ -52,6 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 - **アニメーションアセット**
   - 戦闘用キーフレームシーケンス（`.rbxm`）8種を `animations/` に追加（`Slash1_DownLeft`, `Slash2_HorizontalRight`, `Slash3_SpinDownRight`, `ShieldGuard`, `FrontKick`, `HitReact_Small`, `HitReact_Medium`, `HitReact_Large`）
 
-[Unreleased]: https://github.com/wachaon-roblox/learn-combat/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/wachaon-roblox/learn-combat/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/wachaon-roblox/learn-combat/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/wachaon-roblox/learn-combat/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/wachaon-roblox/learn-combat/releases/tag/v0.1.0
