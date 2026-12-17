@@ -3,6 +3,7 @@
 -- 1撃目後、2発目に右クリック押下中 + 左クリック: Mma Kick_R6_Custom 派生（2連撃で終了・ガード崩し）
 -- ニュートラル時（または2撃目後）に右クリック押下中 + 左クリック: 前蹴り（FrontKick・ガード崩し）
 -- 右クリック長押し: 盾ガード（剣撃防御・微量ガードバック・ガード側有利フレーム・移動速度半分）
+-- シフト（＋WASD）: 3スタッド滑走ステップ（ドッジ）・移動開始から0.5秒間は打撃・蹴り無敵
 -- 被弾/弾かれ時: やられモーション（大・中・小）再生・硬直制御・ヒット演出表示
 -- ※ ダメージ（30）・ガード設定・当たり判定・アニメーションID・前進設定は ReplicatedStorage.CombatConfig の冒頭で変更できます
 
@@ -28,6 +29,7 @@ type CharacterTrackBundle = {
 	kickTrack: AnimationTrack?,
 	mmaKickTrack: AnimationTrack?,
 	guardTrack: AnimationTrack?,
+	dodgeTracks: { [string]: AnimationTrack },
 	hitReactTracks: { [string]: AnimationTrack },
 	activeAttackTrack: AnimationTrack?,
 	swordTrail: Trail?,
@@ -46,6 +48,8 @@ type LungeParams = {
 	totalDistance: number,
 	easingStyle: Enum.EasingStyle,
 	easingDirection: Enum.EasingDirection,
+	overrideDirectionXZ: Vector3?,
+	skipTargetStopper: boolean?,
 }
 
 type ActiveLungeState = {
@@ -60,6 +64,7 @@ type ActiveLungeState = {
 	easingStyle: Enum.EasingStyle,
 	easingDirection: Enum.EasingDirection,
 	directionXZ: Vector3,
+	skipTargetStopper: boolean,
 	prevProgress: number,
 	attachment: Attachment,
 	linearVelocity: LinearVelocity,
@@ -81,6 +86,8 @@ local localComboResetAt = 0
 local localFinishCooldownUntil = 0
 local localStunnedUntil = 0
 local localGuardStunnedUntil = 0
+local localDodgeEndTime = 0
+local localDodgeCooldownUntil = 0
 local isLocalKicking = false
 local queuedNextAttack: ("Slash" | "Kick" | "MmaKick")? = nil
 
@@ -141,6 +148,14 @@ local function loadLocalCharacterTracks(character: Model)
 	local mmaKickTrack = loadTrack(animator, CombatConfig.MMA_KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local guardTrack = loadTrack(animator, CombatConfig.GUARD_ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 
+	local dodgeTracks: { [string]: AnimationTrack } = {}
+	for dirKey, animId in CombatConfig.DODGE_SETTINGS.ANIMATION_IDS do
+		local track = loadTrack(animator, animId, Enum.AnimationPriority.Action3, false)
+		if track then
+			dodgeTracks[dirKey] = track
+		end
+	end
+
 	local hitReactTracks: { [string]: AnimationTrack } = {}
 	for key, reactionCfg in CombatConfig.HIT_REACTIONS do
 		local track = loadTrack(animator, reactionCfg.ANIMATION_ID, Enum.AnimationPriority.Action4, false)
@@ -162,6 +177,7 @@ local function loadLocalCharacterTracks(character: Model)
 		kickTrack = kickTrack,
 		mmaKickTrack = mmaKickTrack,
 		guardTrack = guardTrack,
+		dodgeTracks = dodgeTracks,
 		hitReactTracks = hitReactTracks,
 		activeAttackTrack = nil,
 		swordTrail = if trail and trail:IsA("Trail") then trail else nil,
@@ -465,14 +481,20 @@ local function startLocalLunge(character: Model, params: LungeParams, startTime:
 		return
 	end
 
-	local look = rootPart.CFrame.LookVector
-	local dirXZ = Vector3.new(look.X, 0, look.Z)
-	if dirXZ.Magnitude > 1e-4 then
-		dirXZ = dirXZ.Unit
+	local dirXZ: Vector3
+	if params.overrideDirectionXZ and params.overrideDirectionXZ.Magnitude > 1e-4 then
+		local flat = Vector3.new(params.overrideDirectionXZ.X, 0, params.overrideDirectionXZ.Z)
+		dirXZ = if flat.Magnitude > 1e-4 then flat.Unit else Vector3.new(0, 0, -1)
 	else
-		dirXZ = Vector3.new(0, 0, -1)
+		local look = rootPart.CFrame.LookVector
+		local flat = Vector3.new(look.X, 0, look.Z)
+		if flat.Magnitude > 1e-4 then
+			dirXZ = flat.Unit
+		else
+			dirXZ = Vector3.new(0, 0, -1)
+		end
+		dirXZ = findSoftMagnetDirection(character, rootPart, dirXZ)
 	end
-	dirXZ = findSoftMagnetDirection(character, rootPart, dirXZ)
 
 	local jumpWasEnabled = if prevJumpEnabled ~= nil
 		then prevJumpEnabled
@@ -509,6 +531,7 @@ local function startLocalLunge(character: Model, params: LungeParams, startTime:
 		easingStyle = params.easingStyle,
 		easingDirection = params.easingDirection,
 		directionXZ = dirXZ,
+		skipTargetStopper = params.skipTargetStopper == true,
 		prevProgress = 0,
 		attachment = attachment,
 		linearVelocity = linearVelocity,
@@ -551,7 +574,10 @@ local function updateActiveLunge(now: number, dt: number)
 			local remaining = 1 - lunge.prevProgress
 			lunge.prevProgress = 1
 			local safeDt = math.max(dt, 1 / 240)
-			local stepDist = clampLungeStepForTargets(lunge.character, lunge.rootPart, lunge.directionXZ, lunge.totalDistance * remaining)
+			local rawStep = lunge.totalDistance * remaining
+			local stepDist = if lunge.skipTargetStopper
+				then rawStep
+				else clampLungeStepForTargets(lunge.character, lunge.rootPart, lunge.directionXZ, rawStep)
 			local speedThisFrame = stepDist / safeDt
 			local velocityXZ = lunge.directionXZ * speedThisFrame
 			lunge.linearVelocity.PlaneVelocity = Vector2.new(velocityXZ.X, velocityXZ.Z)
@@ -567,7 +593,10 @@ local function updateActiveLunge(now: number, dt: number)
 	lunge.prevProgress = easedProgress
 
 	local safeDt = math.max(dt, 1 / 240)
-	local stepDist = clampLungeStepForTargets(lunge.character, lunge.rootPart, lunge.directionXZ, lunge.totalDistance * deltaProgress)
+	local rawStep = lunge.totalDistance * deltaProgress
+	local stepDist = if lunge.skipTargetStopper
+		then rawStep
+		else clampLungeStepForTargets(lunge.character, lunge.rootPart, lunge.directionXZ, rawStep)
 	local speedThisFrame = stepDist / safeDt
 	local velocityXZ = lunge.directionXZ * speedThisFrame
 	lunge.linearVelocity.PlaneVelocity = Vector2.new(velocityXZ.X, velocityXZ.Z)
@@ -648,6 +677,7 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 	highlight.Name = "CombatHitFlash"
 	highlight.FillColor = if hitKind == "Blocked"
 		then Color3.fromRGB(110, 195, 255)
+		elseif hitKind == "Dodged" then Color3.fromRGB(120, 255, 240)
 		elseif hitKind == "Recoil" then Color3.fromRGB(255, 220, 120)
 		elseif hitKind == "GuardBreak" then Color3.fromRGB(255, 175, 45)
 		elseif hitKind == "CounterHit" then Color3.fromRGB(255, 210, 40)
@@ -677,6 +707,10 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 		label.Text = if damage > 0 then string.format("GUARD -%d", damage) else "GUARD!"
 		label.TextColor3 = Color3.fromRGB(130, 210, 255)
 		label.TextSize = 22
+	elseif hitKind == "Dodged" then
+		label.Text = "DODGE!"
+		label.TextColor3 = Color3.fromRGB(125, 255, 240)
+		label.TextSize = 23
 	elseif hitKind == "Recoil" then
 		label.Text = "RECOIL!"
 		label.TextColor3 = Color3.fromRGB(255, 225, 120)
@@ -730,6 +764,8 @@ local function onLocalCharacterAdded(character: Model)
 	localFinishCooldownUntil = 0
 	localStunnedUntil = 0
 	localGuardStunnedUntil = 0
+	localDodgeEndTime = 0
+	localDodgeCooldownUntil = 0
 	queuedNextAttack = nil
 
 	task.spawn(loadLocalCharacterTracks, character)
@@ -987,6 +1023,138 @@ local function handleLocalAttackInput()
 	executeLocalComboStep(nextStep, now)
 end
 
+local function computeDodgeDirectionAndKey(character: Model): (Vector3, string)
+	local forwardXZ = Vector3.new(0, 0, -1)
+	local camera = workspace.CurrentCamera
+	if camera then
+		local camLook = camera.CFrame.LookVector
+		local flat = Vector3.new(camLook.X, 0, camLook.Z)
+		if flat.Magnitude > 1e-4 then
+			forwardXZ = flat.Unit
+		end
+	else
+		local rootPart = character:FindFirstChild("HumanoidRootPart")
+		if rootPart and rootPart:IsA("BasePart") then
+			local look = rootPart.CFrame.LookVector
+			local flat = Vector3.new(look.X, 0, look.Z)
+			if flat.Magnitude > 1e-4 then
+				forwardXZ = flat.Unit
+			end
+		end
+	end
+
+	local rightXZ = Vector3.new(-forwardXZ.Z, 0, forwardXZ.X)
+	local moveForward = 0
+	local moveRight = 0
+	if UserInputService:IsKeyDown(Enum.KeyCode.W) then
+		moveForward += 1
+	end
+	if UserInputService:IsKeyDown(Enum.KeyCode.S) then
+		moveForward -= 1
+	end
+	if UserInputService:IsKeyDown(Enum.KeyCode.D) then
+		moveRight += 1
+	end
+	if UserInputService:IsKeyDown(Enum.KeyCode.A) then
+		moveRight -= 1
+	end
+
+	-- シフトのみ（移動キー無入力）または W+シフト は前方へステップ
+	if moveForward == 0 and moveRight == 0 then
+		return forwardXZ, "Forward"
+	end
+
+	local dirKey = if moveForward > 0
+		then "Forward"
+		elseif moveForward < 0 then "Backward"
+		elseif moveRight < 0 then "Left"
+		else "Right"
+
+	local combined = forwardXZ * moveForward + rightXZ * moveRight
+	if combined.Magnitude > 1e-4 then
+		return combined.Unit, dirKey
+	end
+	return forwardXZ, "Forward"
+end
+
+local function executeLocalDodge()
+	local now = os.clock()
+	if now < localDodgeEndTime or now < localDodgeCooldownUntil then
+		return
+	end
+	if now < localAttackEndTime or isLocalKicking or activeLunge then
+		return
+	end
+
+	local character = localPlayer.Character
+	if not character then
+		return
+	end
+
+	local dodgeCfg = CombatConfig.DODGE_SETTINGS
+	local dodgeDuration = CombatConfig.getDodgeDuration()
+	local stepDirXZ, dirKey = computeDodgeDirectionAndKey(character)
+
+	if isLocalGuarding then
+		setLocalGuardState(false, true)
+	end
+	localComboStep = 0
+	localComboResetAt = 0
+	queuedNextAttack = nil
+	localDodgeEndTime = now + dodgeDuration
+	localDodgeCooldownUntil = now + dodgeCfg.COOLDOWN
+
+	-- 方向に応じたスタイリッシュなドッジモーションを再生
+	local bundle = localBundle
+	if bundle and bundle.character == character then
+		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
+			bundle.activeAttackTrack:Stop(dodgeCfg.ANIMATION_FADE_TIME)
+		end
+		for _, oldTrack in bundle.dodgeTracks do
+			if oldTrack.IsPlaying then
+				oldTrack:Stop(dodgeCfg.ANIMATION_FADE_TIME)
+			end
+		end
+		local dodgeTrack = bundle.dodgeTracks[dirKey] or bundle.dodgeTracks.Forward
+		if dodgeTrack then
+			dodgeTrack:Play(dodgeCfg.ANIMATION_FADE_TIME, 1, 1)
+			bundle.activeAttackTrack = dodgeTrack
+		end
+	end
+
+	-- 滑るようなステップ移動（DISTANCE / SPEED 連動のイージング滑走）
+	startLocalLunge(character, {
+		startDelay = 0,
+		lungeDuration = dodgeDuration,
+		lockDuration = dodgeDuration,
+		totalDistance = dodgeCfg.DISTANCE,
+		easingStyle = dodgeCfg.EASING_STYLE,
+		easingDirection = dodgeCfg.EASING_DIRECTION,
+		overrideDirectionXZ = stepDirXZ,
+		skipTargetStopper = true,
+	}, now)
+
+	-- 無敵中であることが直感的に分かる軽いステップ演出（半透明シアンハイライト）
+	local oldDodgeFx = character:FindFirstChild("CombatDodgeFlash")
+	if oldDodgeFx then
+		oldDodgeFx:Destroy()
+	end
+	local dodgeHighlight = Instance.new("Highlight")
+	dodgeHighlight.Name = "CombatDodgeFlash"
+	dodgeHighlight.FillColor = Color3.fromRGB(115, 240, 255)
+	dodgeHighlight.OutlineColor = Color3.fromRGB(220, 255, 255)
+	dodgeHighlight.FillTransparency = 0.65
+	dodgeHighlight.OutlineTransparency = 0.2
+	dodgeHighlight.Parent = character
+	TweenService:Create(dodgeHighlight, TweenInfo.new(dodgeCfg.INVINCIBLE_DURATION, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+		FillTransparency = 1,
+		OutlineTransparency = 1,
+	}):Play()
+	Debris:AddItem(dodgeHighlight, dodgeCfg.INVINCIBLE_DURATION + 0.05)
+
+	combatActionEvent:FireServer("Dodge")
+end
+
 UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
 	if gameProcessed then
 		return
@@ -1001,7 +1169,7 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 		if queuedNextAttack == "Slash" then
 			queuedNextAttack = nil
 		end
-		if canUseCombatInput() and not activeLunge and os.clock() >= localAttackEndTime then
+		if canUseCombatInput() and not activeLunge and os.clock() >= localAttackEndTime and os.clock() >= localDodgeEndTime then
 			setLocalGuardState(true)
 		else
 			combatActionEvent:FireServer("GuardStart")
@@ -1013,7 +1181,15 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 		return
 	end
 
+	if input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.RightShift then
+		executeLocalDodge()
+		return
+	end
+
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if os.clock() < localDodgeEndTime then
+			return
+		end
 		handleLocalAttackInput()
 	end
 end)
@@ -1099,6 +1275,11 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
 				bundle.activeAttackTrack:Stop(0.05)
 			end
+			for _, oldTrack in bundle.dodgeTracks do
+				if oldTrack.IsPlaying then
+					oldTrack:Stop(0.05)
+				end
+			end
 			for _, oldTrack in bundle.hitReactTracks do
 				if oldTrack.IsPlaying then
 					oldTrack:Stop(0.05)
@@ -1180,7 +1361,10 @@ RunService.Stepped:Connect(function(_, dt: number)
 	if localStunnedUntil > 0 and now >= localStunnedUntil then
 		localStunnedUntil = 0
 	end
-	if not isLocalGuarding and isRightClickHeld() and not activeLunge and now >= localAttackEndTime and canUseCombatInput() then
+	if localDodgeEndTime > 0 and now >= localDodgeEndTime then
+		localDodgeEndTime = 0
+	end
+	if not isLocalGuarding and isRightClickHeld() and not activeLunge and now >= localAttackEndTime and now >= localDodgeEndTime and canUseCombatInput() then
 		setLocalGuardState(true)
 	end
 	if localGuardStunnedUntil > 0 and now >= localGuardStunnedUntil then

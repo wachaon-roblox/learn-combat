@@ -275,6 +275,17 @@ local CombatConfig = {
 		COUNTER_SLASH_CHANCE = 0.75, -- プレイヤーの剣撃をガード成功した直後に反撃剣撃を出す確率
 		COMBO2_CHANCE = 0.55, -- 通常剣撃で1撃目から2撃目へ連撃する確率
 		COMBO3_CHANCE = 0.35, -- 通常剣撃で2撃目から3撃目へ連撃する確率
+		MID_NO_GUARD_CHANCE = 0.45, -- 10〜5スタッドのランダム移動で盾を構えずに歩く割合
+		MID_SUDDEN_COMBO_INTERVAL_MIN = 1.6, -- 10〜5スタッドで突然2連撃を仕掛ける最小間隔 [秒]
+		MID_SUDDEN_COMBO_INTERVAL_MAX = 3.0, -- 10〜5スタッドで突然2連撃を仕掛ける最大間隔 [秒]
+		MID_SUDDEN_COMBO_CHANCE = 0.55, -- 間隔到来時に突然2連撃を仕掛ける確率
+		MID_COMBO_THIRD_HIT_CHANCE = 0.30, -- 突然2連撃後：ヒットしていたら3撃目まで出す確率（30%）
+		MID_COMBO_KICK_CHANCE = 0.40, -- 突然2連撃後：前蹴りを出す確率（40%）
+		MID_COMBO_RETREAT_CHANCE = 0.30, -- 突然2連撃後：後ろに3スタッド下がる確率（30%）
+		MID_RETREAT_DISTANCE = 3.0, -- 後ろに下がる距離 [studs]
+		MID_RETREAT_SPEED = 14.0, -- 後ろに下がるスピード [studs/sec]
+		MAX_NPC_COUNT = 8, -- 無傷撃破で増える戦闘 NPC の最大同時存在数
+		EXTRA_NPC_SPAWN_SPACING = 5.0, -- 増員された NPC 同士が重ならないようずらす配置間隔 [studs]
 		TURN_RESPONSIVENESS = 14, -- プレイヤーの方向へ向き直す補間スピード
 	},
 
@@ -290,6 +301,26 @@ local CombatConfig = {
 	GUARD_ANIMATION_ID = "rbxassetid://89016941449322", -- ShieldGuard
 	GUARD_FADE_IN_TIME = 0.12,
 	GUARD_FADE_OUT_TIME = 0.14,
+
+	-- ========================================
+	-- ドッジ（シフト＋WASD 滑走ステップ回避）設定
+	-- ========================================
+	DODGE_SETTINGS = {
+		DISTANCE = 6.0, -- 滑るようにステップする距離 [studs]
+		SPEED = 32.0, -- 移動スピード [studs/sec]（通常歩行 16 の 2 倍）
+		DURATION = 6.0 / 32.0, -- 基準ステップ時間 [秒]（通常は DISTANCE / SPEED から自動計算）
+		INVINCIBLE_DURATION = 0.50, -- 移動開始から打撃・蹴りを喰らわない無敵時間 [秒]
+		COOLDOWN = 0.65, -- 次のドッジを出せるようになるまでのクールダウン [秒]
+		EASING_STYLE = Enum.EasingStyle.Quad, -- 滑走ステップのイージング種類
+		EASING_DIRECTION = Enum.EasingDirection.Out, -- 初速が速く滑らかに減速
+		ANIMATION_FADE_TIME = 0.05, -- ドッジモーションのフェード時間 [秒]
+		ANIMATION_IDS = {
+			Forward = "rbxassetid://87888590656366", -- Dodge_Forward（前方）
+			Backward = "rbxassetid://116516114768638", -- Dodge_Backward（後方）
+			Left = "rbxassetid://132438616504584", -- Dodge_Left（左）
+			Right = "rbxassetid://133252285621741", -- Dodge_Right（右）
+		},
+	},
 
 	-- ========================================
 	-- 前蹴り（右クリック押下中 + 左クリック）モーション・前進設定
@@ -445,6 +476,14 @@ function CombatConfig.getMmaKickMoveLockDuration(): number
 	local speed = if cfg.PLAYBACK_SPEED > 0 then cfg.PLAYBACK_SPEED else 1
 	local lungeEnd = (cfg.LUNGE_START_DELAY / speed) + CombatConfig.getMmaKickLungeDuration()
 	return math.max(CombatConfig.getMmaKickDuration(), lungeEnd)
+end
+
+function CombatConfig.getDodgeDuration(): number
+	local cfg = CombatConfig.DODGE_SETTINGS
+	if cfg.DISTANCE > 0 and cfg.SPEED > 0 then
+		return cfg.DISTANCE / cfg.SPEED
+	end
+	return cfg.DURATION
 end
 
 return CombatConfig

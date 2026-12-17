@@ -49,14 +49,18 @@ type PlayerCombatState = {
 	holdingGuard: boolean,
 	isSlashing: boolean,
 	isKicking: boolean,
+	isDodging: boolean,
 	isStunned: boolean,
 	isGuardStunned: boolean,
 	comboStep: number,
 	attackToken: number,
 	stunToken: number,
 	guardStunToken: number,
+	dodgeToken: number,
 	lastAttackStartTime: number,
 	slashWindowEndAt: number,
+	invincibleUntil: number,
+	dodgeCooldownUntil: number,
 	canChainAt: number,
 	comboResetAt: number,
 	finishCooldownUntil: number,
@@ -76,8 +80,21 @@ type TrainingRigTemplate = {
 }
 local trainingRigTemplates: { [string]: TrainingRigTemplate } = {}
 local trainingRigRespawnBound: { [Model]: boolean } = {}
+local rigSpawnCFrames: { [Model]: CFrame } = {}
+local npcDamageDealtToPlayers: { [Model]: number } = {}
+local combatNpcTotalSlots = 0
+local extraCombatNpcCount = 0
 local lastHitDirection: { [Model]: Vector3 } = {}
 local ragdolledModels: { [Model]: boolean } = {}
+
+local function computeExtraNpcSpawnCFrame(baseCFrame: CFrame, extraIndex: number): CFrame
+	local spacing = CombatConfig.NPC_AI_SETTINGS.EXTRA_NPC_SPAWN_SPACING
+	local row = math.floor((extraIndex - 1) / 2)
+	local side = if (extraIndex % 2 == 1) then 1 else -1
+	local lateralOffset = side * spacing * ((row % 2) + 1)
+	local backOffset = math.floor(row / 2) * spacing
+	return baseCFrame + baseCFrame.RightVector * lateralOffset - baseCFrame.LookVector * backOffset
+end
 
 local function getHumanoid(player: Player): Humanoid?
 	local character = player.Character
@@ -94,7 +111,7 @@ local function updateMovementStats(player: Player)
 		return
 	end
 
-	if state.isStunned or state.isGuardStunned or state.isSlashing or state.isKicking then
+	if state.isStunned or state.isGuardStunned or state.isSlashing or state.isKicking or state.isDodging then
 		humanoid.WalkSpeed = 0
 		if CombatConfig.SLASH_LOCK_JUMP then
 			humanoid.JumpPower = 0
@@ -428,9 +445,21 @@ local function setupTrainingRigRespawn(model: Model)
 	end
 
 	trainingRigRespawnBound[model] = true
+	if not rigSpawnCFrames[model] then
+		rigSpawnCFrames[model] = model:GetPivot()
+	end
+	if isCombatNpc then
+		npcDamageDealtToPlayers[model] = 0
+		if model:GetAttribute("IsTrackedCombatNpcSlot") ~= true then
+			model:SetAttribute("IsTrackedCombatNpcSlot", true)
+			combatNpcTotalSlots += 1
+		end
+	end
 	model.AncestryChanged:Connect(function(_, parent)
 		if not parent then
 			trainingRigRespawnBound[model] = nil
+			rigSpawnCFrames[model] = nil
+			npcDamageDealtToPlayers[model] = nil
 		end
 	end)
 
@@ -455,6 +484,16 @@ local function setupTrainingRigRespawn(model: Model)
 			return
 		end
 
+		local mySpawnCFrame = rigSpawnCFrames[model] or entry.spawnCFrame
+		local dealtDamage = npcDamageDealtToPlayers[model] or 0
+		local maxNpcCount = CombatConfig.NPC_AI_SETTINGS.MAX_NPC_COUNT
+		local extraSpawnIndex: number? = nil
+		if isCombatNpc and dealtDamage <= 0 and combatNpcTotalSlots < maxNpcCount then
+			combatNpcTotalSlots += 1
+			extraCombatNpcCount += 1
+			extraSpawnIndex = extraCombatNpcCount
+		end
+
 		task.delay(CombatConfig.RESPAWN_DELAY, function()
 			if model.Parent then
 				model:Destroy()
@@ -465,8 +504,27 @@ local function setupTrainingRigRespawn(model: Model)
 				freshHum.Health = freshHum.MaxHealth
 				freshHum.BreakJointsOnDeath = false
 			end
-			fresh:PivotTo(entry.spawnCFrame)
+			if isCombatNpc then
+				fresh:SetAttribute("IsTrackedCombatNpcSlot", true)
+			end
+			rigSpawnCFrames[fresh] = mySpawnCFrame
+			fresh:PivotTo(mySpawnCFrame)
 			fresh.Parent = workspace
+
+			-- プレイヤーに1ダメージも与えずに倒された場合は戦闘 NPC をさらに1体増やす
+			if extraSpawnIndex then
+				local extraNpc = entry.template:Clone()
+				local extraHum = extraNpc:FindFirstChildOfClass("Humanoid")
+				if extraHum then
+					extraHum.Health = extraHum.MaxHealth
+					extraHum.BreakJointsOnDeath = false
+				end
+				extraNpc:SetAttribute("IsTrackedCombatNpcSlot", true)
+				local extraCFrame = computeExtraNpcSpawnCFrame(entry.spawnCFrame, extraSpawnIndex)
+				rigSpawnCFrames[extraNpc] = extraCFrame
+				extraNpc:PivotTo(extraCFrame)
+				extraNpc.Parent = workspace
+			end
 		end)
 	end)
 end
@@ -691,6 +749,17 @@ local function applyStunToPlayer(
 	end)
 end
 
+local function isTargetInvincible(targetModel: Model): boolean
+	local targetPlayer = Players:GetPlayerFromCharacter(targetModel)
+	if targetPlayer then
+		local targetState = combatStates[targetPlayer]
+		if targetState and os.clock() < targetState.invincibleUntil then
+			return true
+		end
+	end
+	return targetModel:GetAttribute("IsInvincible") == true
+end
+
 local function applyHitToTarget(
 	attackerPlayer: Player?,
 	attackerChar: Model,
@@ -704,6 +773,12 @@ local function applyHitToTarget(
 	end
 
 	local attackKind = if hitKey == "Kick" or hitKey == "MmaKick" then "Kick" else "Slash"
+
+	-- ドッジ開始からの無敵時間（0.5秒）中は剣撃・蹴りすべてを無効化する
+	if isTargetInvincible(targetModel) then
+		combatActionEvent:FireAllClients("HitEffect", targetModel, 0, "Small", "Dodged", attackKind)
+		return
+	end
 
 	local guardCfg = CombatConfig.GUARD_SETTINGS
 	local attackerRoot = attackerChar:FindFirstChild("HumanoidRootPart")
@@ -752,6 +827,9 @@ local function applyHitToTarget(
 		local chipDamage = math.floor(hitCfg.DAMAGE * guardCfg.BLOCK_DAMAGE_MULTIPLIER + 0.5)
 		if chipDamage > 0 then
 			targetHumanoid:TakeDamage(chipDamage)
+			if not attackerPlayer and targetPlayer and attackerChar:GetAttribute("IsCombatNPC") == true then
+				npcDamageDealtToPlayers[attackerChar] = (npcDamageDealtToPlayers[attackerChar] or 0) + chipDamage
+			end
 		end
 
 		-- 1. ガード側へ微量のガードバックと短いガード硬直を適用
@@ -839,6 +917,9 @@ local function applyHitToTarget(
 	if finalDamage > 0 then
 		lastHitDirection[targetModel] = hitPushDir
 		targetHumanoid:TakeDamage(finalDamage)
+		if not attackerPlayer and targetPlayer and attackerChar:GetAttribute("IsCombatNPC") == true then
+			npcDamageDealtToPlayers[attackerChar] = (npcDamageDealtToPlayers[attackerChar] or 0) + finalDamage
+		end
 	end
 
 	local targetAlive = targetHumanoid.Health > 0
@@ -854,9 +935,13 @@ local function applyHitToTarget(
 				reactionCfg.KNOCKBACK_DURATION,
 				"HitReact"
 			)
-			-- NPC の蹴りでプレイヤーを崩した場合は、NPC 側へ3連撃追撃を通知する
-			if not attackerPlayer and attackKind == "Kick" then
-				CombatNpcAI.onNpcKickLanded(attackerChar)
+			-- NPC の攻撃ヒットを NPC AI 側へ通知する（蹴り→3連撃追撃、剣撃→ヒット確認分岐）
+			if not attackerPlayer then
+				if attackKind == "Kick" then
+					CombatNpcAI.onNpcKickLanded(attackerChar)
+				elseif attackKind == "Slash" then
+					CombatNpcAI.onNpcSlashLanded(attackerChar, hitKey)
+				end
 			end
 		end
 	else
@@ -1045,14 +1130,18 @@ local function setupPlayer(player: Player)
 		holdingGuard = false,
 		isSlashing = false,
 		isKicking = false,
+		isDodging = false,
 		isStunned = false,
 		isGuardStunned = false,
 		comboStep = 0,
 		attackToken = 0,
 		stunToken = 0,
 		guardStunToken = 0,
+		dodgeToken = 0,
 		lastAttackStartTime = 0,
 		slashWindowEndAt = 0,
+		invincibleUntil = 0,
+		dodgeCooldownUntil = 0,
 		canChainAt = 0,
 		comboResetAt = 0,
 		finishCooldownUntil = 0,
@@ -1068,14 +1157,18 @@ local function setupPlayer(player: Player)
 			state.holdingGuard = false
 			state.isSlashing = false
 			state.isKicking = false
+			state.isDodging = false
 			state.isStunned = false
 			state.isGuardStunned = false
 			state.comboStep = 0
 			state.attackToken += 1
 			state.stunToken += 1
 			state.guardStunToken += 1
+			state.dodgeToken += 1
 			state.lastAttackStartTime = 0
 			state.slashWindowEndAt = 0
+			state.invincibleUntil = 0
+			state.dodgeCooldownUntil = 0
 			state.canChainAt = 0
 			state.comboResetAt = 0
 			state.finishCooldownUntil = 0
@@ -1083,6 +1176,8 @@ local function setupPlayer(player: Player)
 		character:SetAttribute("IsGuarding", false)
 		character:SetAttribute("IsSlashing", false)
 		character:SetAttribute("IsKicking", false)
+		character:SetAttribute("IsDodging", false)
+		character:SetAttribute("IsInvincible", false)
 		character:SetAttribute("IsStunned", false)
 		character:SetAttribute("IsGuardStunned", false)
 		character:SetAttribute("ComboStep", 0)
@@ -1102,14 +1197,20 @@ local function setupPlayer(player: Player)
 					state.holdingGuard = false
 					state.isSlashing = false
 					state.isKicking = false
+					state.isDodging = false
 					state.isStunned = false
 					state.isGuardStunned = false
 					state.slashWindowEndAt = 0
+					state.invincibleUntil = 0
+					state.dodgeCooldownUntil = 0
 					state.comboStep = 0
 					state.attackToken += 1
 					state.stunToken += 1
 					state.guardStunToken += 1
+					state.dodgeToken += 1
 				end
+				character:SetAttribute("IsDodging", false)
+				character:SetAttribute("IsInvincible", false)
 				setGuarding(player, false)
 				applyRagdollDeath(character, false)
 			end)
@@ -1161,7 +1262,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 	end
 	if action == "GuardStart" then
 		state.holdingGuard = true
-		if not state.isStunned then
+		if not state.isStunned and not state.isDodging then
 			setGuarding(player, true)
 		end
 		return
@@ -1177,8 +1278,59 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 	local now = os.clock()
 	local latencyMargin = 0.05
 
+	if action == "Dodge" then
+		if state.isDodging or state.isSlashing or state.isKicking or state.isGuardStunned then
+			return
+		end
+		if now + latencyMargin < state.dodgeCooldownUntil then
+			return
+		end
+
+		local dodgeCfg = CombatConfig.DODGE_SETTINGS
+		local dodgeDuration = CombatConfig.getDodgeDuration()
+		state.dodgeToken += 1
+		local myDodgeToken = state.dodgeToken
+		state.isGuarding = false
+		state.isDodging = true
+		state.invincibleUntil = now + dodgeCfg.INVINCIBLE_DURATION
+		state.dodgeCooldownUntil = now + dodgeCfg.COOLDOWN
+		state.comboStep = 0
+		state.comboResetAt = 0
+
+		character:SetAttribute("IsGuarding", false)
+		character:SetAttribute("IsDodging", true)
+		character:SetAttribute("IsInvincible", true)
+		character:SetAttribute("ComboStep", 0)
+		updateMovementStats(player)
+
+		task.delay(dodgeDuration, function()
+			local latest = combatStates[player]
+			if latest and latest.dodgeToken == myDodgeToken then
+				latest.isDodging = false
+				if character.Parent then
+					character:SetAttribute("IsDodging", false)
+				end
+				if latest.holdingGuard and not latest.isStunned and not latest.isSlashing and not latest.isKicking then
+					setGuarding(player, true)
+				else
+					updateMovementStats(player)
+				end
+			end
+		end)
+
+		task.delay(dodgeCfg.INVINCIBLE_DURATION, function()
+			local latest = combatStates[player]
+			if latest and latest.dodgeToken == myDodgeToken then
+				if character.Parent then
+					character:SetAttribute("IsInvincible", false)
+				end
+			end
+		end)
+		return
+	end
+
 	if action == "Slash" then
-		if state.isGuarding or state.isKicking or state.isGuardStunned then
+		if state.isGuarding or state.isKicking or state.isDodging or state.isGuardStunned then
 			return
 		end
 		if now + latencyMargin < state.finishCooldownUntil then
@@ -1247,7 +1399,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 			end
 		end)
 	elseif action == "Kick" then
-		if state.isKicking or state.isGuardStunned then
+		if state.isKicking or state.isDodging or state.isGuardStunned then
 			return
 		end
 		if state.isSlashing and now + latencyMargin < state.canChainAt then
@@ -1293,7 +1445,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		end)
 	elseif action == "MmaKick" then
 		-- 1撃目のあとに右クリック押下中＋左クリックで派生する2発目フィニッシュ（2連撃で終了）
-		if state.isKicking or state.isGuardStunned then
+		if state.isKicking or state.isDodging or state.isGuardStunned then
 			return
 		end
 		if state.isSlashing and now + latencyMargin < state.canChainAt then

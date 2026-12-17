@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
+### Added
+
+- **シフト＋`WASD` ドッジ（滑走ステップ回避）と 4 方向スタイリッシュモーション**
+  - シフトのみ / `W`＋シフト（前方）、`A`＋シフト（左）、`D`＋シフト（右）、`S`＋シフト（後ろ）で **6 スタッド・通常歩行の 2 倍速（32 studs/sec）** の滑走ステップを行うドッジ機能を実装（`CombatConfig.luau`, `CombatClient.client.luau`, `CombatServer.server.luau`）
+  - ドッジ開始から **0.50 秒間**、剣撃（打撃）および蹴り（前蹴り・MMA キック）のすべてを無効化するサーバー権威の無敵判定と、シアンハイライトおよび回避成功時の `DODGE!` ポップアップ演出を追加
+  - 前後左右 4 方向のスタイリッシュな R6 ドッジモーションを作成・アップロードし、`animations/` に保存
+    - `Dodge_Forward`（`rbxassetid://87888590656366` / `animations/Dodge_Forward.rbxm`）
+    - `Dodge_Backward`（`rbxassetid://116516114768638` / `animations/Dodge_Backward.rbxm`）
+    - `Dodge_Left`（`rbxassetid://132438616504584` / `animations/Dodge_Left.rbxm`）
+    - `Dodge_Right`（`rbxassetid://133252285621741` / `animations/Dodge_Right.rbxm`）
+- **戦闘 NPC 無傷撃破時の自動増員機能**
+  - 戦闘 NPC（`CombatNPC`）がプレイヤーへ 1 ダメージも与えずに倒された場合、2 秒後のリスポーンと同時に戦闘 NPC をさらに 1 体追加スポーンする仕組みを実装（同時存在上限 `MAX_NPC_COUNT = 8`・重なり防止の配置間隔 `EXTRA_NPC_SPAWN_SPACING = 5.0`）（`CombatConfig.luau`, `CombatServer.server.luau`）
+
+### Changed
+
+- **戦闘 NPC の 10〜5 スタッド帯 AI アルゴリズム拡張**
+  - 10〜5 スタッドでのランダム移動に「盾を構えない通常速度歩行（`MID_NO_GUARD_CHANCE`）」を混在させるよう変更（`CombatConfig.luau`, `CombatNpcAI.luau`）
+  - 10〜5 スタッドから突然 2 連撃（1 撃目→2 撃目）を仕掛け、2 撃目のチェインタイミングで **ヒット時のみ 3 撃目（30%） / 前蹴り（40%） / 後ろへ 3 スタッド後退（30%）** へ分岐する処理を追加（`CombatNpcAI.luau`, `CombatServer.server.luau`）
+
 ## [0.3.0] - 2026-12-15
 
 ### Added
@@ -76,7 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 - **アニメーションアセット**
   - 戦闘用キーフレームシーケンス（`.rbxm`）8種を `animations/` に追加（`Slash1_DownLeft`, `Slash2_HorizontalRight`, `Slash3_SpinDownRight`, `ShieldGuard`, `FrontKick`, `HitReact_Small`, `HitReact_Medium`, `HitReact_Large`）
 
-[Unreleased]: https://github.com/wachaon-roblox/learn-combat/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/wachaon-roblox/learn-combat/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/wachaon-roblox/learn-combat/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/wachaon-roblox/learn-combat/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/wachaon-roblox/learn-combat/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/wachaon-roblox/learn-combat/releases/tag/v0.1.0
