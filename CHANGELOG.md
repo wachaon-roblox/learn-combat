@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-18
+
+### Added
+
+- **剣 2 連撃後からの 3 撃目キック派生「飛び回し蹴り」（`SpinKick`）**
+  - 剣 1 撃目→剣 2 撃目のあとに右クリック押下中＋左クリックで `飛び回し蹴り`（`rbxassetid://72156021666551`）へ派生し、3 連撃フィニッシュで終了する仕組みを実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+  - 再生速度を 250%（`PLAYBACK_SPEED = 2.5`）に設定し、跳躍前の両足接地しゃがみ溜めを実時間 +0.10 秒（元尺 `2.45s` / 実尺 `0.98s`）追加。他の蹴りと同じくダメージ 30・ガード崩し・崩れダウン（顔）・蹴り SFX・剣撃との相性ルール・NPC キック潰し反応に対応
+  - `animations/飛び回し蹴り.rbxm` を追加
+- **ゲーム開始直後の敵 AI 待機・初回ヒット起動機能**
+  - `CombatConfig.NPC_AI_SETTINGS.WAIT_FOR_PLAYER_HIT_TO_START = true` を追加し、ゲームスタート直後は敵がその場で待機し、プレイヤーが攻撃を 1 発ヒットさせてから初めて戦闘 AI が起動するよう実装（一度起動後は復活・増員された敵も即座に行動開始）（`CombatNpcAI.luau`, `CombatServer.server.luau`）
+- **アニメーションアセット**
+  - `animations/回転水平斬り.rbxm` を追加
+
+### Changed
+
+- **3 連撃目の剣撃モーションを「回転水平斬り」へ差し替え**
+  - `COMBO_ATTACKS[3]` を `Slash3_SpinDownRight` から `回転水平斬り`（`rbxassetid://140543421281636` / `0.70s`）へ変更し、既存の攻撃発生（`0.30s〜0.54s`）・前進・トレイル・連撃フレーム条件を維持したままプレイヤーと敵 NPC 双方へ適用（`CombatConfig.luau`）
+- **コンボ 2 撃目キック派生「MMA キック」の発生高速化**
+  - `Mma Kick_R6_Custom`（`rbxassetid://79750874069174`）の蹴りはじめ予備動作を 0.50 秒短縮し、1.5 倍速再生時の実発生を約 `0.52s → 約 0.19s` へ高速化、`animations/Mma Kick_R6_Custom.rbxm` と `CombatConfig.luau` の当たり判定・踏み込みタイミングを同期更新
+- **練習用リグ・NPC の日本語名称対応**
+  - `Workspace` 上のアバター 3 体を `アニメーション再生` / `ガードのみ` / `敵` へリネームしたことに合わせ、`CombatServer.server.luau` の `PROTECTED_TRAINING_RIG_NAME` を更新
+
+### Fixed
+
+- `CombatServer.server.luau` の `setGuarding` で右クリック押下時に `comboStep == 2` がリセットされて 3 撃目キック派生（`SpinKick`）のサーバー側当たり判定が起動しなかった不具合を修正
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
@@ -97,7 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 - **アニメーションアセット**
   - 戦闘用キーフレームシーケンス（`.rbxm`）8種を `animations/` に追加（`Slash1_DownLeft`, `Slash2_HorizontalRight`, `Slash3_SpinDownRight`, `ShieldGuard`, `FrontKick`, `HitReact_Small`, `HitReact_Medium`, `HitReact_Large`）
 
-[Unreleased]: https://github.com/wachaon-roblox/learn-combat/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/wachaon-roblox/learn-combat/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/wachaon-roblox/learn-combat/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/wachaon-roblox/learn-combat/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/wachaon-roblox/learn-combat/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/wachaon-roblox/learn-combat/compare/v0.1.0...v0.2.0

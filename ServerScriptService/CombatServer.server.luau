@@ -10,7 +10,7 @@ local RunService = game:GetService("RunService")
 local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
 local CombatNpcAI = require(script.Parent:WaitForChild("CombatNpcAI"))
 
-local PROTECTED_TRAINING_RIG_NAME = "CombatAnimationRig"
+local PROTECTED_TRAINING_RIG_NAME = "アニメーション再生"
 local AUTO_GUARD_DUMMY_RECOVER_DELAY = 3.0
 
 local function isProtectedTrainingRig(model: Model): boolean
@@ -146,8 +146,8 @@ local function setGuarding(player: Player, guarding: boolean)
 
 	state.isGuarding = guarding
 	if guarding then
-		-- 1撃目直後のコンボ受付中（右クリック＋左クリックで2発目 MmaKick に派生する猶予中）は comboStep=1 を保持する
-		if not (state.comboStep == 1 and os.clock() <= state.comboResetAt) then
+		-- 1撃目・2撃目直後のコンボ受付中（右クリック＋左クリックで MmaKick / SpinKick に派生する猶予中）は comboStep を保持する
+		if not ((state.comboStep == 1 or state.comboStep == 2) and os.clock() <= state.comboResetAt) then
 			state.comboStep = 0
 			state.comboResetAt = 0
 		end
@@ -772,7 +772,7 @@ local function applyHitToTarget(
 		return
 	end
 
-	local attackKind = if hitKey == "Kick" or hitKey == "MmaKick" then "Kick" else "Slash"
+	local attackKind = if hitKey == "Kick" or hitKey == "MmaKick" or hitKey == "SpinKick" then "Kick" else "Slash"
 
 	-- ドッジ開始からの無敵時間（0.5秒）中は剣撃・蹴りすべてを無効化する
 	if isTargetInvincible(targetModel) then
@@ -945,6 +945,10 @@ local function applyHitToTarget(
 			end
 		end
 	else
+		-- プレイヤーが敵 NPC に攻撃をヒットさせた瞬間、待機中の敵 AI を起動する
+		if attackerPlayer and targetModel:GetAttribute("IsCombatNPC") == true then
+			CombatNpcAI.notifyPlayerHitNpc(targetModel)
+		end
 		if targetAlive then
 			CombatNpcAI.onStunned(targetModel, appliedStunDuration, hitKey)
 			if guardBroken then
@@ -963,7 +967,7 @@ end
 
 local function startActiveHitbox(attackerPlayer: Player, attackerChar: Model, hitKey: string, attackToken: number, timeScale: number?)
 	local hitCfg = CombatConfig.getHitboxConfig(hitKey)
-	local isKickAttack = (hitKey == "Kick" or hitKey == "MmaKick")
+	local isKickAttack = (hitKey == "Kick" or hitKey == "MmaKick" or hitKey == "SpinKick")
 	local scale = if timeScale and timeScale > 0 then timeScale else 1
 	local activeStart = hitCfg.ACTIVE_START / scale
 	local activeEnd = hitCfg.ACTIVE_END / scale
@@ -1042,7 +1046,7 @@ end
 -- 戦闘 NPC の剣撃・蹴り用サーバー権威当たり判定（プレイヤーに対して判定）
 local function startNpcActiveHitbox(attackerChar: Model, hitKey: string, attackToken: number)
 	local hitCfg = CombatConfig.getHitboxConfig(hitKey)
-	local isKickAttack = (hitKey == "Kick" or hitKey == "MmaKick")
+	local isKickAttack = (hitKey == "Kick" or hitKey == "MmaKick" or hitKey == "SpinKick")
 	local startTime = os.clock()
 	local hitTargets: { [Model]: boolean } = {}
 	local debugShown = false
@@ -1480,6 +1484,55 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		updateMovementStats(player)
 
 		startActiveHitbox(player, character, mmaCfg.HIT_KEY, currentToken, mmaCfg.PLAYBACK_SPEED)
+		CombatNpcAI.onPlayerKickStarted(character)
+
+		task.delay(moveLockDuration, function()
+			local currentState = combatStates[player]
+			if currentState and currentState.attackToken == currentToken then
+				currentState.isKicking = false
+				if character.Parent then
+					character:SetAttribute("IsKicking", false)
+				end
+				updateMovementStats(player)
+			end
+		end)
+	elseif action == "SpinKick" then
+		-- 剣2連撃のあとに右クリック押下中＋左クリックで派生する3発目フィニッシュ（飛び回し蹴り・3連撃で終了）
+		if state.isKicking or state.isDodging or state.isGuardStunned then
+			return
+		end
+		if state.isSlashing and now + latencyMargin < state.canChainAt then
+			return
+		end
+		if now + latencyMargin < state.finishCooldownUntil then
+			return
+		end
+		if state.comboStep ~= 2 or now > state.comboResetAt + 0.12 then
+			return
+		end
+
+		local spinCfg = CombatConfig.SPIN_KICK_ATTACK
+		local moveLockDuration = CombatConfig.getSpinKickMoveLockDuration()
+
+		state.attackToken += 1
+		local currentToken = state.attackToken
+		state.isGuarding = false
+		state.isSlashing = false
+		state.isKicking = true
+		state.slashWindowEndAt = 0
+		state.comboStep = 0
+		state.comboResetAt = 0
+		state.lastAttackStartTime = now
+		state.canChainAt = now + moveLockDuration
+		state.finishCooldownUntil = now + moveLockDuration + spinCfg.COOLDOWN
+
+		character:SetAttribute("IsGuarding", false)
+		character:SetAttribute("IsSlashing", false)
+		character:SetAttribute("IsKicking", true)
+		character:SetAttribute("ComboStep", 0)
+		updateMovementStats(player)
+
+		startActiveHitbox(player, character, spinCfg.HIT_KEY, currentToken, spinCfg.PLAYBACK_SPEED)
 		CombatNpcAI.onPlayerKickStarted(character)
 
 		task.delay(moveLockDuration, function()

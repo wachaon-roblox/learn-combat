@@ -153,7 +153,7 @@ local CombatConfig = {
 			ACTIVE_END = 0.30,
 			GUARD_BREAK = false,
 		},
-		-- 3撃目（時計回り回転→左上→右下振り下ろし）
+		-- 3撃目（回転水平斬り）
 		Slash3 = {
 			DAMAGE = 30,
 			REACTION = "Large",
@@ -179,9 +179,19 @@ local CombatConfig = {
 			REACTION = "FaceCrumple", -- 蹴りヒット時は鉄拳7風「崩れダウン（顔）」
 			HITBOX_SIZE = Vector3.new(5.2, 4.6, 5.6),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2),
-			ACTIVE_START = 0.78, -- 蹴りの振り抜き開始（約0.80秒）
-			ACTIVE_END = 1.22, -- 最大伸展（1.10秒）〜フォロースルー（1.23秒）
+			ACTIVE_START = 0.28, -- 予備動作短縮後の蹴り振り抜き開始（1.5x再生時 約0.19秒）
+			ACTIVE_END = 0.72, -- 最大伸展（0.60秒）〜フォロースルー（0.73秒）
 			GUARD_BREAK = true, -- 蹴り派生のため盾ガードを崩す
+		},
+		-- コンボ3発目派生：飛び回し蹴り（剣2連撃後、右クリック押下中 + 左クリックで派生・3連撃で終了）
+		SpinKick = {
+			DAMAGE = 30,
+			REACTION = "FaceCrumple", -- 他の蹴りと同じくヒット時は「崩れダウン（顔）」
+			HITBOX_SIZE = Vector3.new(5.6, 5.0, 5.8),
+			HITBOX_OFFSET = CFrame.new(0, 0.2, -3.4),
+			ACTIVE_START = 1.30, -- 地上溜め(+0.25s)＋跳躍後の空中回転蹴り開始（2.5x時 0.52秒）
+			ACTIVE_END = 1.80, -- 回転蹴りピーク（1.52秒）〜振り抜き終了（2.5x時 0.72秒）
+			GUARD_BREAK = true, -- 他の蹴りと同じく盾ガードを崩す
 		},
 	} :: { [string]: AttackHitboxConfig },
 
@@ -252,6 +262,7 @@ local CombatConfig = {
 	-- 戦闘 NPC（CombatNPC）AI 設定テーブル（間合い・攻撃/ガード・蹴り傾向を調整できます）
 	-- ========================================
 	NPC_AI_SETTINGS = {
+		WAIT_FOR_PLAYER_HIT_TO_START = true, -- ゲーム開始直後は待機し、プレイヤーが攻撃をヒットさせてから行動開始する
 		DETECT_RANGE = 45, -- プレイヤーを検知して対面行動を始める距離 [studs]
 		WALK_SPEED = 11.5, -- 通常（15スタッド以遠）の歩行速度 [studs/sec]
 		WALK_ANIMATION_ID = "rbxassetid://180426354", -- R6 標準歩行アニメーション
@@ -345,14 +356,32 @@ local CombatConfig = {
 	MMA_KICK_ATTACK = {
 		NAME = "Mma Kick_R6_Custom",
 		HIT_KEY = "MmaKick",
-		ANIMATION_ID = "rbxassetid://107515427290006",
-		DURATION = 2.03,
+		ANIMATION_ID = "rbxassetid://79750874069174",
+		DURATION = 1.53,
 		PLAYBACK_SPEED = 1.5, -- 再生速度（1.5 = 150%、変更すると硬直時間・当たり判定時間も連動します）
 		COOLDOWN = 0.15,
 		FADE_TIME = 0.08,
 		LUNGE_DISTANCE = 4.5,
 		LUNGE_SPEED = 12.0,
-		LUNGE_START_DELAY = 0.45,
+		LUNGE_START_DELAY = 0.06,
+		LUNGE_EASING_STYLE = Enum.EasingStyle.Cubic,
+		LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
+	} :: MmaKickAttackConfig,
+
+	-- ========================================
+	-- コンボ3発目派生：飛び回し蹴り モーション・前進設定（剣2連撃後→蹴りで派生・3連撃で終了）
+	-- ========================================
+	SPIN_KICK_ATTACK = {
+		NAME = "飛び回し蹴り",
+		HIT_KEY = "SpinKick",
+		ANIMATION_ID = "rbxassetid://72156021666551",
+		DURATION = 2.45,
+		PLAYBACK_SPEED = 2.5, -- 再生速度（2.5 = 250%、変更すると硬直時間・当たり判定時間も連動します）
+		COOLDOWN = 0.15,
+		FADE_TIME = 0.08,
+		LUNGE_DISTANCE = 5.5,
+		LUNGE_SPEED = 14.0,
+		LUNGE_START_DELAY = 0.95,
 		LUNGE_EASING_STYLE = Enum.EasingStyle.Cubic,
 		LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
 	} :: MmaKickAttackConfig,
@@ -400,11 +429,11 @@ local CombatConfig = {
 			LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
 		},
 		[3] = {
-			NAME = "Slash3_SpinDownRight",
+			NAME = "回転水平斬り",
 			HIT_KEY = "Slash3",
-			ANIMATION_ID = "rbxassetid://107136286986640",
-			DURATION = 0.72,
-			CANCEL_TIME = 0.72,
+			ANIMATION_ID = "rbxassetid://140543421281636",
+			DURATION = 0.70,
+			CANCEL_TIME = 0.70,
 			TRAIL_START_RATIO = 0.38,
 			TRAIL_END_RATIO = 0.72,
 			LUNGE_DISTANCE = 5.5,
@@ -476,6 +505,28 @@ function CombatConfig.getMmaKickMoveLockDuration(): number
 	local speed = if cfg.PLAYBACK_SPEED > 0 then cfg.PLAYBACK_SPEED else 1
 	local lungeEnd = (cfg.LUNGE_START_DELAY / speed) + CombatConfig.getMmaKickLungeDuration()
 	return math.max(CombatConfig.getMmaKickDuration(), lungeEnd)
+end
+
+function CombatConfig.getSpinKickDuration(): number
+	local cfg = CombatConfig.SPIN_KICK_ATTACK
+	local speed = if cfg.PLAYBACK_SPEED > 0 then cfg.PLAYBACK_SPEED else 1
+	return cfg.DURATION / speed
+end
+
+function CombatConfig.getSpinKickLungeDuration(): number
+	local cfg = CombatConfig.SPIN_KICK_ATTACK
+	if cfg.LUNGE_DISTANCE <= 0 or cfg.LUNGE_SPEED <= 0 then
+		return 0
+	end
+	local speed = if cfg.PLAYBACK_SPEED > 0 then cfg.PLAYBACK_SPEED else 1
+	return (cfg.LUNGE_DISTANCE / cfg.LUNGE_SPEED) / speed
+end
+
+function CombatConfig.getSpinKickMoveLockDuration(): number
+	local cfg = CombatConfig.SPIN_KICK_ATTACK
+	local speed = if cfg.PLAYBACK_SPEED > 0 then cfg.PLAYBACK_SPEED else 1
+	local lungeEnd = (cfg.LUNGE_START_DELAY / speed) + CombatConfig.getSpinKickLungeDuration()
+	return math.max(CombatConfig.getSpinKickDuration(), lungeEnd)
 end
 
 function CombatConfig.getDodgeDuration(): number

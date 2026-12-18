@@ -48,6 +48,7 @@ type NpcAgent = {
 	slashTracks: { [number]: AnimationTrack },
 	activeAttackTrack: AnimationTrack?,
 	attackToken: number,
+	isActivated: boolean,
 	state: "Idle" | "ApproachOpen" | "ApproachGuard" | "Slashing" | "Kicking" | "Retreating" | "Stunned",
 	isGuarding: boolean,
 	comboStep: number,
@@ -82,6 +83,7 @@ local CombatNpcAI = {}
 
 local hooks: NpcCombatHooks? = nil
 local agents: { [Model]: NpcAgent } = {}
+local combatEngaged = false
 
 local function randRange(minVal: number, maxVal: number): number
 	return minVal + math.random() * (maxVal - minVal)
@@ -535,6 +537,9 @@ function CombatNpcAI.onPlayerKickStarted(playerChar: Model)
 		if agent.dead or not agent.model.Parent or agent.humanoid.Health <= 0 then
 			continue
 		end
+		if not agent.isActivated then
+			continue
+		end
 		-- ガード接近中（15スタッド以内）かつ硬直していない場合のみ反応
 		if agent.state ~= "ApproachGuard" or not agent.isGuarding then
 			continue
@@ -555,6 +560,21 @@ function CombatNpcAI.onPlayerKickStarted(playerChar: Model)
 			agent.targetComboMax = if math.random() < aiCfg.COMBO3_CHANCE then 3 else 2
 			agent.forcedGuardUntil = 0
 			startNpcSlashStep(agent, 1, faceDir, now)
+		end
+	end
+end
+
+-- プレイヤーの攻撃が敵 NPC にヒットしたときに戦闘 AI を起動する
+-- （一度起動したら、その後のリスポーン・増員された敵も即座に行動を開始する）
+function CombatNpcAI.notifyPlayerHitNpc(_npcModel: Model?)
+	if combatEngaged then
+		return
+	end
+	combatEngaged = true
+	for _, agent in agents do
+		if not agent.dead and agent.model.Parent then
+			agent.isActivated = true
+			agent.model:SetAttribute("NpcActivated", true)
 		end
 	end
 end
@@ -680,6 +700,10 @@ function CombatNpcAI.register(model: Model)
 	alignOri.Parent = rootPart
 
 	local now = os.clock()
+	local startActivated = (not aiCfg.WAIT_FOR_PLAYER_HIT_TO_START) or combatEngaged
+	if not startActivated then
+		humanoid.WalkSpeed = 0
+	end
 	local agent: NpcAgent = {
 		model = model,
 		humanoid = humanoid,
@@ -692,6 +716,7 @@ function CombatNpcAI.register(model: Model)
 		slashTracks = slashTracks,
 		activeAttackTrack = nil,
 		attackToken = 0,
+		isActivated = startActivated,
 		state = "Idle",
 		isGuarding = false,
 		comboStep = 0,
@@ -723,6 +748,7 @@ function CombatNpcAI.register(model: Model)
 	}
 	agents[model] = agent
 
+	model:SetAttribute("NpcActivated", startActivated)
 	model:SetAttribute("IsGuarding", false)
 	model:SetAttribute("IsSlashing", false)
 	model:SetAttribute("IsKicking", false)
@@ -746,6 +772,15 @@ function CombatNpcAI.register(model: Model)
 
 		local curNow = os.clock()
 		local cfg = CombatConfig.NPC_AI_SETTINGS
+
+		-- 0. ゲーム開始直後の待機状態（プレイヤーが攻撃をヒットさせるまで行動しない）
+		if not agent.isActivated and agent.state ~= "Stunned" then
+			setNpcGuard(agent, false)
+			setWalkAnimPlaying(agent, false)
+			agent.humanoid:Move(Vector3.zero, false)
+			agent.humanoid.WalkSpeed = 0
+			return
+		end
 
 		-- 1. 被弾・弾かれ硬直中
 		if agent.state == "Stunned" then

@@ -1,7 +1,8 @@
 --!strict
 -- 左クリック: 3連撃コンボ（右クリックが押されていない場合）
 -- 1撃目後、2発目に右クリック押下中 + 左クリック: Mma Kick_R6_Custom 派生（2連撃で終了・ガード崩し）
--- ニュートラル時（または2撃目後）に右クリック押下中 + 左クリック: 前蹴り（FrontKick・ガード崩し）
+-- 剣2連撃後、3発目に右クリック押下中 + 左クリック: 飛び回し蹴り 派生（3連撃で終了・ガード崩し）
+-- ニュートラル時に右クリック押下中 + 左クリック: 前蹴り（FrontKick・ガード崩し）
 -- 右クリック長押し: 盾ガード（剣撃防御・微量ガードバック・ガード側有利フレーム・移動速度半分）
 -- シフト（＋WASD）: 3スタッド滑走ステップ（ドッジ）・移動開始から0.5秒間は打撃・蹴り無敵
 -- 被弾/弾かれ時: やられモーション（大・中・小）再生・硬直制御・ヒット演出表示
@@ -28,6 +29,7 @@ type CharacterTrackBundle = {
 	slashTracks: { [number]: AnimationTrack },
 	kickTrack: AnimationTrack?,
 	mmaKickTrack: AnimationTrack?,
+	spinKickTrack: AnimationTrack?,
 	guardTrack: AnimationTrack?,
 	dodgeTracks: { [string]: AnimationTrack },
 	hitReactTracks: { [string]: AnimationTrack },
@@ -89,7 +91,7 @@ local localGuardStunnedUntil = 0
 local localDodgeEndTime = 0
 local localDodgeCooldownUntil = 0
 local isLocalKicking = false
-local queuedNextAttack: ("Slash" | "Kick" | "MmaKick")? = nil
+local queuedNextAttack: ("Slash" | "Kick" | "MmaKick" | "SpinKick")? = nil
 
 local function isRightClickHeld(): boolean
 	return isRightMouseDown or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
@@ -146,6 +148,7 @@ local function loadLocalCharacterTracks(character: Model)
 
 	local kickTrack = loadTrack(animator, CombatConfig.KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local mmaKickTrack = loadTrack(animator, CombatConfig.MMA_KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local spinKickTrack = loadTrack(animator, CombatConfig.SPIN_KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local guardTrack = loadTrack(animator, CombatConfig.GUARD_ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 
 	local dodgeTracks: { [string]: AnimationTrack } = {}
@@ -176,6 +179,7 @@ local function loadLocalCharacterTracks(character: Model)
 		slashTracks = slashTracks,
 		kickTrack = kickTrack,
 		mmaKickTrack = mmaKickTrack,
+		spinKickTrack = spinKickTrack,
 		guardTrack = guardTrack,
 		dodgeTracks = dodgeTracks,
 		hitReactTracks = hitReactTracks,
@@ -232,8 +236,8 @@ local function setLocalGuardState(wantGuard: boolean, suppressServerNotify: bool
 	end
 	isLocalGuarding = wantGuard
 	if wantGuard then
-		-- 1撃目直後のコンボ受付中は右クリック→左クリックの MmaKick 派生を成立させるため comboStep=1 を維持する
-		if not (localComboStep == 1 and os.clock() <= localComboResetAt) then
+		-- 1撃目・2撃目直後のコンボ受付中は右クリック→左クリックの蹴り派生（MmaKick / SpinKick）を成立させるため comboStep を維持する
+		if not ((localComboStep == 1 or localComboStep == 2) and os.clock() <= localComboResetAt) then
 			localComboStep = 0
 			localComboResetAt = 0
 		end
@@ -958,6 +962,60 @@ local function executeLocalMmaKick(now: number)
 	combatActionEvent:FireServer("MmaKick")
 end
 
+local function executeLocalSpinKick(now: number)
+	local character = localPlayer.Character
+	if not character then
+		return
+	end
+
+	if not localBundle or localBundle.character ~= character then
+		loadLocalCharacterTracks(character)
+	end
+
+	local spinCfg = CombatConfig.SPIN_KICK_ATTACK
+	local speed = if spinCfg.PLAYBACK_SPEED > 0 then spinCfg.PLAYBACK_SPEED else 1
+	local duration = CombatConfig.getSpinKickDuration()
+	local moveLockDuration = CombatConfig.getSpinKickMoveLockDuration()
+
+	if isLocalGuarding then
+		setLocalGuardState(false, true)
+	end
+	clearLocalSwordTrail(character)
+
+	-- 剣2連撃後の3発目派生フィニッシュ（飛び回し蹴り）：3連撃でコンボ終了
+	isLocalKicking = true
+	localComboStep = 0
+	localComboResetAt = 0
+	localAttackStartTime = now
+	localAttackEndTime = now + duration
+	localCanChainAt = now + moveLockDuration
+	localFinishCooldownUntil = now + moveLockDuration + spinCfg.COOLDOWN
+	queuedNextAttack = nil
+
+	local bundle = localBundle
+	if bundle then
+		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
+			bundle.activeAttackTrack:Stop(spinCfg.FADE_TIME)
+		end
+		if bundle.spinKickTrack then
+			bundle.spinKickTrack:Play(spinCfg.FADE_TIME, 1, speed)
+			bundle.spinKickTrack:AdjustSpeed(speed)
+			bundle.activeAttackTrack = bundle.spinKickTrack
+		end
+	end
+
+	startLocalLunge(character, {
+		startDelay = spinCfg.LUNGE_START_DELAY / speed,
+		lungeDuration = CombatConfig.getSpinKickLungeDuration(),
+		lockDuration = moveLockDuration,
+		totalDistance = spinCfg.LUNGE_DISTANCE,
+		easingStyle = spinCfg.LUNGE_EASING_STYLE,
+		easingDirection = spinCfg.LUNGE_EASING_DIRECTION,
+	}, now)
+
+	combatActionEvent:FireServer("SpinKick")
+end
+
 local function handleLocalAttackInput()
 	if not canUseCombatInput() then
 		return
@@ -977,9 +1035,12 @@ local function handleLocalAttackInput()
 		end
 		if wantKick then
 			local isMmaBranch = (localComboStep == 1)
+			local isSpinBranch = (localComboStep == 2)
 			if now >= localCanChainAt then
 				if isMmaBranch then
 					executeLocalMmaKick(now)
+				elseif isSpinBranch then
+					executeLocalSpinKick(now)
 				else
 					executeLocalFrontKick(now)
 				end
@@ -987,7 +1048,10 @@ local function handleLocalAttackInput()
 				local curCfg = CombatConfig.getAttackConfig(localComboStep)
 				local elapsed = now - localAttackStartTime
 				if elapsed >= curCfg.DURATION * CombatConfig.COMBO_BUFFER_RATIO then
-					queuedNextAttack = if isMmaBranch then "MmaKick" else "Kick"
+					queuedNextAttack = if isMmaBranch
+						then "MmaKick"
+						elseif isSpinBranch then "SpinKick"
+						else "Kick"
 				end
 			end
 			return
@@ -1010,6 +1074,8 @@ local function handleLocalAttackInput()
 	if wantKick then
 		if localComboStep == 1 and now <= localComboResetAt then
 			executeLocalMmaKick(now)
+		elseif localComboStep == 2 and now <= localComboResetAt then
+			executeLocalSpinKick(now)
 		else
 			executeLocalFrontKick(now)
 		end
@@ -1198,7 +1264,7 @@ UserInputService.InputEnded:Connect(function(input: InputObject)
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then
 		local wasDown = isRightMouseDown
 		isRightMouseDown = false
-		if queuedNextAttack == "Kick" or queuedNextAttack == "MmaKick" then
+		if queuedNextAttack == "Kick" or queuedNextAttack == "MmaKick" or queuedNextAttack == "SpinKick" then
 			queuedNextAttack = nil
 		end
 		if isLocalGuarding then
@@ -1379,7 +1445,9 @@ RunService.Stepped:Connect(function(_, dt: number)
 	end
 
 	if queuedNextAttack and now >= localCanChainAt and canUseCombatInput() then
-		if queuedNextAttack == "MmaKick" or (isRightClickHeld() and localComboStep == 1) then
+		if queuedNextAttack == "SpinKick" or (isRightClickHeld() and localComboStep == 2) then
+			executeLocalSpinKick(now)
+		elseif queuedNextAttack == "MmaKick" or (isRightClickHeld() and localComboStep == 1) then
 			executeLocalMmaKick(now)
 		elseif queuedNextAttack == "Kick" or isRightClickHeld() then
 			executeLocalFrontKick(now)
