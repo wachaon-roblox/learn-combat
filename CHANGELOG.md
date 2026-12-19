@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-20
+
+### Added
+
+- **シールド＋ 2 連装フリントロック銃融合モデル（ガンシールド）**
+  - デフォルメ・超ローポリ（`990` 三角形・1 パーツ一体型）のガンシールドメッシュを新規作成し、`ReplicatedStorage/Equipment/MedievalShield.rbxm` を追加
+  - 銃身の太さを約 1.5 倍にし、2 本の銃身の間に銃口 1 本分程度の隙間を設けて盾下端の左右からコンパクトに銃口が突き出すシルエットへ調整
+  - 盾プレート表面を亀の甲羅のように中央へ軽く隆起させ、左右の縁が腕側へ緩やかに湾曲する凸曲面加工を適用（`MeshId: rbxassetid://124966658927113` / `TextureID: rbxassetid://100500411012672`）
+
+### Changed
+
+- **ゲーム内のすべての盾を新ガンシールドへ置き換え**
+  - 盾本体を縦横 1.2 倍（全体サイズ `2.02 × 2.70 × 1.02` スタッド）へ調整し、`GripAttachment` / `ShieldMotor6D.C1` の向き（Y 軸 `180°`）・位置を補正して、`ReplicatedStorage.Equipment.MedievalShield` および `Workspace` 全 4 体（`敵`・`ガードのみ`・`アニメーション再生`・`NPC_3連撃`）の盾を差し替え
+
 ## [0.7.0] - 2026-12-20
 
 ### Added
