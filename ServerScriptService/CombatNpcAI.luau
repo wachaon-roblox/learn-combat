@@ -1,5 +1,6 @@
 --!strict
--- 戦闘 NPC（CombatNPC）の AI モジュール
+-- 戦闘 NPC（敵 / IsCombatNPC=true）の AI モジュール
+-- ・ゲーム開始直後: プレイヤーが攻撃をヒットさせるまでその場で待機（WAIT_FOR_PLAYER_HIT_TO_START）
 -- ・15スタッド以遠: ガードせずまっすぐプレイヤーへ向かう
 -- ・15〜10スタッド: 盾ガードしながらまっすぐプレイヤーへ向かう
 -- ・10〜5スタッド: 前後左右のランダム移動（盾ガード／ノーガード歩行を混在）に加え、突然2連撃を仕掛ける
@@ -17,9 +18,13 @@ local TweenService = game:GetService("TweenService")
 
 local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
 
+-- 定数
+local COUNTER_COMBO3_RECOIL_GUARD_DURATION = 0.5
+
 export type NpcCombatHooks = {
 	startNpcHitbox: (npcModel: Model, hitKey: string, attackToken: number) -> (),
 	broadcastNpcSlash: (npcModel: Model, step: number) -> (),
+	stopHitReaction: ((npcModel: Model, fadeTime: number?) -> ())?,
 }
 
 type NpcLungeState = {
@@ -49,6 +54,9 @@ type NpcAgent = {
 	activeAttackTrack: AnimationTrack?,
 	attackToken: number,
 	isActivated: boolean,
+	isCounterCombo3Dummy: boolean,
+	pendingCounterCombo3: boolean,
+	pendingCounterCombo3Guard: boolean,
 	state: "Idle" | "ApproachOpen" | "ApproachGuard" | "Slashing" | "Kicking" | "Retreating" | "Stunned",
 	isGuarding: boolean,
 	comboStep: number,
@@ -60,11 +68,13 @@ type NpcAgent = {
 	retreatEndTime: number,
 	slashWindowEndAt: number,
 	forcedGuardUntil: number,
+	forcedNoGuardUntil: number,
 	stunEndTime: number,
 	guardStunEndTime: number,
 	pendingCounterSlash: boolean,
 	pendingFollowupCombo3: boolean,
 	pendingAfterSlash2: boolean,
+	pendingSlash3Guard: ("Guard" | "NoGuard")?,
 	playerGuardTime: number,
 	playerGuardKickThreshold: number,
 	kickCooldownUntil: number,
@@ -524,7 +534,7 @@ function CombatNpcAI.isInSlashWindow(model: Model): boolean
 	return os.clock() <= agent.slashWindowEndAt
 end
 
--- ガード接近中にプレイヤーがキック（FrontKick / MmaKick）を出した瞬間、約1/3で剣撃コンボで潰す
+-- ガード接近中にプレイヤーがキック（FrontKick / MmaKick / SpinKick）を出した瞬間、約1/3で剣撃コンボで潰す
 function CombatNpcAI.onPlayerKickStarted(playerChar: Model)
 	local pRoot = playerChar:FindFirstChild("HumanoidRootPart")
 	if not pRoot or not pRoot:IsA("BasePart") then
@@ -537,7 +547,7 @@ function CombatNpcAI.onPlayerKickStarted(playerChar: Model)
 		if agent.dead or not agent.model.Parent or agent.humanoid.Health <= 0 then
 			continue
 		end
-		if not agent.isActivated then
+		if not agent.isActivated or agent.isCounterCombo3Dummy then
 			continue
 		end
 		-- ガード接近中（15スタッド以内）かつ硬直していない場合のみ反応
@@ -560,6 +570,59 @@ function CombatNpcAI.onPlayerKickStarted(playerChar: Model)
 			agent.targetComboMax = if math.random() < aiCfg.COMBO3_CHANCE then 3 else 2
 			agent.forcedGuardUntil = 0
 			startNpcSlashStep(agent, 1, faceDir, now)
+		end
+	end
+end
+
+-- プレイヤーがコンボ3撃目の剣撃（Slash3）を開始した際、射程内の敵 NPC が 80% の確率でガードを試みる
+function CombatNpcAI.notifyPlayerSlash3(playerChar: Model)
+	local pRoot = playerChar:FindFirstChild("HumanoidRootPart")
+	local aiCfg = CombatConfig.NPC_AI_SETTINGS
+	local now = os.clock()
+
+	if not pRoot or not pRoot:IsA("BasePart") then
+		return
+	end
+
+	for _, agent in agents do
+		local diff: Vector3
+		local dist: number
+		local faceDir: Vector3
+		local willGuard: boolean
+
+		if agent.dead or not agent.model.Parent or agent.humanoid.Health <= 0 then
+			continue
+		end
+		if not agent.isActivated or agent.isCounterCombo3Dummy then
+			continue
+		end
+
+		diff = Vector3.new(pRoot.Position.X - agent.rootPart.Position.X, 0, pRoot.Position.Z - agent.rootPart.Position.Z)
+		dist = diff.Magnitude
+		if dist > aiCfg.SLASH3_GUARD_REACT_RANGE or dist <= 1e-4 then
+			continue
+		end
+
+		faceDir = diff / dist
+		willGuard = math.random() < aiCfg.SLASH3_GUARD_CHANCE
+
+		if agent.state == "Stunned" then
+			-- 2撃目被弾などで硬直中の場合、硬直解除直後に 80% でガード / 20% で非ガードを選択する
+			agent.pendingSlash3Guard = if willGuard then "Guard" else "NoGuard"
+		elseif agent.state == "Idle" or agent.state == "ApproachOpen" or agent.state == "ApproachGuard" then
+			if willGuard then
+				agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDir)
+				agent.pendingCounterSlash = false
+				agent.forcedNoGuardUntil = 0
+				agent.state = "ApproachGuard"
+				agent.forcedGuardUntil = now + aiCfg.SLASH3_GUARD_DURATION
+				setNpcGuard(agent, true)
+			else
+				agent.forcedGuardUntil = 0
+				agent.forcedNoGuardUntil = now + aiCfg.SLASH3_GUARD_DURATION
+				agent.state = "ApproachOpen"
+				setNpcGuard(agent, false)
+			end
 		end
 	end
 end
@@ -614,13 +677,33 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 	agent.pendingCounterSlash = false
 	agent.pendingFollowupCombo3 = false
 	agent.forcedGuardUntil = 0
-	-- プレイヤーの連撃を2発目まで喰らった場合のみ、硬直明けの50%ガード/50%2連撃分岐を予約する
-	agent.pendingAfterSlash2 = (hitKey == "Slash2")
+	agent.forcedNoGuardUntil = 0
+	agent.pendingSlash3Guard = nil
+	if agent.isCounterCombo3Dummy then
+		-- NPC_3連撃:
+		-- ・自分の攻撃がガードされて弾かれた場合（"Recoil"）: 硬直解除直後に 0.5 秒だけガードする
+		-- ・プレイヤーから攻撃を当てられた場合（hitKey ~= nil）: 硬直解除直後に 1 回だけ 3 連撃を返す
+		if hitKey == "Recoil" then
+			agent.pendingCounterCombo3 = false
+			agent.pendingCounterCombo3Guard = true
+		elseif hitKey ~= nil then
+			agent.pendingCounterCombo3 = true
+			agent.pendingCounterCombo3Guard = false
+		else
+			agent.pendingCounterCombo3 = false
+			agent.pendingCounterCombo3Guard = false
+		end
+		agent.pendingAfterSlash2 = false
+	else
+		-- プレイヤーの連撃を2発目まで喰らった場合のみ、硬直明けの50%ガード/50%2連撃分岐を予約する
+		agent.pendingAfterSlash2 = (hitKey == "Slash2")
+	end
 	agent.comboStep = 0
 	agent.isSuddenMidCombo = false
 	agent.comboLandedHit = false
 	agent.state = "Stunned"
-	agent.stunEndTime = math.max(agent.stunEndTime, now + stunDuration)
+	-- よろけ中 1.5 秒以内に追撃を喰らった場合も、よろけを解除して新しい攻撃の硬直時間で上書きする
+	agent.stunEndTime = now + stunDuration
 	agent.model:SetAttribute("IsSlashing", false)
 	agent.model:SetAttribute("IsKicking", false)
 	agent.model:SetAttribute("IsRetreating", false)
@@ -646,6 +729,14 @@ function CombatNpcAI.onGuardBlocked(model: Model, guardStun: number)
 	agent.humanoid.WalkSpeed = 0
 	setWalkAnimPlaying(agent, false)
 
+	if agent.isCounterCombo3Dummy then
+		-- NPC_3連撃: 0.5 秒ガード中にプレイヤーの剣撃をガード成功したら、ガード硬直明けにそのまま 3 連撃で反撃する
+		agent.pendingCounterCombo3 = true
+		agent.pendingCounterCombo3Guard = false
+		agent.forcedGuardUntil = 0
+		return
+	end
+
 	-- ガード成功時の有利フレームを活かし、高確率で反撃の剣撃を狙う
 	if math.random() < aiCfg.COUNTER_SLASH_CHANCE then
 		agent.pendingCounterSlash = true
@@ -653,7 +744,9 @@ function CombatNpcAI.onGuardBlocked(model: Model, guardStun: number)
 end
 
 function CombatNpcAI.register(model: Model)
-	if model:GetAttribute("IsCombatNPC") ~= true or agents[model] then
+	local isCombatNpc = model:GetAttribute("IsCombatNPC") == true
+	local isCounterCombo3Dummy = model:GetAttribute("CounterCombo3Dummy") == true
+	if (not isCombatNpc and not isCounterCombo3Dummy) or agents[model] then
 		return
 	end
 
@@ -700,8 +793,8 @@ function CombatNpcAI.register(model: Model)
 	alignOri.Parent = rootPart
 
 	local now = os.clock()
-	local startActivated = (not aiCfg.WAIT_FOR_PLAYER_HIT_TO_START) or combatEngaged
-	if not startActivated then
+	local startActivated = if isCounterCombo3Dummy then true else ((not aiCfg.WAIT_FOR_PLAYER_HIT_TO_START) or combatEngaged)
+	if not startActivated or isCounterCombo3Dummy then
 		humanoid.WalkSpeed = 0
 	end
 	local agent: NpcAgent = {
@@ -717,6 +810,9 @@ function CombatNpcAI.register(model: Model)
 		activeAttackTrack = nil,
 		attackToken = 0,
 		isActivated = startActivated,
+		isCounterCombo3Dummy = isCounterCombo3Dummy,
+		pendingCounterCombo3 = false,
+		pendingCounterCombo3Guard = false,
 		state = "Idle",
 		isGuarding = false,
 		comboStep = 0,
@@ -728,11 +824,13 @@ function CombatNpcAI.register(model: Model)
 		retreatEndTime = 0,
 		slashWindowEndAt = 0,
 		forcedGuardUntil = 0,
+		forcedNoGuardUntil = 0,
 		stunEndTime = 0,
 		guardStunEndTime = 0,
 		pendingCounterSlash = false,
 		pendingFollowupCombo3 = false,
 		pendingAfterSlash2 = false,
+		pendingSlash3Guard = nil,
 		playerGuardTime = 0,
 		playerGuardKickThreshold = randRange(aiCfg.PLAYER_GUARD_KICK_DELAY_MIN, aiCfg.PLAYER_GUARD_KICK_DELAY_MAX),
 		kickCooldownUntil = 0,
@@ -782,6 +880,107 @@ function CombatNpcAI.register(model: Model)
 			return
 		end
 
+		-- 0.5. NPC_3連撃（CounterCombo3Dummy）専用ループ：
+		-- ・攻撃を当てられたとき: 硬直明けに 1 回だけ 3 連撃を出し、終了後は待機に戻る
+		-- ・自分の攻撃をガードされたとき: 弾かれ硬直が切れた瞬間に 0.5 秒だけガードする
+		-- ・その 0.5 秒ガード中にプレイヤーの剣撃をガード成功したとき: ガード硬直明けにそのまま 3 連撃で反撃する
+		if agent.isCounterCombo3Dummy then
+			local function getCounterDummyFaceDir(targetRoot: BasePart?): Vector3
+				local fDir = Vector3.new(rootPart.CFrame.LookVector.X, 0, rootPart.CFrame.LookVector.Z)
+				if targetRoot then
+					local toT = Vector3.new(targetRoot.Position.X - rootPart.Position.X, 0, targetRoot.Position.Z - rootPart.Position.Z)
+					if toT.Magnitude > 1e-4 then
+						return toT.Unit
+					end
+				end
+				if fDir.Magnitude > 1e-4 then
+					return fDir.Unit
+				end
+				return Vector3.new(0, 0, -1)
+			end
+
+			if agent.state == "Stunned" then
+				if curNow < agent.stunEndTime then
+					agent.humanoid:Move(Vector3.zero, false)
+					agent.humanoid.WalkSpeed = 0
+					return
+				end
+				if hooks and hooks.stopHitReaction then
+					hooks.stopHitReaction(agent.model, 0.10)
+				end
+				local _, targetRoot = findNearestPlayerTarget(agent)
+				local fDir = getCounterDummyFaceDir(targetRoot)
+				if agent.pendingCounterCombo3Guard then
+					agent.pendingCounterCombo3Guard = false
+					agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, fDir)
+					agent.state = "ApproachGuard"
+					agent.forcedGuardUntil = curNow + COUNTER_COMBO3_RECOIL_GUARD_DURATION
+					setNpcGuard(agent, true)
+					return
+				end
+				if agent.pendingCounterCombo3 then
+					agent.pendingCounterCombo3 = false
+					agent.targetComboMax = CombatConfig.MAX_COMBO_STEP
+					startNpcSlashStep(agent, 1, fDir, curNow, false)
+					return
+				end
+				agent.state = "Idle"
+				return
+			elseif agent.state == "Slashing" then
+				local _, targetRoot = findNearestPlayerTarget(agent)
+				updateNpcLunge(agent, curNow, dt, targetRoot)
+				if agent.comboStep < agent.targetComboMax and curNow >= agent.canChainAt then
+					local fDir = getCounterDummyFaceDir(targetRoot)
+					startNpcSlashStep(agent, agent.comboStep + 1, fDir, curNow, false)
+					return
+				end
+				if curNow >= agent.attackEndTime then
+					stopNpcLunge(agent)
+					agent.comboStep = 0
+					agent.isSuddenMidCombo = false
+					agent.comboLandedHit = false
+					agent.slashWindowEndAt = 0
+					agent.model:SetAttribute("IsSlashing", false)
+					agent.model:SetAttribute("ComboStep", 0)
+					agent.state = "Idle"
+				end
+				return
+			elseif curNow < agent.guardStunEndTime then
+				-- 0.5 秒ガード成功後の短いガード硬直中
+				agent.humanoid:Move(Vector3.zero, false)
+				agent.humanoid.WalkSpeed = 0
+				setWalkAnimPlaying(agent, false)
+				setNpcGuard(agent, true)
+				return
+			elseif agent.pendingCounterCombo3 then
+				-- 0.5 秒ガードでプレイヤーの剣撃をガード成功した直後：そのまま 3 連撃で反撃
+				agent.pendingCounterCombo3 = false
+				local _, targetRoot = findNearestPlayerTarget(agent)
+				local fDir = getCounterDummyFaceDir(targetRoot)
+				agent.targetComboMax = CombatConfig.MAX_COMBO_STEP
+				startNpcSlashStep(agent, 1, fDir, curNow, false)
+				return
+			elseif curNow < agent.forcedGuardUntil then
+				-- 弾かれ硬直明けの 0.5 秒間ガード維持
+				local _, targetRoot = findNearestPlayerTarget(agent)
+				local fDir = getCounterDummyFaceDir(targetRoot)
+				agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, fDir)
+				agent.state = "ApproachGuard"
+				setNpcGuard(agent, true)
+				setWalkAnimPlaying(agent, false)
+				agent.humanoid:Move(Vector3.zero, false)
+				agent.humanoid.WalkSpeed = 0
+				return
+			end
+
+			agent.state = "Idle"
+			setNpcGuard(agent, false)
+			setWalkAnimPlaying(agent, false)
+			agent.humanoid:Move(Vector3.zero, false)
+			agent.humanoid.WalkSpeed = 0
+			return
+		end
+
 		-- 1. 被弾・弾かれ硬直中
 		if agent.state == "Stunned" then
 			if curNow < agent.stunEndTime then
@@ -790,8 +989,39 @@ function CombatNpcAI.register(model: Model)
 				return
 			end
 
-			-- 硬直解除：2発目（Slash2）まで喰らった直後の 50%ガード / 50% 2連撃分岐
+			-- 硬直解除：再生中のよろけ・やられモーションを停止し、3撃目（Slash3）への 80% ガード試行を最優先で処理
+			if hooks and hooks.stopHitReaction then
+				hooks.stopHitReaction(agent.model, 0.10)
+			end
 			local targetChar, targetRoot, dist = findNearestPlayerTarget(agent)
+			if agent.pendingSlash3Guard ~= nil then
+				local slash3Decision = agent.pendingSlash3Guard
+				agent.pendingSlash3Guard = nil
+				agent.pendingAfterSlash2 = false
+				if targetChar and targetRoot then
+					local toT = Vector3.new(targetRoot.Position.X - rootPart.Position.X, 0, targetRoot.Position.Z - rootPart.Position.Z)
+					local fDir = if toT.Magnitude > 1e-4 then toT.Unit else Vector3.new(0, 0, -1)
+					agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, fDir)
+
+					if slash3Decision == "Guard" then
+						-- 80%: 即座にガードして3撃目の剣撃を防ぐ
+						agent.forcedNoGuardUntil = 0
+						agent.state = "ApproachGuard"
+						agent.forcedGuardUntil = curNow + cfg.SLASH3_GUARD_DURATION
+						setNpcGuard(agent, true)
+						return
+					else
+						-- 20%: ガードせず3撃目に備えない（無防備状態）
+						agent.forcedGuardUntil = 0
+						agent.forcedNoGuardUntil = curNow + cfg.SLASH3_GUARD_DURATION
+						agent.state = "ApproachOpen"
+						setNpcGuard(agent, false)
+						agent.nextDecisionAt = curNow + 0.35
+						return
+					end
+				end
+			end
+
 			if agent.pendingAfterSlash2 then
 				agent.pendingAfterSlash2 = false
 				if targetChar and targetRoot then
@@ -969,7 +1199,7 @@ function CombatNpcAI.register(model: Model)
 			return
 		end
 
-		if dist > cfg.GUARD_STRAIGHT_RANGE then
+		if dist > cfg.GUARD_STRAIGHT_RANGE and curNow >= agent.forcedNoGuardUntil then
 			-- 【15〜10スタッド】ガードしてまっすぐプレイヤーへ向かう
 			agent.state = "ApproachGuard"
 			setNpcGuard(agent, true)
@@ -981,7 +1211,7 @@ function CombatNpcAI.register(model: Model)
 
 		if dist > cfg.CLOSE_COMBAT_RANGE and curNow >= agent.forcedGuardUntil then
 			-- 【10〜5スタッド】前後左右ランダム移動（盾ガード／ノーガード歩行を混在）＋突然の2連撃
-			if curNow >= agent.nextMidSuddenAt then
+			if curNow >= agent.nextMidSuddenAt and curNow >= agent.forcedNoGuardUntil then
 				agent.nextMidSuddenAt = curNow + randRange(cfg.MID_SUDDEN_COMBO_INTERVAL_MIN, cfg.MID_SUDDEN_COMBO_INTERVAL_MAX)
 				if math.random() < cfg.MID_SUDDEN_COMBO_CHANCE then
 					agent.targetComboMax = 2
@@ -991,7 +1221,7 @@ function CombatNpcAI.register(model: Model)
 			end
 
 			local walkAnimSpeed = 0.55
-			if agent.midWalkNoGuard then
+			if agent.midWalkNoGuard or curNow < agent.forcedNoGuardUntil then
 				-- 盾を構えないで前後左右にランダム移動
 				agent.state = "ApproachOpen"
 				setNpcGuard(agent, false)
@@ -1016,9 +1246,15 @@ function CombatNpcAI.register(model: Model)
 		end
 
 		-- 【5〜0スタッド】ガードしながら相手の方を向き、前後左右にランダム移動しつつ戦闘アルゴリズムを実行
-		agent.state = "ApproachGuard"
-		setNpcGuard(agent, true)
-		agent.humanoid.WalkSpeed = cfg.WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
+		if curNow < agent.forcedNoGuardUntil then
+			agent.state = "ApproachOpen"
+			setNpcGuard(agent, false)
+			agent.humanoid.WalkSpeed = cfg.WALK_SPEED
+		else
+			agent.state = "ApproachGuard"
+			setNpcGuard(agent, true)
+			agent.humanoid.WalkSpeed = cfg.WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
+		end
 
 		if curNow >= agent.forcedGuardUntil then
 			-- プレイヤーがずっとガードし続けている場合は、たまに前蹴りを打つ

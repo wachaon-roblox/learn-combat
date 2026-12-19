@@ -2,11 +2,11 @@
 -- プレイヤーのスポーン時に中世の剣（右手）と盾（左手）を自動装備するサーバー処理
 -- ※ アニメーションのボーン名（MedievalSword / MedievalShield）と一致させて Motor6D 接続する
 
+-- サービスの取得
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local EQUIPMENT_FOLDER_NAME = "Equipment"
-
+-- 型定義
 type EquipmentSlot = {
 	assetName: string,
 	equippedName: string,
@@ -15,6 +15,9 @@ type EquipmentSlot = {
 	armOffset: CFrame,
 	jointName: string,
 }
+
+-- 定数
+local EQUIPMENT_FOLDER_NAME = "Equipment"
 
 -- 剣の向き: 刃先(+Y)を前方(-Z)から15度上向き、クロスガード幅(+X)を上下(+Y)方向へ揃える
 local SWORD_BASE_ROT = CFrame.fromMatrix(

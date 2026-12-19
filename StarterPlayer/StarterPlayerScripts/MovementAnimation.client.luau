@@ -1,0 +1,380 @@
+--!strict
+--[[
+	MovementAnimation.client.luau
+
+	【機能概要】
+	- カメラ基準の移動角度に応じて 8 方向の歩行・走行アニメーションを自動切り替えする
+	- ジャンプ時の専用アニメーションを再生する
+	- 既存のシフトロック制御（CameraController）、移動速度・スプリント・ドッジ・ガード・スタミナ制御（CombatClient / CombatServer / StaminaServer）をそのまま維持し、状態属性に連動してモーションのみ制御する
+	  - スプリント中（IsSprinting == true）: Run 系モーション
+	  - 通常歩行・ガード歩行中: Walk 系モーション（ガード歩行中は移動速度に合わせて再生速度を半分に補正）
+	  - 攻撃・蹴り・ドッジ・硬直中: 移動・ジャンプモーションを自動停止
+	- ログイン後スポーンおよび死亡後リスポーンのたびにアニメーションを再バインドする
+]]
+
+-- サービスの取得
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+-- モジュールスクリプトの取得
+local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
+
+-- 親オブジェクト経由の取得
+local localPlayer = Players.LocalPlayer
+
+-- 定数
+local MOVEMENT_CFG = CombatConfig.MOVEMENT_ANIMATIONS
+local ANIMATION_IDS = MOVEMENT_CFG.ANIMATION_IDS
+
+-- 型定義
+type LoadedTrackEntry = {
+	track: AnimationTrack,
+	anim: Animation,
+}
+
+type CharacterLocomotionBundle = {
+	character: Model,
+	humanoid: Humanoid,
+	tracks: { [string]: LoadedTrackEntry },
+}
+
+-- ファイル内の変数
+local activeBundle: CharacterLocomotionBundle? = nil
+local currentAnimName: string? = nil
+local currentAnimSpeed: number = 0
+local isJumping: boolean = false
+local stateChangedConn: RBXScriptConnection? = nil
+
+--------------------------------------------------------------------------------
+-- ヘルパー関数
+--------------------------------------------------------------------------------
+
+local function getOrCreateAnimator(humanoid: Humanoid): Animator
+	local existing = humanoid:FindFirstChildOfClass("Animator")
+	if existing then
+		return existing
+	end
+	local animator = Instance.new("Animator")
+	animator.Parent = humanoid
+	return animator
+end
+
+-- シフトロック判定（既存の CameraController によるマウスロック制御を参照）
+local function isShiftLocked(): boolean
+	return UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+		or not UserInputService.MouseIconEnabled
+end
+
+-- カメラ基準の移動角度取得（0〜360度）
+local function getMoveAngle(moveDir: Vector3, camera: Camera): number
+	local angle = math.deg(
+		math.atan2(moveDir.X, moveDir.Z)
+			- math.atan2(camera.CFrame.LookVector.X, camera.CFrame.LookVector.Z)
+	)
+	return (angle + 360) % 360
+end
+
+-- 攻撃・蹴り・ドッジ・硬直中など、移動・ジャンプモーションを抑止すべき状態か判定
+local function isCombatActionBlockingMovement(character: Model, humanoid: Humanoid): boolean
+	if humanoid.Health <= 0 or humanoid.Sit or humanoid.PlatformStand then
+		return true
+	end
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true then
+		return true
+	end
+	if localPlayer:GetAttribute("IsDashing") == true then
+		return true
+	end
+	if
+		character:GetAttribute("IsSlashing") == true
+		or character:GetAttribute("IsKicking") == true
+		or character:GetAttribute("IsDodging") == true
+		or character:GetAttribute("IsStunned") == true
+		or character:GetAttribute("IsGuardStunned") == true
+	then
+		return true
+	end
+	if humanoid.WalkSpeed <= 0.01 then
+		return true
+	end
+	return false
+end
+
+local function isPlayerSprinting(character: Model): boolean
+	return localPlayer:GetAttribute("IsSprinting") == true
+		or character:GetAttribute("IsSprinting") == true
+end
+
+local function isPlayerGuarding(character: Model): boolean
+	return character:GetAttribute("IsGuarding") == true
+end
+
+local function stopCurrentMovementAnim(fadeTime: number?)
+	local bundle = activeBundle
+	if currentAnimName and bundle then
+		local entry = bundle.tracks[currentAnimName]
+		if entry and entry.track.IsPlaying then
+			entry.track:Stop(fadeTime or MOVEMENT_CFG.FADE_TIME)
+		end
+	end
+	currentAnimName = nil
+	currentAnimSpeed = 0
+end
+
+local function stopJumpAnim(fadeTime: number?)
+	local bundle = activeBundle
+	if bundle then
+		local jumpEntry = bundle.tracks.Jump
+		if jumpEntry and jumpEntry.track.IsPlaying then
+			jumpEntry.track:Stop(fadeTime or MOVEMENT_CFG.JUMP_FADE_TIME)
+		end
+	end
+end
+
+local function resolveDirectionalAnimName(moveDir: Vector3, camera: Camera, shiftLocked: boolean, isRunning: boolean): string
+	if not shiftLocked then
+		return if isRunning then "RunForward" else "WalkForward"
+	end
+
+	local angle = getMoveAngle(moveDir, camera)
+
+	if isRunning then
+		if angle >= 337.5 or angle < 22.5 then
+			return "RunForward"
+		elseif angle < 67.5 then
+			return "RunForwardRight"
+		elseif angle < 112.5 then
+			return "RunRight"
+		elseif angle < 157.5 then
+			return "WalkBackwardRight"
+		elseif angle < 202.5 then
+			return "WalkBackward"
+		elseif angle < 247.5 then
+			return "WalkBackwardLeft"
+		elseif angle < 292.5 then
+			return "RunLeft"
+		else
+			return "RunForwardLeft"
+		end
+	else
+		if angle >= 337.5 or angle < 22.5 then
+			return "WalkForward"
+		elseif angle < 67.5 then
+			return "WalkForwardRight"
+		elseif angle < 112.5 then
+			return "WalkRight"
+		elseif angle < 157.5 then
+			return "WalkBackwardRight"
+		elseif angle < 202.5 then
+			return "WalkBackward"
+		elseif angle < 247.5 then
+			return "WalkBackwardLeft"
+		elseif angle < 292.5 then
+			return "WalkLeft"
+		else
+			return "WalkForwardLeft"
+		end
+	end
+end
+
+local function cleanupBundle()
+	stopCurrentMovementAnim(0)
+	stopJumpAnim(0)
+	isJumping = false
+
+	if stateChangedConn then
+		stateChangedConn:Disconnect()
+		stateChangedConn = nil
+	end
+
+	local bundle = activeBundle
+	activeBundle = nil
+	if bundle then
+		for _, entry in pairs(bundle.tracks) do
+			if entry.track.IsPlaying then
+				entry.track:Stop(0)
+			end
+			entry.anim:Destroy()
+		end
+	end
+end
+
+local function bindCharacter(character: Model)
+	cleanupBundle()
+
+	local humanoid = character:WaitForChild("Humanoid", 10)
+	if not humanoid or not humanoid:IsA("Humanoid") then
+		return
+	end
+	if localPlayer.Character ~= character then
+		return
+	end
+
+	local animator = getOrCreateAnimator(humanoid)
+	local tracks: { [string]: LoadedTrackEntry } = {}
+
+	for name, animId in pairs(ANIMATION_IDS) do
+		if animId ~= "" then
+			local anim = Instance.new("Animation")
+			anim.Name = "Locomotion_" .. name
+			anim.AnimationId = animId
+
+			local ok, track = pcall(function()
+				return animator:LoadAnimation(anim)
+			end)
+
+			if ok and track then
+				if name == "Jump" then
+					track.Priority = Enum.AnimationPriority.Action
+					track.Looped = false
+				else
+					track.Priority = Enum.AnimationPriority.Movement
+					track.Looped = true
+				end
+
+				tracks[name] = {
+					track = track,
+					anim = anim,
+				}
+			else
+				anim:Destroy()
+				warn(string.format("[MovementAnimation] Failed to load %s (%s): %s", name, animId, tostring(track)))
+			end
+		end
+	end
+
+	if localPlayer.Character ~= character then
+		for _, entry in pairs(tracks) do
+			entry.anim:Destroy()
+		end
+		return
+	end
+
+	activeBundle = {
+		character = character,
+		humanoid = humanoid,
+		tracks = tracks,
+	}
+
+	-- ジャンプ状態管理
+	stateChangedConn = humanoid.StateChanged:Connect(function(_, newState: Enum.HumanoidStateType)
+		local bundle = activeBundle
+		if not bundle or bundle.character ~= character then
+			return
+		end
+
+		if newState == Enum.HumanoidStateType.Jumping then
+			if isCombatActionBlockingMovement(character, humanoid) then
+				return
+			end
+
+			isJumping = true
+			stopCurrentMovementAnim(MOVEMENT_CFG.JUMP_FADE_TIME)
+
+			local jumpEntry = bundle.tracks.Jump
+			if jumpEntry then
+				jumpEntry.track:Play(MOVEMENT_CFG.JUMP_FADE_TIME)
+				jumpEntry.track:AdjustSpeed(MOVEMENT_CFG.JUMP_SPEED)
+			end
+		elseif
+			newState == Enum.HumanoidStateType.Landed
+			or newState == Enum.HumanoidStateType.Running
+			or newState == Enum.HumanoidStateType.RunningNoPhysics
+			or newState == Enum.HumanoidStateType.Climbing
+			or newState == Enum.HumanoidStateType.Swimming
+			or newState == Enum.HumanoidStateType.Seated
+			or newState == Enum.HumanoidStateType.Dead
+		then
+			isJumping = false
+		end
+	end)
+end
+
+--------------------------------------------------------------------------------
+-- キャラクター監視・メインループ
+--------------------------------------------------------------------------------
+
+if localPlayer.Character then
+	task.spawn(bindCharacter, localPlayer.Character)
+end
+
+localPlayer.CharacterAdded:Connect(function(character: Model)
+	task.spawn(bindCharacter, character)
+end)
+
+localPlayer.CharacterRemoving:Connect(function(character: Model)
+	if activeBundle and activeBundle.character == character then
+		cleanupBundle()
+	end
+end)
+
+RunService.RenderStepped:Connect(function()
+	local bundle = activeBundle
+	if not bundle then
+		return
+	end
+
+	local character = bundle.character
+	local humanoid = bundle.humanoid
+	if not character.Parent or not humanoid.Parent then
+		cleanupBundle()
+		return
+	end
+
+	-- 攻撃・蹴り・ドッジ・硬直中などは移動/ジャンプモーションを停止
+	if isCombatActionBlockingMovement(character, humanoid) then
+		stopCurrentMovementAnim(0.08)
+		if isJumping then
+			isJumping = false
+			stopJumpAnim(0.08)
+		end
+		return
+	end
+
+	if isJumping then
+		return
+	end
+
+	local camera = Workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	local moveDir = humanoid.MoveDirection
+	if moveDir.Magnitude > MOVEMENT_CFG.MOVE_THRESHOLD then
+		local shiftLocked = isShiftLocked()
+		local isRunning = isPlayerSprinting(character)
+		local isGuarding = isPlayerGuarding(character)
+		local animName = resolveDirectionalAnimName(moveDir, camera, shiftLocked, isRunning)
+
+		-- 走行（Run*）は専用速度倍率（90%）、ガード歩行中は移動速度倍率（0.5倍）に合わせて補正
+		local targetSpeed = if string.sub(animName, 1, 3) == "Run"
+			then MOVEMENT_CFG.RUN_SPEED_COEFFICIENT
+			else MOVEMENT_CFG.BASE_SPEED_COEFFICIENT
+		if isGuarding and not isRunning then
+			targetSpeed *= CombatConfig.GUARD_SPEED_MULTIPLIER
+		end
+
+		local entry = bundle.tracks[animName]
+		if not entry then
+			stopCurrentMovementAnim(MOVEMENT_CFG.FADE_TIME)
+			return
+		end
+
+		if currentAnimName ~= animName or not entry.track.IsPlaying then
+			stopCurrentMovementAnim(MOVEMENT_CFG.FADE_TIME)
+			currentAnimName = animName
+			currentAnimSpeed = targetSpeed
+			entry.track:Play(MOVEMENT_CFG.FADE_TIME, 1, targetSpeed)
+			entry.track:AdjustWeight(1)
+		elseif math.abs(currentAnimSpeed - targetSpeed) > 1e-3 then
+			currentAnimSpeed = targetSpeed
+			entry.track:AdjustSpeed(targetSpeed)
+		end
+	else
+		stopCurrentMovementAnim(MOVEMENT_CFG.FADE_TIME)
+	end
+end)

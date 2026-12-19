@@ -1,5 +1,5 @@
 --!strict
--- 戦闘アクションのダメージ・当たり判定・ガード有利・やられモーション・移動・前進・アニメーションID設定モジュール
+-- 戦闘アクションのダメージ・当たり判定・ガード有利・やられモーション・SFX・NPC AI・スタミナ/バーンアウト・移動/ドッジ/スプリント・アニメーションID設定モジュール
 -- ※ このファイル冒頭の設定テーブルの数値を変更するだけで、攻撃力・ガードバック・有利硬直・当たり判定等を自由に調整できます
 
 export type SoundEffectConfig = {
@@ -9,7 +9,7 @@ export type SoundEffectConfig = {
 	PITCH_VARIATION: number,
 }
 
-export type HitReactionKey = "Small" | "Medium" | "Large" | "FaceCrumple"
+export type HitReactionKey = "Small" | "Medium" | "Large" | "FaceCrumple" | "Blowback"
 
 export type HitReactionConfig = {
 	NAME: string,
@@ -29,6 +29,8 @@ export type AttackHitboxConfig = {
 	ACTIVE_START: number,
 	ACTIVE_END: number,
 	GUARD_BREAK: boolean,
+	UNBLOCKABLE: boolean?,
+	PIERCE_INVINCIBILITY: boolean?,
 }
 
 export type ComboAttackConfig = {
@@ -51,6 +53,7 @@ export type KickAttackConfig = {
 	HIT_KEY: string,
 	ANIMATION_ID: string,
 	DURATION: number,
+	EXTRA_RECOVERY: number,
 	COOLDOWN: number,
 	FADE_TIME: number,
 	LUNGE_DISTANCE: number,
@@ -66,9 +69,55 @@ export type MmaKickAttackConfig = {
 	ANIMATION_ID: string,
 	DURATION: number,
 	PLAYBACK_SPEED: number,
+	EXTRA_RECOVERY: number,
 	COOLDOWN: number,
 	FADE_TIME: number,
 	LUNGE_DISTANCE: number,
+	LUNGE_SPEED: number,
+	LUNGE_START_DELAY: number,
+	LUNGE_EASING_STYLE: Enum.EasingStyle,
+	LUNGE_EASING_DIRECTION: Enum.EasingDirection,
+}
+
+export type MovementAnimationSettings = {
+	BASE_SPEED_COEFFICIENT: number,
+	RUN_SPEED_COEFFICIENT: number,
+	JUMP_SPEED: number,
+	FADE_TIME: number,
+	JUMP_FADE_TIME: number,
+	MOVE_THRESHOLD: number,
+	ANIMATION_IDS: { [string]: string },
+}
+
+export type KickHeartEffectConfig = {
+	ENABLED: boolean,
+	SIZE_STUDS: number,
+	TORSO_OFFSET: Vector3,
+	HOLD_DURATION: number,
+	FADE_OUT_DURATION: number,
+	FILL_COLOR: Color3,
+	OUTLINE_COLOR: Color3,
+	LOCK_FILL_COLOR: Color3,
+	LOCK_OUTLINE_COLOR: Color3,
+	LOCK_SCALE_MULTIPLIER: number,
+	OUTLINE_THICKNESS: number,
+	POP_IN_DURATION: number,
+	POP_START_SCALE: number,
+}
+
+export type BreakShotAttackConfig = {
+	NAME: string,
+	HIT_KEY: string,
+	ANIMATION_ID: string,
+	DURATION: number,
+	COOLDOWN: number,
+	FADE_TIME: number,
+	MAX_RANGE: number,
+	AIM_TOLERANCE_MULTIPLIER: number,
+	MIN_AIM_PIXEL_RADIUS: number,
+	TRAIL_START_RATIO: number,
+	TRAIL_END_RATIO: number,
+	LUNGE_STOP_DISTANCE: number,
 	LUNGE_SPEED: number,
 	LUNGE_START_DELAY: number,
 	LUNGE_EASING_STYLE: Enum.EasingStyle,
@@ -94,7 +143,7 @@ local CombatConfig = {
 			PLAYBACK_SPEED = 1.0,
 			PITCH_VARIATION = 0.05,
 		},
-		-- 蹴り（前蹴り・MMAキック）が当たったときの音
+		-- 蹴り（前蹴り・MMAキック・飛び回し蹴り）が当たったときの音
 		KickHit = {
 			SOUND_ID = "rbxassetid://96359585058783",
 			VOLUME = 0.95,
@@ -109,6 +158,30 @@ local CombatConfig = {
 			PITCH_VARIATION = 0.05,
 		},
 	} :: { [string]: SoundEffectConfig },
+
+	-- ========================================
+	-- 全キャラクター共通の最大HP設定
+	-- ========================================
+	DEFAULT_MAX_HEALTH = 200,
+
+	-- ========================================
+	-- 蹴りヒット時（ハートブレイク状態）の心臓ハートエフェクト設定（白枠・赤中身、Torso追従）
+	-- ========================================
+	KICK_HEART_EFFECT = {
+		ENABLED = true,
+		SIZE_STUDS = 0.975, -- ハートの大きさ（ワールド空間のスタッド単位・初期0.65の縦横1.5倍）
+		TORSO_OFFSET = Vector3.new(-0.30, 0.28, -0.10), -- キャラ左胸（心臓位置）の Torso ローカルオフセット
+		HOLD_DURATION = 1.30, -- ハートブレイク表示維持時間 [秒]（フェードアウト込みでよろけ1.5秒と一致）
+		FADE_OUT_DURATION = 0.20, -- フェードアウト時間 [秒]
+		FILL_COLOR = Color3.fromRGB(235, 35, 55), -- 中身の色（赤）
+		OUTLINE_COLOR = Color3.fromRGB(255, 255, 255), -- 枠の色（白）
+		LOCK_FILL_COLOR = Color3.fromRGB(255, 55, 95), -- クロスヘア照準一致時の中身強調色
+		LOCK_OUTLINE_COLOR = Color3.fromRGB(255, 240, 120), -- クロスヘア照準一致時の枠強調色
+		LOCK_SCALE_MULTIPLIER = 1.18, -- クロスヘア照準一致時の強調拡大倍率
+		OUTLINE_THICKNESS = 3.5, -- 白枠の太さ
+		POP_IN_DURATION = 0.10, -- 出現時の軽いポップイン時間 [秒]
+		POP_START_SCALE = 0.65, -- 出現開始時のスケール倍率
+	} :: KickHeartEffectConfig,
 
 	-- ========================================
 	-- ガード防御・ガードバック・ガード側有利フレーム設定テーブル
@@ -135,8 +208,8 @@ local CombatConfig = {
 	ATTACK_HITBOXES = {
 		-- 1撃目（右上→左下振り下ろし）
 		Slash1 = {
-			DAMAGE = 30, -- 与えるダメージ
-			REACTION = "Small", -- やられモーション: "Small" / "Medium" / "Large"
+			DAMAGE = 10, -- 与えるダメージ
+			REACTION = "Small", -- やられモーション: "Small" / "Medium" / "Large" / "FaceCrumple"
 			HITBOX_SIZE = Vector3.new(4.8, 4.5, 5.2), -- 当たり判定ボックスの大きさ [studs]
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2), -- キャラ正面基準のオフセット
 			ACTIVE_START = 0.12, -- 当たり判定の開始時間 [秒]
@@ -145,7 +218,7 @@ local CombatConfig = {
 		},
 		-- 2撃目（左→右水平斬り）
 		Slash2 = {
-			DAMAGE = 30,
+			DAMAGE = 20,
 			REACTION = "Medium",
 			HITBOX_SIZE = Vector3.new(5.6, 4.0, 5.2),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2),
@@ -155,17 +228,17 @@ local CombatConfig = {
 		},
 		-- 3撃目（回転水平斬り）
 		Slash3 = {
-			DAMAGE = 30,
+			DAMAGE = 50,
 			REACTION = "Large",
 			HITBOX_SIZE = Vector3.new(5.8, 5.0, 5.8),
 			HITBOX_OFFSET = CFrame.new(0, 0.2, -3.5),
-			ACTIVE_START = 0.30,
-			ACTIVE_END = 0.54,
+			ACTIVE_START = 0.38,
+			ACTIVE_END = 0.60,
 			GUARD_BREAK = false,
 		},
 		-- 前蹴り（右クリック押下中 + 左クリック）
 		Kick = {
-			DAMAGE = 30,
+			DAMAGE = 10,
 			REACTION = "FaceCrumple", -- 蹴りヒット時は鉄拳7風「崩れダウン（顔）」
 			HITBOX_SIZE = Vector3.new(3.8, 4.2, 4.6),
 			HITBOX_OFFSET = CFrame.new(0, -0.2, -2.8),
@@ -175,7 +248,7 @@ local CombatConfig = {
 		},
 		-- コンボ2発目派生：MMAキック（1撃目後、右クリック押下中 + 左クリックで派生・2連撃で終了）
 		MmaKick = {
-			DAMAGE = 30,
+			DAMAGE = 10,
 			REACTION = "FaceCrumple", -- 蹴りヒット時は鉄拳7風「崩れダウン（顔）」
 			HITBOX_SIZE = Vector3.new(5.2, 4.6, 5.6),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2),
@@ -185,13 +258,25 @@ local CombatConfig = {
 		},
 		-- コンボ3発目派生：飛び回し蹴り（剣2連撃後、右クリック押下中 + 左クリックで派生・3連撃で終了）
 		SpinKick = {
-			DAMAGE = 30,
+			DAMAGE = 10,
 			REACTION = "FaceCrumple", -- 他の蹴りと同じくヒット時は「崩れダウン（顔）」
 			HITBOX_SIZE = Vector3.new(5.6, 5.0, 5.8),
 			HITBOX_OFFSET = CFrame.new(0, 0.2, -3.4),
 			ACTIVE_START = 1.30, -- 地上溜め(+0.25s)＋跳躍後の空中回転蹴り開始（2.5x時 0.52秒）
 			ACTIVE_END = 1.80, -- 回転蹴りピーク（1.52秒）〜振り抜き終了（2.5x時 0.72秒）
 			GUARD_BREAK = true, -- 他の蹴りと同じく盾ガードを崩す
+		},
+		-- ブレイクショット（ハートブレイク中のハートへクロスヘア中心を合わせて左クリック・回転袈裟斬り）
+		BreakShot = {
+			DAMAGE = 100, -- ブレイクショットの大ダメージ
+			REACTION = "Blowback", -- 攻撃側→被弾側HRP線状に12スタッド仰向けふっとび
+			HITBOX_SIZE = Vector3.new(6.4, 5.2, 6.4),
+			HITBOX_OFFSET = CFrame.new(0, 0.2, -3.5),
+			ACTIVE_START = 0.58, -- 回転振り上げ後の袈裟斬り振り下ろし開始
+			ACTIVE_END = 0.74, -- 斬り抜き終了
+			GUARD_BREAK = true,
+			UNBLOCKABLE = true, -- ガード不能
+			PIERCE_INVINCIBILITY = true, -- ドッジ（ダッシュ）無敵も無効化してヒット
 		},
 	} :: { [string]: AttackHitboxConfig },
 
@@ -210,8 +295,8 @@ local CombatConfig = {
 	-- ========================================
 	-- やられモーション（小・中・大・崩れダウン）設定テーブル
 	-- ※ 1発目(Small) STUN 0.40s > 1→2間隔 0.33s（最速2発目が連続ヒット）
-	-- ※ 2発目(Medium) 通常 STUN 0.34s < 2→3間隔 0.41〜0.53s（3発目ガード可）
-	-- ※ 2発目(Medium) カウンター STUN 0.62s > 2→3間隔 0.53s（3発目が連続ヒット）
+	-- ※ 2発目(Medium) 通常 STUN 0.34s < 2→3間隔 0.41〜0.61s（持続最終フレームヒットでも3発目ガード可）
+	-- ※ 2発目(Medium) カウンター STUN 0.68s > 2→3間隔 0.61s（最速2発目カウンターから3発目が連続ヒット）
 	-- ========================================
 	HIT_REACTIONS = {
 		Small = {
@@ -228,7 +313,7 @@ local CombatConfig = {
 			ANIMATION_ID = "rbxassetid://110066931672621",
 			DURATION = 0.46,
 			STUN_DURATION = 0.34, -- 通常被弾時の硬直時間 [秒]（3発目にガードが間に合う）
-			COUNTER_STUN_DURATION = 0.62, -- カウンターヒット時の延長硬直時間 [秒]（3発目が連続ヒット）
+			COUNTER_STUN_DURATION = 0.68, -- カウンターヒット時の延長硬直時間 [秒]（3発目が連続ヒット）
 			KNOCKBACK_SPEED = 20, -- 2撃目前進4.5の80% = 約3.6スタッド
 			KNOCKBACK_DURATION = 0.18,
 		},
@@ -241,15 +326,27 @@ local CombatConfig = {
 			KNOCKBACK_SPEED = 22, -- 3撃目前進5.5の80% = 約4.4スタッド
 			KNOCKBACK_DURATION = 0.20,
 		},
-		-- 鉄拳7風 崩れダウン（顔）：蹴りヒット時の専用やられモーション（約1秒のゆっくり脱力ハングで追撃可能）
+		-- 鉄拳7風 よろけ（旧：崩れダウン（顔））：蹴りヒット時の専用やられモーション
+		-- 1.5秒以内は完全硬直（この間に追撃を喰らうとよろけ解除＆ノーマルヒット扱い）
+		-- 1.5秒経過後は操作がなければそのまま倒れ、移動やガード入力があれば即座に行動へ移行可能
 		FaceCrumple = {
 			NAME = "HitReact_FaceCrumple",
 			ANIMATION_ID = "rbxassetid://120874821664777",
-			DURATION = 2.75, -- モーション長さ [秒]（顔面直撃→約1秒ゆっくり脱力ハング→崩れダウン→起き上がり）
-			STUN_DURATION = 2.45, -- 被弾時の硬直時間 [秒]（ハング〜ダウン中に追撃可能）
-			COUNTER_STUN_DURATION = 2.75,
+			DURATION = 2.75, -- 全モーション長さ [秒]（よろけ→倒れ→起き上がり）
+			STUN_DURATION = 1.50, -- よろけ完全硬直時間 [秒]（1.5秒経過後は移動・ガード等でキャンセル可）
+			COUNTER_STUN_DURATION = 1.50,
 			KNOCKBACK_SPEED = 6, -- 追撃しやすいよう、その場付近で崩れる軽めの押し戻し [studs/sec]
 			KNOCKBACK_DURATION = 0.12, -- 押し戻し時間 [秒]
+		},
+		-- ふっとび：ブレイクショット被弾時の専用やられモーション（攻撃側→被弾側HRP線状に12スタッド仰向け吹き飛び）
+		Blowback = {
+			NAME = "HitReact_Blowback",
+			ANIMATION_ID = "rbxassetid://75380648565057",
+			DURATION = 1.55, -- 全モーション長さ [秒]（仰向け吹き飛び→着地→起き上がり）
+			STUN_DURATION = 1.45, -- ふっとび硬直時間 [秒]
+			COUNTER_STUN_DURATION = 1.45,
+			KNOCKBACK_SPEED = 30, -- 30 studs/sec × 0.40s = 12.0 スタッド（攻撃側→被弾側HRP線状）
+			KNOCKBACK_DURATION = 0.40,
 		},
 	} :: { [HitReactionKey]: HitReactionConfig },
 
@@ -259,7 +356,7 @@ local CombatConfig = {
 	RESPAWN_DELAY = 2.0, -- 体力が0になって死亡してから復活するまでの時間 [秒]
 
 	-- ========================================
-	-- 戦闘 NPC（CombatNPC）AI 設定テーブル（間合い・攻撃/ガード・蹴り傾向を調整できます）
+	-- 戦闘 NPC（敵 / IsCombatNPC=true）AI 設定テーブル（間合い・攻撃/ガード・蹴り傾向・増員設定を調整できます）
 	-- ========================================
 	NPC_AI_SETTINGS = {
 		WAIT_FOR_PLAYER_HIT_TO_START = true, -- ゲーム開始直後は待機し、プレイヤーが攻撃をヒットさせてから行動開始する
@@ -268,7 +365,7 @@ local CombatConfig = {
 		WALK_ANIMATION_ID = "rbxassetid://180426354", -- R6 標準歩行アニメーション
 		OPEN_STRAIGHT_RANGE = 15.0, -- これより遠い間はガードせずまっすぐプレイヤーへ向かう [studs]
 		GUARD_STRAIGHT_RANGE = 10.0, -- 15〜10スタッドの間はガードしてまっすぐプレイヤーへ向かう [studs]
-		CLOSE_COMBAT_RANGE = 5.0, -- 10〜5スタッドはガード＋前後左右ランダムでじわじわ詰め、5スタッド以内で戦闘開始 [studs]
+		CLOSE_COMBAT_RANGE = 5.0, -- 10〜5スタッドは盾ガード／ノーガード混在の前後左右ランダム移動＋突然2連撃、5スタッド以内で近接戦闘 [studs]
 		ENGAGE_RANGE = 5.5, -- 剣撃が届く近接戦闘間合い [studs]
 		KICK_RANGE = 5.2, -- プレイヤーが継続ガードしているときに前蹴りを打つ射程 [studs]
 		KICK_STUFF_RANGE = 6.5, -- ガード接近中にプレイヤーのキックを剣撃コンボで潰せる反応距離 [studs]
@@ -278,6 +375,9 @@ local CombatConfig = {
 		KICK_COOLDOWN = 2.8, -- 前蹴りを打った後の再使用クールダウン [秒]（たまに打つ頻度調整）
 		AFTER_SLASH2_GUARD_CHANCE = 0.50, -- プレイヤーの連撃を2発目まで喰らった後にガードを選ぶ確率（残り50%は2連撃）
 		AFTER_SLASH2_GUARD_DURATION = 0.90, -- 2発目被弾後にガードを選んだ場合のガード維持時間 [秒]
+		SLASH3_GUARD_CHANCE = 0.80, -- プレイヤーの3撃目剣撃（Slash3）に対してガードを試みる確率（80%）
+		SLASH3_GUARD_REACT_RANGE = 11.0, -- 3撃目剣撃にガード反応する射程 [studs]
+		SLASH3_GUARD_DURATION = 0.85, -- 3撃目剣撃を防ぐためのガード維持時間 [秒]
 		STRAFE_SWITCH_MIN = 0.55, -- 前後左右のランダム移動を切り替える最小間隔 [秒]
 		STRAFE_SWITCH_MAX = 1.15, -- 前後左右のランダム移動を切り替える最大間隔 [秒]
 		DECISION_INTERVAL_MIN = 0.85, -- 近距離で通常の剣撃を仕掛ける最小間隔 [秒]
@@ -301,10 +401,58 @@ local CombatConfig = {
 	},
 
 	-- ========================================
-	-- 移動速度設定
+	-- 移動速度設定（camera 基準）
 	-- ========================================
-	DEFAULT_WALK_SPEED = 16, -- 通常時の移動速度
-	GUARD_SPEED_MULTIPLIER = 0.5, -- 盾ガード中の移動速度倍率（0.5 = 通常の半分）
+	DEFAULT_WALK_SPEED = 12.8, -- 通常時の移動速度（デフォルト16の80%）
+	SPRINT_SPEED = 21.12, -- スプリント（ラン）時の移動速度（19.2の110%）
+	GUARD_SPEED_MULTIPLIER = 0.5, -- 盾ガード中の移動速度倍率（0.5 = 通常の半分 = 6.4）
+
+	-- ========================================
+	-- 8方向移動・走行・ジャンプアニメーション設定（カメラ基準の移動角度で自動切り替え）
+	-- ========================================
+	MOVEMENT_ANIMATIONS = {
+		BASE_SPEED_COEFFICIENT = 1.8, -- 通常歩行モーションの基準再生速度倍率
+		RUN_SPEED_COEFFICIENT = 1.62, -- 走行（Run*）モーションの再生速度倍率（1.8の90%）
+		JUMP_SPEED = 1.0, -- ジャンプモーションの再生速度倍率
+		FADE_TIME = 0.12, -- 歩行・走行モーション切替時のフェード時間 [秒]
+		JUMP_FADE_TIME = 0.08, -- ジャンプモーション再生時のフェード時間 [秒]
+		MOVE_THRESHOLD = 0.05, -- 移動中とみなす MoveDirection.Magnitude のしきい値
+		ANIMATION_IDS = {
+			WalkBackward = "rbxassetid://81434554840682",
+			WalkBackwardLeft = "rbxassetid://115804539000790",
+			WalkBackwardRight = "rbxassetid://131167114929389",
+			WalkForward = "rbxassetid://75633726636980",
+			WalkForwardLeft = "rbxassetid://122967208874096",
+			WalkForwardRight = "rbxassetid://103740428568084",
+			WalkLeft = "rbxassetid://97450761873876",
+			WalkRight = "rbxassetid://112965410363510",
+
+			RunForward = "rbxassetid://131540000484059",
+			RunForwardLeft = "rbxassetid://131540000484059",
+			RunForwardRight = "rbxassetid://131540000484059",
+			RunLeft = "rbxassetid://131540000484059",
+			RunRight = "rbxassetid://131540000484059",
+
+			-- ジャンプ
+			Jump = "rbxassetid://108024147582174",
+		},
+	} :: MovementAnimationSettings,
+
+	-- ========================================
+	-- スタミナ・バーンアウト設定（camera プロジェクト準拠）
+	-- ========================================
+	STAMINA_SETTINGS = {
+		MAX_STAMINA = 100,
+		INITIAL_STAMINA = 100,
+		REGEN_ENABLED = true,
+		REGEN_RATE_PER_SECOND = 7.5, -- 通常回復速度（毎秒）
+		REGEN_DELAY_AFTER_CONSUME = 5.0, -- 消費後に回復開始するまでの待機時間 [秒]
+		BURNOUT_TOTAL_RECOVERY_TIME = 25.0, -- バーンアウト完全回復までのトータル時間 [秒]
+		BURNOUT_START_DELAY = 0.0, -- バーンアウト突入後の回復開始待機時間 [秒]
+		DASH_STAMINA_COST = 35, -- ドッジ1回のスタミナ消費量（35未満で発動時は0になりバーンアウト）
+		SPRINT_STAMINA_COST = 1, -- スプリント時の消費量
+		SPRINT_STAMINA_INTERVAL = 0.8, -- スプリント消費間隔 [秒]
+	},
 
 	-- ========================================
 	-- 盾ガードアニメーション設定
@@ -317,9 +465,9 @@ local CombatConfig = {
 	-- ドッジ（シフト＋WASD 滑走ステップ回避）設定
 	-- ========================================
 	DODGE_SETTINGS = {
-		DISTANCE = 6.0, -- 滑るようにステップする距離 [studs]
-		SPEED = 32.0, -- 移動スピード [studs/sec]（通常歩行 16 の 2 倍）
-		DURATION = 6.0 / 32.0, -- 基準ステップ時間 [秒]（通常は DISTANCE / SPEED から自動計算）
+		DISTANCE = 8.0, -- 滑るようにステップする距離 [studs]
+		SPEED = 32.0, -- 移動スピード [studs/sec]
+		DURATION = 8.0 / 32.0, -- 基準ステップ時間 [秒]（通常は DISTANCE / SPEED から自動計算）
 		INVINCIBLE_DURATION = 0.50, -- 移動開始から打撃・蹴りを喰らわない無敵時間 [秒]
 		COOLDOWN = 0.65, -- 次のドッジを出せるようになるまでのクールダウン [秒]
 		EASING_STYLE = Enum.EasingStyle.Quad, -- 滑走ステップのイージング種類
@@ -341,6 +489,7 @@ local CombatConfig = {
 		HIT_KEY = "Kick",
 		ANIMATION_ID = "rbxassetid://103069933952935",
 		DURATION = 0.56,
+		EXTRA_RECOVERY = 0.12, -- 蹴り後の追加後隙 [秒]
 		COOLDOWN = 0.15,
 		FADE_TIME = 0.06,
 		LUNGE_DISTANCE = 3.5,
@@ -359,6 +508,7 @@ local CombatConfig = {
 		ANIMATION_ID = "rbxassetid://79750874069174",
 		DURATION = 1.53,
 		PLAYBACK_SPEED = 1.5, -- 再生速度（1.5 = 150%、変更すると硬直時間・当たり判定時間も連動します）
+		EXTRA_RECOVERY = 0.12, -- 蹴り後の追加後隙 [秒]
 		COOLDOWN = 0.15,
 		FADE_TIME = 0.08,
 		LUNGE_DISTANCE = 4.5,
@@ -377,6 +527,7 @@ local CombatConfig = {
 		ANIMATION_ID = "rbxassetid://72156021666551",
 		DURATION = 2.45,
 		PLAYBACK_SPEED = 2.5, -- 再生速度（2.5 = 250%、変更すると硬直時間・当たり判定時間も連動します）
+		EXTRA_RECOVERY = 0.12, -- 蹴り後の追加後隙 [秒]
 		COOLDOWN = 0.15,
 		FADE_TIME = 0.08,
 		LUNGE_DISTANCE = 5.5,
@@ -385,6 +536,28 @@ local CombatConfig = {
 		LUNGE_EASING_STYLE = Enum.EasingStyle.Cubic,
 		LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
 	} :: MmaKickAttackConfig,
+
+	-- ========================================
+	-- ブレイクショット（ハートブレイク中のハート照準＋左クリックで発動・回転袈裟斬り）設定
+	-- ========================================
+	BREAK_SHOT = {
+		NAME = "回転袈裟斬り",
+		HIT_KEY = "BreakShot",
+		ANIMATION_ID = "rbxassetid://107554826494893",
+		DURATION = 0.85,
+		COOLDOWN = 0.25,
+		FADE_TIME = 0.06,
+		MAX_RANGE = 8.0, -- 近接間合い（8スタッド以内）でのみ発動可能
+		AIM_TOLERANCE_MULTIPLIER = 1.25, -- ハートの見かけ半径に対するクロスヘア照準許容倍率
+		MIN_AIM_PIXEL_RADIUS = 24, -- 照準合わせの最小ピクセル半径
+		TRAIL_START_RATIO = 0.64,
+		TRAIL_END_RATIO = 0.88,
+		LUNGE_STOP_DISTANCE = 2.8, -- ターゲット手前 2.8 スタッドまで踏み込む
+		LUNGE_SPEED = 24.0,
+		LUNGE_START_DELAY = 0.06,
+		LUNGE_EASING_STYLE = Enum.EasingStyle.Cubic,
+		LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
+	} :: BreakShotAttackConfig,
 
 	-- ========================================
 	-- 連撃（コンボ）共通設定
@@ -482,7 +655,7 @@ end
 function CombatConfig.getKickMoveLockDuration(): number
 	local cfg = CombatConfig.KICK_ATTACK
 	local lungeEnd = cfg.LUNGE_START_DELAY + CombatConfig.getKickLungeDuration()
-	return math.max(cfg.DURATION, lungeEnd)
+	return math.max(cfg.DURATION, lungeEnd) + (cfg.EXTRA_RECOVERY or 0)
 end
 
 function CombatConfig.getMmaKickDuration(): number
@@ -504,7 +677,7 @@ function CombatConfig.getMmaKickMoveLockDuration(): number
 	local cfg = CombatConfig.MMA_KICK_ATTACK
 	local speed = if cfg.PLAYBACK_SPEED > 0 then cfg.PLAYBACK_SPEED else 1
 	local lungeEnd = (cfg.LUNGE_START_DELAY / speed) + CombatConfig.getMmaKickLungeDuration()
-	return math.max(CombatConfig.getMmaKickDuration(), lungeEnd)
+	return math.max(CombatConfig.getMmaKickDuration(), lungeEnd) + (cfg.EXTRA_RECOVERY or 0)
 end
 
 function CombatConfig.getSpinKickDuration(): number
@@ -526,7 +699,7 @@ function CombatConfig.getSpinKickMoveLockDuration(): number
 	local cfg = CombatConfig.SPIN_KICK_ATTACK
 	local speed = if cfg.PLAYBACK_SPEED > 0 then cfg.PLAYBACK_SPEED else 1
 	local lungeEnd = (cfg.LUNGE_START_DELAY / speed) + CombatConfig.getSpinKickLungeDuration()
-	return math.max(CombatConfig.getSpinKickDuration(), lungeEnd)
+	return math.max(CombatConfig.getSpinKickDuration(), lungeEnd) + (cfg.EXTRA_RECOVERY or 0)
 end
 
 function CombatConfig.getDodgeDuration(): number

@@ -1,13 +1,14 @@
 --!strict
--- 左クリック: 3連撃コンボ（右クリックが押されていない場合）
--- 1撃目後、2発目に右クリック押下中 + 左クリック: Mma Kick_R6_Custom 派生（2連撃で終了・ガード崩し）
--- 剣2連撃後、3発目に右クリック押下中 + 左クリック: 飛び回し蹴り 派生（3連撃で終了・ガード崩し）
--- ニュートラル時に右クリック押下中 + 左クリック: 前蹴り（FrontKick・ガード崩し）
--- 右クリック長押し: 盾ガード（剣撃防御・微量ガードバック・ガード側有利フレーム・移動速度半分）
--- シフト（＋WASD）: 3スタッド滑走ステップ（ドッジ）・移動開始から0.5秒間は打撃・蹴り無敵
--- 被弾/弾かれ時: やられモーション（大・中・小）再生・硬直制御・ヒット演出表示
--- ※ ダメージ（30）・ガード設定・当たり判定・アニメーションID・前進設定は ReplicatedStorage.CombatConfig の冒頭で変更できます
+-- 左クリック（melee モード時）: 3連撃コンボ（右クリックが押されていない場合）
+-- 1撃目後、2発目に右クリック押下中 + 左クリック（melee モード時）: Mma Kick_R6_Custom 派生（2連撃で終了・ガード崩し）
+-- 剣2連撃後、3発目に右クリック押下中 + 左クリック（melee モード時）: 飛び回し蹴り 派生（3連撃で終了・ガード崩し）
+-- ニュートラル時に右クリック押下中 + 左クリック（melee モード時）: 前蹴り（FrontKick・ガード崩し）
+-- 右クリック長押し（melee モード時）: 盾ガード（剣撃防御・微量ガードバック・ガード側有利フレーム・移動速度半分）
+-- シフト（＋WASD）: 8スタッド滑走ステップ（ドッジ・スタミナ35消費・移動開始から0.5秒間は打撃・蹴り無敵／前方・左右は継続入力でスプリント移行、バーンアウト中は不可）
+-- 被弾/弾かれ時: やられモーション（小・中・大・崩れダウン）再生・硬直制御・ヒット演出表示
+-- ※ ダメージ（1撃目10・2撃目20・3撃目50・蹴り10）・ガード設定・当たり判定・アニメーションID・前進設定は ReplicatedStorage.CombatConfig の冒頭で変更できます
 
+-- サービスの取得
 local ContentProvider = game:GetService("ContentProvider")
 local Debris = game:GetService("Debris")
 local GuiService = game:GetService("GuiService")
@@ -18,18 +19,23 @@ local SoundService = game:GetService("SoundService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 
+-- モジュールスクリプトの取得
 local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
+local StaminaManager = require(script.Parent:WaitForChild("StaminaManager"))
 
+-- 親オブジェクト経由の取得
 local localPlayer = Players.LocalPlayer
 local remotesFolder = ReplicatedStorage:WaitForChild("Remotes")
 local combatActionEvent = remotesFolder:WaitForChild("CombatAction") :: RemoteEvent
 
+-- 型定義
 type CharacterTrackBundle = {
 	character: Model,
 	slashTracks: { [number]: AnimationTrack },
 	kickTrack: AnimationTrack?,
 	mmaKickTrack: AnimationTrack?,
 	spinKickTrack: AnimationTrack?,
+	breakShotTrack: AnimationTrack?,
 	guardTrack: AnimationTrack?,
 	dodgeTracks: { [string]: AnimationTrack },
 	hitReactTracks: { [string]: AnimationTrack },
@@ -41,6 +47,20 @@ type TrailWindow = {
 	character: Model,
 	step: number,
 	startTime: number,
+	duration: number?,
+	startRatio: number?,
+	endRatio: number?,
+}
+
+type HeartEffectEntry = {
+	model: Model,
+	attachment: Attachment,
+	billboard: BillboardGui,
+	heartLabel: TextLabel,
+	stroke: UIStroke,
+	isLocked: boolean,
+	isFading: boolean,
+	attrConn: RBXScriptConnection?,
 }
 
 type LungeParams = {
@@ -52,6 +72,8 @@ type LungeParams = {
 	easingDirection: Enum.EasingDirection,
 	overrideDirectionXZ: Vector3?,
 	skipTargetStopper: boolean?,
+	isDodge: boolean?,
+	dodgeDirKey: string?,
 }
 
 type ActiveLungeState = {
@@ -67,17 +89,24 @@ type ActiveLungeState = {
 	easingDirection: Enum.EasingDirection,
 	directionXZ: Vector3,
 	skipTargetStopper: boolean,
+	isDodge: boolean,
+	dodgeDirKey: string?,
+	wasdHeldContinuously: boolean,
 	prevProgress: number,
 	attachment: Attachment,
 	linearVelocity: LinearVelocity,
 	jumpWasEnabled: boolean,
 }
 
+-- ファイル内の変数
 local localBundle: CharacterTrackBundle? = nil
 local activeTrails: { [Model]: TrailWindow } = {}
+local activeHearts: { [Model]: HeartEffectEntry } = {}
 
 local isRightMouseDown = false
 local isLocalGuarding = false
+local isLocalSprinting = false
+local sprintStaminaTimer = 0.0
 local activeLunge: ActiveLungeState? = nil
 
 local localComboStep = 0
@@ -93,8 +122,34 @@ local localDodgeCooldownUntil = 0
 local isLocalKicking = false
 local queuedNextAttack: ("Slash" | "Kick" | "MmaKick" | "SpinKick")? = nil
 
+localPlayer:SetAttribute("IsDashing", false)
+localPlayer:SetAttribute("IsSprinting", false)
+
 local function isRightClickHeld(): boolean
 	return isRightMouseDown or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+end
+
+local function isMeleeCameraMode(): boolean
+	local mode = localPlayer:GetAttribute("CameraMode")
+	return mode == nil or mode == "melee"
+end
+
+local function isShiftDown(): boolean
+	if UserInputService:GetFocusedTextBox() then
+		return false
+	end
+	return UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+		or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
+end
+
+local function isAnyMovementKeyDown(): boolean
+	if UserInputService:GetFocusedTextBox() then
+		return false
+	end
+	return UserInputService:IsKeyDown(Enum.KeyCode.W)
+		or UserInputService:IsKeyDown(Enum.KeyCode.A)
+		or UserInputService:IsKeyDown(Enum.KeyCode.S)
+		or UserInputService:IsKeyDown(Enum.KeyCode.D)
 end
 
 local function getOrCreateAnimator(humanoid: Humanoid): Animator
@@ -149,6 +204,7 @@ local function loadLocalCharacterTracks(character: Model)
 	local kickTrack = loadTrack(animator, CombatConfig.KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local mmaKickTrack = loadTrack(animator, CombatConfig.MMA_KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local spinKickTrack = loadTrack(animator, CombatConfig.SPIN_KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local breakShotTrack = loadTrack(animator, CombatConfig.BREAK_SHOT.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local guardTrack = loadTrack(animator, CombatConfig.GUARD_ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 
 	local dodgeTracks: { [string]: AnimationTrack } = {}
@@ -180,6 +236,7 @@ local function loadLocalCharacterTracks(character: Model)
 		kickTrack = kickTrack,
 		mmaKickTrack = mmaKickTrack,
 		spinKickTrack = spinKickTrack,
+		breakShotTrack = breakShotTrack,
 		guardTrack = guardTrack,
 		dodgeTracks = dodgeTracks,
 		hitReactTracks = hitReactTracks,
@@ -230,12 +287,26 @@ local function syncGuardAnimation(guarding: boolean)
 	end
 end
 
+-- よろけ硬直（1.5秒）解除後、移動・ガード・攻撃・ドッジ入力があった際によろけ（倒れ）モーションを即座にキャンセルする
+local function stopLocalStaggerAnimation(fadeTime: number?)
+	local bundle = localBundle
+	local staggerTrack: AnimationTrack?
+	if not bundle then
+		return
+	end
+	staggerTrack = bundle.hitReactTracks.FaceCrumple
+	if staggerTrack and staggerTrack.IsPlaying then
+		staggerTrack:Stop(fadeTime or 0.10)
+	end
+end
+
 local function setLocalGuardState(wantGuard: boolean, suppressServerNotify: boolean?)
 	if isLocalGuarding == wantGuard then
 		return
 	end
 	isLocalGuarding = wantGuard
 	if wantGuard then
+		stopLocalStaggerAnimation(0.08)
 		-- 1撃目・2撃目直後のコンボ受付中は右クリック→左クリックの蹴り派生（MmaKick / SpinKick）を成立させるため comboStep を維持する
 		if not ((localComboStep == 1 or localComboStep == 2) and os.clock() <= localComboResetAt) then
 			localComboStep = 0
@@ -320,12 +391,94 @@ local function applyLocalPushback(directionXZ: Vector3, speed: number, duration:
 	end)
 end
 
-local function stopActiveLunge(keepMovementLocked: boolean?)
+local function stopLocalSprint(applyCooldown: boolean?, suppressServerNotify: boolean?)
+	if not isLocalSprinting then
+		return
+	end
+
+	isLocalSprinting = false
+	sprintStaminaTimer = 0.0
+	localPlayer:SetAttribute("IsSprinting", false)
+
+	if applyCooldown then
+		localDodgeCooldownUntil = math.max(localDodgeCooldownUntil, os.clock() + CombatConfig.DODGE_SETTINGS.COOLDOWN)
+	end
+
+	if not suppressServerNotify then
+		combatActionEvent:FireServer("SprintEnd")
+	end
+
+	local now = os.clock()
+	if not activeLunge and now >= localStunnedUntil and now >= localGuardStunnedUntil then
+		local character = localPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid and humanoid.Health > 0 then
+			humanoid.WalkSpeed = if isLocalGuarding
+				then CombatConfig.DEFAULT_WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
+				else CombatConfig.DEFAULT_WALK_SPEED
+		end
+	end
+end
+
+local function startLocalSprint(): boolean
+	local staminaCfg = CombatConfig.STAMINA_SETTINGS
+	if isLocalSprinting or isLocalGuarding or not canUseCombatInput() then
+		return false
+	end
+	if StaminaManager.IsBurnout() or not StaminaManager.CanConsume(staminaCfg.SPRINT_STAMINA_COST) then
+		return false
+	end
+
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not character or not humanoid or humanoid.Health <= 0 then
+		return false
+	end
+
+	isLocalSprinting = true
+	sprintStaminaTimer = 0.0
+	localPlayer:SetAttribute("IsSprinting", true)
+	humanoid.WalkSpeed = CombatConfig.SPRINT_SPEED
+	combatActionEvent:FireServer("SprintStart")
+	return true
+end
+
+local function tryTransitionToSprint(dodgeDirKey: string?, wasdHeldContinuously: boolean): boolean
+	local staminaCfg = CombatConfig.STAMINA_SETTINGS
+	if dodgeDirKey == "Backward" then
+		return false
+	end
+	if not (wasdHeldContinuously or isAnyMovementKeyDown()) then
+		return false
+	end
+	if not isShiftDown() then
+		return false
+	end
+	if isLocalGuarding or not canUseCombatInput() then
+		return false
+	end
+	if StaminaManager.IsBurnout() or not StaminaManager.CanConsume(staminaCfg.SPRINT_STAMINA_COST) then
+		return false
+	end
+	return startLocalSprint()
+end
+
+StaminaManager.OnStateChanged(function(newState)
+	if newState == StaminaManager.StateType.Burnout then
+		stopLocalSprint(true)
+	end
+end)
+
+local function stopActiveLunge(keepMovementLocked: boolean?, wasNaturalCompletion: boolean?)
 	local lunge = activeLunge
 	if not lunge then
 		return
 	end
 	activeLunge = nil
+
+	if lunge.isDodge then
+		localPlayer:SetAttribute("IsDashing", false)
+	end
 
 	if lunge.linearVelocity.Parent then
 		lunge.linearVelocity:Destroy()
@@ -349,11 +502,17 @@ local function stopActiveLunge(keepMovementLocked: boolean?)
 		end
 		local now = os.clock()
 		if now >= localStunnedUntil and now >= localGuardStunnedUntil then
-			if isRightClickHeld() and canUseCombatInput() then
+			if lunge.isDodge and wasNaturalCompletion then
+				if tryTransitionToSprint(lunge.dodgeDirKey, lunge.wasdHeldContinuously) then
+					return
+				end
+			end
+			if isRightClickHeld() and isMeleeCameraMode() and canUseCombatInput() then
 				setLocalGuardState(true)
 			end
 			lunge.humanoid.WalkSpeed = if isLocalGuarding
 				then CombatConfig.DEFAULT_WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
+				elseif isLocalSprinting then CombatConfig.SPRINT_SPEED
 				else CombatConfig.DEFAULT_WALK_SPEED
 		end
 	end
@@ -536,6 +695,9 @@ local function startLocalLunge(character: Model, params: LungeParams, startTime:
 		easingDirection = params.easingDirection,
 		directionXZ = dirXZ,
 		skipTargetStopper = params.skipTargetStopper == true,
+		isDodge = params.isDodge == true,
+		dodgeDirKey = params.dodgeDirKey,
+		wasdHeldContinuously = isAnyMovementKeyDown(),
 		prevProgress = 0,
 		attachment = attachment,
 		linearVelocity = linearVelocity,
@@ -555,8 +717,11 @@ local function updateActiveLunge(now: number, dt: number)
 	end
 
 	local elapsed = now - lunge.startTime
+	if lunge.isDodge and not isAnyMovementKeyDown() then
+		lunge.wasdHeldContinuously = false
+	end
 	if elapsed >= lunge.lockDuration then
-		stopActiveLunge(false)
+		stopActiveLunge(false, true)
 		return
 	end
 
@@ -662,7 +827,7 @@ local function playCombatSound(soundKey: string, targetModel: Model?, pitchOffse
 	Debris:AddItem(sound, 4)
 end
 
--- ヒット／ガード／弾かれ時の視覚演出
+-- ヒット／カウンター／ガード／ガード崩し／弾かれ／回避時の視覚演出
 local function playHitVisualEffect(targetModel: Model, damage: number, reactionKey: string, hitKind: string)
 	if not targetModel.Parent then
 		return
@@ -683,6 +848,7 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 		then Color3.fromRGB(110, 195, 255)
 		elseif hitKind == "Dodged" then Color3.fromRGB(120, 255, 240)
 		elseif hitKind == "Recoil" then Color3.fromRGB(255, 220, 120)
+		elseif hitKind == "BreakShot" then Color3.fromRGB(255, 45, 90)
 		elseif hitKind == "GuardBreak" then Color3.fromRGB(255, 175, 45)
 		elseif hitKind == "CounterHit" then Color3.fromRGB(255, 210, 40)
 		else Color3.fromRGB(255, 75, 75)
@@ -719,6 +885,10 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 		label.Text = "RECOIL!"
 		label.TextColor3 = Color3.fromRGB(255, 225, 120)
 		label.TextSize = 21
+	elseif hitKind == "BreakShot" then
+		label.Text = string.format("BREAK SHOT! -%d", damage)
+		label.TextColor3 = Color3.fromRGB(255, 70, 110)
+		label.TextSize = 28
 	elseif hitKind == "GuardBreak" then
 		label.Text = string.format("BREAK! -%d", damage)
 		label.TextColor3 = Color3.fromRGB(255, 200, 70)
@@ -755,8 +925,259 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 	Debris:AddItem(billboard, 0.70)
 end
 
+local function destroyHeartEffect(targetModel: Model)
+	local existing = activeHearts[targetModel]
+	if not existing then
+		return
+	end
+	activeHearts[targetModel] = nil
+	if existing.attrConn then
+		existing.attrConn:Disconnect()
+		existing.attrConn = nil
+	end
+	if existing.attachment.Parent then
+		existing.attachment:Destroy()
+	end
+end
+
+-- 蹴りヒット時（ハートブレイク状態）：相手の心臓位置（左胸）に白枠・赤中身のハートを表示し、Torso の移動に追従させる
+local function playKickHeartEffect(targetModel: Model)
+	local cfg = CombatConfig.KICK_HEART_EFFECT
+	local torso: Instance?
+	local oldAttachment: Instance?
+	local attachment: Attachment
+	local billboard: BillboardGui
+	local heartLabel: TextLabel
+	local stroke: UIStroke
+	local entry: HeartEffectEntry
+	local startSize: number
+	local totalLifetime: number
+
+	if not cfg or not cfg.ENABLED or not targetModel.Parent then
+		return
+	end
+
+	torso = targetModel:FindFirstChild("Torso")
+		or targetModel:FindFirstChild("UpperTorso")
+		or targetModel:FindFirstChild("HumanoidRootPart")
+		or targetModel.PrimaryPart
+	if not torso or not torso:IsA("BasePart") then
+		return
+	end
+
+	-- 連続ヒット時は既存のハートを差し替える
+	destroyHeartEffect(targetModel)
+	oldAttachment = torso:FindFirstChild("KickHeartAttachment")
+	if oldAttachment then
+		oldAttachment:Destroy()
+	end
+
+	startSize = cfg.SIZE_STUDS * cfg.POP_START_SCALE
+	totalLifetime = cfg.HOLD_DURATION + cfg.FADE_OUT_DURATION
+
+	attachment = Instance.new("Attachment")
+	attachment.Name = "KickHeartAttachment"
+	attachment.Position = cfg.TORSO_OFFSET
+	attachment.Parent = torso
+
+	billboard = Instance.new("BillboardGui")
+	billboard.Name = "KickHeartGui"
+	billboard.Adornee = attachment
+	billboard.AlwaysOnTop = true
+	billboard.LightInfluence = 0
+	billboard.MaxDistance = 120
+	billboard.Size = UDim2.fromScale(startSize, startSize)
+	billboard.Parent = attachment
+
+	heartLabel = Instance.new("TextLabel")
+	heartLabel.Name = "HeartGlyph"
+	heartLabel.AnchorPoint = Vector2.new(0.5, 0.5)
+	heartLabel.Position = UDim2.fromScale(0.5, 0.5)
+	heartLabel.Size = UDim2.fromScale(1, 1)
+	heartLabel.BackgroundTransparency = 1
+	heartLabel.Text = "♥"
+	heartLabel.Font = Enum.Font.SourceSansBold
+	heartLabel.TextScaled = true
+	heartLabel.TextColor3 = cfg.FILL_COLOR
+	heartLabel.TextTransparency = 0
+	heartLabel.Parent = billboard
+
+	stroke = Instance.new("UIStroke")
+	stroke.Name = "HeartOutline"
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+	stroke.Color = cfg.OUTLINE_COLOR
+	stroke.Thickness = cfg.OUTLINE_THICKNESS
+	stroke.LineJoinMode = Enum.LineJoinMode.Round
+	stroke.Transparency = 0
+	stroke.Parent = heartLabel
+
+	entry = {
+		model = targetModel,
+		attachment = attachment,
+		billboard = billboard,
+		heartLabel = heartLabel,
+		stroke = stroke,
+		isLocked = false,
+		isFading = false,
+		attrConn = nil,
+	}
+	activeHearts[targetModel] = entry
+
+	-- ハートブレイクが追撃・ブレイクショット・死亡で解除された場合は即座にハートを消す
+	entry.attrConn = targetModel:GetAttributeChangedSignal("IsHeartbreak"):Connect(function()
+		if targetModel:GetAttribute("IsHeartbreak") ~= true and activeHearts[targetModel] == entry then
+			destroyHeartEffect(targetModel)
+		end
+	end)
+
+	if cfg.POP_IN_DURATION > 0 then
+		TweenService:Create(billboard, TweenInfo.new(cfg.POP_IN_DURATION, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+			Size = UDim2.fromScale(cfg.SIZE_STUDS, cfg.SIZE_STUDS),
+		}):Play()
+	else
+		billboard.Size = UDim2.fromScale(cfg.SIZE_STUDS, cfg.SIZE_STUDS)
+	end
+
+	task.delay(cfg.HOLD_DURATION, function()
+		if activeHearts[targetModel] ~= entry or not attachment.Parent then
+			return
+		end
+		entry.isFading = true
+		local fadeInfo = TweenInfo.new(cfg.FADE_OUT_DURATION, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		local fadeLabel = TweenService:Create(heartLabel, fadeInfo, { TextTransparency = 1 })
+		TweenService:Create(stroke, fadeInfo, { Transparency = 1 }):Play()
+		fadeLabel:Play()
+		fadeLabel.Completed:Once(function()
+			if activeHearts[targetModel] == entry then
+				destroyHeartEffect(targetModel)
+			elseif attachment.Parent then
+				attachment:Destroy()
+			end
+		end)
+	end)
+
+	Debris:AddItem(attachment, totalLifetime + 0.5)
+end
+
+-- クロスヘア中心がハートブレイク中の相手のハート（8スタッド以内）に合っているか判定する
+local function findBreakShotTarget(): Model?
+	local breakCfg = CombatConfig.BREAK_SHOT
+	local heartCfg = CombatConfig.KICK_HEART_EFFECT
+	local character = localPlayer.Character
+	local myRoot = character and character:FindFirstChild("HumanoidRootPart")
+	local camera = workspace.CurrentCamera
+	local viewportCenter: Vector2
+	local halfFovTan: number
+	local halfHeight: number
+	local bestTarget: Model? = nil
+	local bestPixelDist = math.huge
+
+	if not isMeleeCameraMode() or not character or not myRoot or not myRoot:IsA("BasePart") or not camera then
+		return nil
+	end
+
+	viewportCenter = camera.ViewportSize * 0.5
+	halfFovTan = math.tan(math.rad(camera.FieldOfView * 0.5))
+	halfHeight = camera.ViewportSize.Y * 0.5
+
+	for model, entry in pairs(activeHearts) do
+		local hum: Humanoid?
+		local targetRoot: Instance?
+		local dist3D: number
+		local heartPos: Vector3
+		local screenPos: Vector3
+		local onScreen: boolean
+		local pixelDist: number
+		local apparentRadiusPx: number
+		local allowedRadiusPx: number
+
+		if not model.Parent or not entry.attachment.Parent then
+			destroyHeartEffect(model)
+			continue
+		end
+		if model == character or model:GetAttribute("IsHeartbreak") ~= true then
+			continue
+		end
+
+		hum = model:FindFirstChildOfClass("Humanoid")
+		targetRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+		if not hum or hum.Health <= 0 or not targetRoot or not targetRoot:IsA("BasePart") then
+			continue
+		end
+
+		dist3D = (Vector3.new(
+			targetRoot.Position.X - myRoot.Position.X,
+			0,
+			targetRoot.Position.Z - myRoot.Position.Z
+		)).Magnitude
+		if dist3D > breakCfg.MAX_RANGE then
+			continue
+		end
+
+		heartPos = entry.attachment.WorldPosition
+		screenPos, onScreen = camera:WorldToViewportPoint(heartPos)
+		if not onScreen or screenPos.Z <= 0.1 then
+			continue
+		end
+
+		pixelDist = (Vector2.new(screenPos.X, screenPos.Y) - viewportCenter).Magnitude
+		apparentRadiusPx = ((heartCfg.SIZE_STUDS * 0.5) / math.max(screenPos.Z * halfFovTan, 0.01)) * halfHeight
+		allowedRadiusPx = math.max(breakCfg.MIN_AIM_PIXEL_RADIUS, apparentRadiusPx * breakCfg.AIM_TOLERANCE_MULTIPLIER)
+
+		if pixelDist <= allowedRadiusPx and pixelDist < bestPixelDist then
+			bestPixelDist = pixelDist
+			bestTarget = model
+		end
+	end
+
+	return bestTarget
+end
+
+-- クロスヘアがハートに合っている間、ハートを強調表示する
+local function updateHeartLockVisuals()
+	local heartCfg = CombatConfig.KICK_HEART_EFFECT
+	local lockedTarget: Model? = nil
+
+	if localPlayer:GetAttribute("IsLoggedIn") == true and isMeleeCameraMode() then
+		lockedTarget = findBreakShotTarget()
+	end
+
+	for model, entry in pairs(activeHearts) do
+		if not model.Parent or not entry.attachment.Parent then
+			destroyHeartEffect(model)
+			continue
+		end
+		if entry.isFading then
+			continue
+		end
+
+		local wantLocked = (lockedTarget == model)
+		if entry.isLocked ~= wantLocked then
+			entry.isLocked = wantLocked
+			if wantLocked then
+				entry.heartLabel.TextColor3 = heartCfg.LOCK_FILL_COLOR
+				entry.stroke.Color = heartCfg.LOCK_OUTLINE_COLOR
+				entry.stroke.Thickness = heartCfg.OUTLINE_THICKNESS + 1.5
+				local lockedSize = heartCfg.SIZE_STUDS * heartCfg.LOCK_SCALE_MULTIPLIER
+				TweenService:Create(entry.billboard, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+					Size = UDim2.fromScale(lockedSize, lockedSize),
+				}):Play()
+			else
+				entry.heartLabel.TextColor3 = heartCfg.FILL_COLOR
+				entry.stroke.Color = heartCfg.OUTLINE_COLOR
+				entry.stroke.Thickness = heartCfg.OUTLINE_THICKNESS
+				TweenService:Create(entry.billboard, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+					Size = UDim2.fromScale(heartCfg.SIZE_STUDS, heartCfg.SIZE_STUDS),
+				}):Play()
+			end
+		end
+	end
+end
+
 local function onLocalCharacterAdded(character: Model)
 	stopActiveLunge(false)
+	stopLocalSprint(false, true)
+	localPlayer:SetAttribute("IsDashing", false)
 	localBundle = nil
 	isLocalGuarding = false
 	isLocalKicking = false
@@ -880,7 +1301,7 @@ local function executeLocalFrontKick(now: number)
 	localComboStep = 0
 	localComboResetAt = 0
 	localAttackStartTime = now
-	localAttackEndTime = now + kickCfg.DURATION
+	localAttackEndTime = now + moveLockDuration
 	localCanChainAt = now + moveLockDuration
 	localFinishCooldownUntil = now + moveLockDuration + kickCfg.COOLDOWN
 	queuedNextAttack = nil
@@ -933,7 +1354,7 @@ local function executeLocalMmaKick(now: number)
 	localComboStep = 0
 	localComboResetAt = 0
 	localAttackStartTime = now
-	localAttackEndTime = now + duration
+	localAttackEndTime = now + moveLockDuration
 	localCanChainAt = now + moveLockDuration
 	localFinishCooldownUntil = now + moveLockDuration + mmaCfg.COOLDOWN
 	queuedNextAttack = nil
@@ -987,7 +1408,7 @@ local function executeLocalSpinKick(now: number)
 	localComboStep = 0
 	localComboResetAt = 0
 	localAttackStartTime = now
-	localAttackEndTime = now + duration
+	localAttackEndTime = now + moveLockDuration
 	localCanChainAt = now + moveLockDuration
 	localFinishCooldownUntil = now + moveLockDuration + spinCfg.COOLDOWN
 	queuedNextAttack = nil
@@ -1016,6 +1437,92 @@ local function executeLocalSpinKick(now: number)
 	combatActionEvent:FireServer("SpinKick")
 end
 
+-- ブレイクショット（回転袈裟斬り）を実行する
+local function executeLocalBreakShot(targetModel: Model, now: number)
+	local character = localPlayer.Character
+	local myRoot: Instance?
+	local targetRoot: Instance?
+	local breakCfg = CombatConfig.BREAK_SHOT
+	local duration = breakCfg.DURATION
+	local lungeDir: Vector3? = nil
+	local lungeDistance = 0
+	local lungeDuration = 0
+	local bundle: CharacterTrackBundle?
+
+	if not character then
+		return
+	end
+	if not localBundle or localBundle.character ~= character then
+		loadLocalCharacterTracks(character)
+	end
+
+	if isLocalGuarding then
+		setLocalGuardState(false, true)
+	end
+
+	myRoot = character:FindFirstChild("HumanoidRootPart")
+	targetRoot = targetModel:FindFirstChild("HumanoidRootPart") or targetModel.PrimaryPart
+	if myRoot and myRoot:IsA("BasePart") and targetRoot and targetRoot:IsA("BasePart") then
+		local diff = Vector3.new(
+			targetRoot.Position.X - myRoot.Position.X,
+			0,
+			targetRoot.Position.Z - myRoot.Position.Z
+		)
+		local dist = diff.Magnitude
+		if dist > 1e-4 then
+			lungeDir = diff / dist
+			myRoot.CFrame = CFrame.lookAt(myRoot.Position, myRoot.Position + lungeDir)
+			lungeDistance = math.max(0, dist - breakCfg.LUNGE_STOP_DISTANCE)
+			if breakCfg.LUNGE_SPEED > 0 and lungeDistance > 0 then
+				lungeDuration = lungeDistance / breakCfg.LUNGE_SPEED
+			end
+		end
+	end
+
+	isLocalKicking = false
+	localComboStep = 0
+	localComboResetAt = 0
+	localAttackStartTime = now
+	localAttackEndTime = now + duration
+	localCanChainAt = now + duration
+	localFinishCooldownUntil = now + duration + breakCfg.COOLDOWN
+	queuedNextAttack = nil
+
+	bundle = localBundle
+	if bundle then
+		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
+			bundle.activeAttackTrack:Stop(breakCfg.FADE_TIME)
+		end
+		if bundle.breakShotTrack then
+			bundle.breakShotTrack:Play(breakCfg.FADE_TIME, 1, 1)
+			bundle.breakShotTrack:AdjustSpeed(1)
+			bundle.activeAttackTrack = bundle.breakShotTrack
+		end
+	end
+
+	activeTrails[character] = {
+		character = character,
+		step = 3,
+		startTime = now,
+		duration = duration,
+		startRatio = breakCfg.TRAIL_START_RATIO,
+		endRatio = breakCfg.TRAIL_END_RATIO,
+	}
+	playCombatSound("SwordSwing", character, -0.08)
+
+	startLocalLunge(character, {
+		startDelay = breakCfg.LUNGE_START_DELAY,
+		lungeDuration = lungeDuration,
+		lockDuration = duration,
+		totalDistance = lungeDistance,
+		easingStyle = breakCfg.LUNGE_EASING_STYLE,
+		easingDirection = breakCfg.LUNGE_EASING_DIRECTION,
+		overrideDirectionXZ = lungeDir,
+	}, now)
+
+	combatActionEvent:FireServer("BreakShot", targetModel)
+end
+
 local function handleLocalAttackInput()
 	if not canUseCombatInput() then
 		return
@@ -1028,6 +1535,15 @@ local function handleLocalAttackInput()
 
 	local wantKick = isRightClickHeld()
 	local isAttacking = (activeLunge ~= nil) or (now < localAttackEndTime)
+
+	-- ハートブレイク中のハート（8スタッド以内）にクロスヘア中心が合っていればブレイクショットを優先発動する
+	if not isAttacking or (not isLocalKicking and now >= localCanChainAt) then
+		local breakTarget = findBreakShotTarget()
+		if breakTarget then
+			executeLocalBreakShot(breakTarget, now)
+			return
+		end
+	end
 
 	if isAttacking then
 		if isLocalKicking then
@@ -1145,10 +1661,18 @@ end
 
 local function executeLocalDodge()
 	local now = os.clock()
+	if isLocalSprinting then
+		return
+	end
 	if now < localDodgeEndTime or now < localDodgeCooldownUntil then
 		return
 	end
 	if now < localAttackEndTime or isLocalKicking or activeLunge then
+		return
+	end
+
+	local staminaCfg = CombatConfig.STAMINA_SETTINGS
+	if StaminaManager.IsBurnout() or not StaminaManager.CanConsumePartial(staminaCfg.DASH_STAMINA_COST) then
 		return
 	end
 
@@ -1169,6 +1693,7 @@ local function executeLocalDodge()
 	queuedNextAttack = nil
 	localDodgeEndTime = now + dodgeDuration
 	localDodgeCooldownUntil = now + dodgeCfg.COOLDOWN
+	localPlayer:SetAttribute("IsDashing", true)
 
 	-- 方向に応じたスタイリッシュなドッジモーションを再生
 	local bundle = localBundle
@@ -1198,6 +1723,8 @@ local function executeLocalDodge()
 		easingDirection = dodgeCfg.EASING_DIRECTION,
 		overrideDirectionXZ = stepDirXZ,
 		skipTargetStopper = true,
+		isDodge = true,
+		dodgeDirKey = dirKey,
 	}, now)
 
 	-- 無敵中であることが直感的に分かる軽いステップ演出（半透明シアンハイライト）
@@ -1218,7 +1745,9 @@ local function executeLocalDodge()
 	}):Play()
 	Debris:AddItem(dodgeHighlight, dodgeCfg.INVINCIBLE_DURATION + 0.05)
 
+	-- 残量35未満の最後の1回ドッジでサーバー側 IsBurnout 判定と競合しないよう、先に Dodge を送信してからスタミナを消費する
 	combatActionEvent:FireServer("Dodge")
+	StaminaManager.Consume(staminaCfg.DASH_STAMINA_COST)
 end
 
 UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
@@ -1227,11 +1756,18 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 	end
 
 	-- 右クリック長押し状態は被弾硬直中でもサーバーへ伝えておき、硬直解除フレームで遅延なくガード復帰できるようにする
+	-- ※ 射撃 (range) / 狙撃 (sniper) カメラモード時は CameraController 側の狙撃ズーム専用とし、盾ガード・蹴りは無効化する
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then
 		if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
 			return
 		end
+		if not isMeleeCameraMode() then
+			return
+		end
 		isRightMouseDown = true
+		if isLocalSprinting then
+			stopLocalSprint(true)
+		end
 		if queuedNextAttack == "Slash" then
 			queuedNextAttack = nil
 		end
@@ -1253,15 +1789,25 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 	end
 
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if not isMeleeCameraMode() then
+			return
+		end
 		if os.clock() < localDodgeEndTime then
 			return
+		end
+		if isLocalSprinting then
+			stopLocalSprint(true)
 		end
 		handleLocalAttackInput()
 	end
 end)
 
 UserInputService.InputEnded:Connect(function(input: InputObject)
-	if input.UserInputType == Enum.UserInputType.MouseButton2 then
+	if input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.RightShift then
+		if isLocalSprinting then
+			stopLocalSprint(true)
+		end
+	elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
 		local wasDown = isRightMouseDown
 		isRightMouseDown = false
 		if queuedNextAttack == "Kick" or queuedNextAttack == "MmaKick" or queuedNextAttack == "SpinKick" then
@@ -1275,9 +1821,23 @@ UserInputService.InputEnded:Connect(function(input: InputObject)
 	end
 end)
 
+localPlayer:GetAttributeChangedSignal("CameraMode"):Connect(function()
+	if not isMeleeCameraMode() then
+		local wasDown = isRightMouseDown
+		isRightMouseDown = false
+		queuedNextAttack = nil
+		if isLocalGuarding then
+			setLocalGuardState(false)
+		elseif wasDown then
+			combatActionEvent:FireServer("GuardEnd")
+		end
+	end
+end)
+
 GuiService.MenuOpened:Connect(function()
 	isRightMouseDown = false
 	queuedNextAttack = nil
+	stopLocalSprint(false)
 	setLocalGuardState(false)
 end)
 
@@ -1297,6 +1857,24 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			startTime = os.clock(),
 		}
 		playCombatSound("SwordSwing", character, (step - 1) * 0.05)
+	elseif action == "BreakShot" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
+			return
+		end
+		local character = arg1.Character
+		if not character then
+			return
+		end
+		local breakCfg = CombatConfig.BREAK_SHOT
+		activeTrails[character] = {
+			character = character,
+			step = 3,
+			startTime = os.clock(),
+			duration = breakCfg.DURATION,
+			startRatio = breakCfg.TRAIL_START_RATIO,
+			endRatio = breakCfg.TRAIL_END_RATIO,
+		}
+		playCombatSound("SwordSwing", character, -0.08)
 	elseif action == "NpcSlash" then
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
 			return
@@ -1316,8 +1894,10 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		local pushSpeed = if typeof(arg4) == "number" then arg4 else 0
 		local pushDuration = if typeof(arg5) == "number" then arg5 else 0
 
-		localStunnedUntil = math.max(localStunnedUntil, os.clock() + stunDuration)
+		-- よろけ中 1.5 秒以内に追撃を喰らった場合も、よろけを解除して新しい攻撃の硬直時間で上書きする
+		localStunnedUntil = os.clock() + stunDuration
 		stopActiveLunge(false)
+		stopLocalSprint(false, true)
 		isLocalKicking = false
 		localComboStep = 0
 		localAttackEndTime = 0
@@ -1354,7 +1934,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			local track = bundle.hitReactTracks[reactionKey]
 			if track then
 				local playSpeed = 1
-				if reactionKey ~= "FaceCrumple" then
+				if reactionKey ~= "FaceCrumple" and reactionKey ~= "Blowback" then
 					local reactionCfg = CombatConfig.getHitReactionConfig(reactionKey :: CombatConfig.HitReactionKey)
 					playSpeed = math.clamp(reactionCfg.DURATION / math.max(stunDuration, 0.1), 0.50, 1.25)
 				end
@@ -1385,9 +1965,15 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 
 			if hitKind == "Blocked" then
 				playCombatSound("GuardBlock", arg1)
+			elseif hitKind == "BreakShot" then
+				playCombatSound("SwordHit", arg1, -0.10)
+				playCombatSound("KickHit", arg1, -0.08)
 			elseif hitKind == "Hit" or hitKind == "GuardBreak" or hitKind == "CounterHit" then
 				if attackKind == "Kick" then
 					playCombatSound("KickHit", arg1)
+					if reactionKey == "FaceCrumple" then
+						playKickHeartEffect(arg1)
+					end
 				else
 					local pitchBoost = if hitKind == "CounterHit" then 0.08 else 0
 					playCombatSound("SwordHit", arg1, pitchBoost)
@@ -1430,9 +2016,6 @@ RunService.Stepped:Connect(function(_, dt: number)
 	if localDodgeEndTime > 0 and now >= localDodgeEndTime then
 		localDodgeEndTime = 0
 	end
-	if not isLocalGuarding and isRightClickHeld() and not activeLunge and now >= localAttackEndTime and now >= localDodgeEndTime and canUseCombatInput() then
-		setLocalGuardState(true)
-	end
 	if localGuardStunnedUntil > 0 and now >= localGuardStunnedUntil then
 		localGuardStunnedUntil = 0
 		local character = localPlayer.Character
@@ -1440,11 +2023,87 @@ RunService.Stepped:Connect(function(_, dt: number)
 		if humanoid and humanoid.Health > 0 and not activeLunge and now >= localStunnedUntil then
 			humanoid.WalkSpeed = if isLocalGuarding
 				then CombatConfig.DEFAULT_WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
+				elseif isLocalSprinting then CombatConfig.SPRINT_SPEED
 				else CombatConfig.DEFAULT_WALK_SPEED
 		end
 	end
+	-- いずれかの硬直が解除された時点で右クリックが継続入力中なら即座にガードへ移行する
+	if
+		not isLocalGuarding
+		and not isLocalSprinting
+		and isRightClickHeld()
+		and isMeleeCameraMode()
+		and not activeLunge
+		and now >= localAttackEndTime
+		and now >= localDodgeEndTime
+		and now >= localStunnedUntil
+		and now >= localGuardStunnedUntil
+		and canUseCombatInput()
+	then
+		setLocalGuardState(true)
+	end
+	-- よろけ硬直（1.5秒）解除後：何も入力がなければそのまま倒れ、移動・ガード・攻撃・ドッジ入力があれば即キャンセル
+	if localStunnedUntil == 0 and localBundle then
+		local staggerTrack = localBundle.hitReactTracks.FaceCrumple
+		if staggerTrack and staggerTrack.IsPlaying then
+			local character = localPlayer.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local hasMoveInput = isAnyMovementKeyDown() or (humanoid ~= nil and humanoid.MoveDirection.Magnitude > 0.05)
+			if isLocalGuarding or isRightClickHeld() or hasMoveInput or activeLunge ~= nil or now < localAttackEndTime or now < localDodgeEndTime then
+				stopLocalStaggerAnimation(0.10)
+			end
+		end
+	end
 
-	if queuedNextAttack and now >= localCanChainAt and canUseCombatInput() then
+	-- スプリント（ラン）中の速度維持・進行方向向き制御・スタミナ消費ループ
+	if isLocalSprinting then
+		local staminaCfg = CombatConfig.STAMINA_SETTINGS
+		local character = localPlayer.Character
+		local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if
+			not character
+			or not rootPart
+			or not rootPart:IsA("BasePart")
+			or not humanoid
+			or humanoid.Health <= 0
+			or not canUseCombatInput()
+			or isLocalGuarding
+			or activeLunge ~= nil
+			or not isShiftDown()
+			or StaminaManager.IsBurnout()
+			or not StaminaManager.CanConsume(staminaCfg.SPRINT_STAMINA_COST)
+		then
+			stopLocalSprint(true)
+		else
+			if humanoid.WalkSpeed ~= CombatConfig.SPRINT_SPEED then
+				humanoid.WalkSpeed = CombatConfig.SPRINT_SPEED
+			end
+
+			-- スプリント中は進行方向にヒューマノイドを向ける (Orient Rotation to Movement)
+			local moveDir = humanoid.MoveDirection
+			local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z)
+			if flatDir.Magnitude > 0.05 then
+				local targetRot = CFrame.lookAt(rootPart.Position, rootPart.Position + flatDir.Unit)
+				rootPart.CFrame = rootPart.CFrame:Lerp(targetRot, math.clamp(dt * 25, 0, 1))
+			end
+
+			-- 移動中・静止中に関わらず 0.8秒ごとに 1 スタミナを消費
+			sprintStaminaTimer += dt
+			if sprintStaminaTimer >= staminaCfg.SPRINT_STAMINA_INTERVAL then
+				local count = math.floor(sprintStaminaTimer / staminaCfg.SPRINT_STAMINA_INTERVAL)
+				sprintStaminaTimer -= (count * staminaCfg.SPRINT_STAMINA_INTERVAL)
+
+				local consume = count * staminaCfg.SPRINT_STAMINA_COST
+				local success, remaining = StaminaManager.Consume(consume)
+				if not success or remaining <= 0 then
+					stopLocalSprint(true)
+				end
+			end
+		end
+	end
+
+	if queuedNextAttack and now >= localCanChainAt and canUseCombatInput() and isMeleeCameraMode() then
 		if queuedNextAttack == "SpinKick" or (isRightClickHeld() and localComboStep == 2) then
 			executeLocalSpinKick(now)
 		elseif queuedNextAttack == "MmaKick" or (isRightClickHeld() and localComboStep == 1) then
@@ -1464,12 +2123,13 @@ RunService.Stepped:Connect(function(_, dt: number)
 		if localComboStep >= CombatConfig.MAX_COMBO_STEP then
 			localComboStep = 0
 		end
-		if not activeLunge and isRightClickHeld() and canUseCombatInput() then
+		if not activeLunge and not isLocalSprinting and isRightClickHeld() and isMeleeCameraMode() and canUseCombatInput() then
 			setLocalGuardState(true)
 		end
 	end
 
 	updateActiveLunge(now, dt)
+	updateHeartLockVisuals()
 
 	for character, window in activeTrails do
 		if not character.Parent then
@@ -1478,13 +2138,16 @@ RunService.Stepped:Connect(function(_, dt: number)
 		end
 
 		local cfg = CombatConfig.getAttackConfig(window.step)
+		local totalDur = window.duration or cfg.DURATION
+		local startRatio = window.startRatio or cfg.TRAIL_START_RATIO
+		local endRatio = window.endRatio or cfg.TRAIL_END_RATIO
 		local elapsed = now - window.startTime
-		if elapsed >= cfg.DURATION then
+		if elapsed >= totalDur then
 			setCharacterSwordTrail(character, false)
 			activeTrails[character] = nil
 		else
-			local progress = elapsed / cfg.DURATION
-			local enabled = progress >= cfg.TRAIL_START_RATIO and progress <= cfg.TRAIL_END_RATIO
+			local progress = elapsed / totalDur
+			local enabled = progress >= startRatio and progress <= endRatio
 			setCharacterSwordTrail(character, enabled)
 		end
 	end

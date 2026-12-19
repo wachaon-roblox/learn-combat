@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-19
+
+### Added
+
+- **カスタムカメラ・クロスヘア・スタミナ＆バーンアウトシステム**
+  - `melee` / `range` / `sniper` の 3 モード対応カスタムカメラ（`CameraConfig.luau`, `CameraController.client.luau`）および画面中央ベクタークロスヘア（`Crosshair.client.luau`）を追加
+  - `melee` カメラで通常歩行・ガード移動は 1:1 追従し、ドッジ／スプリント中のみデッドゾーン遅延追従・終了時に緩やかにデフォルト視点へ復帰する追従仕様を実装
+  - サーバー／クライアント連携のスタミナ・バーンアウト・スプリント管理（`StaminaServer.server.luau`, `StaminaManager.luau`, `StaminaBar.client.luau`）を追加
+- **カメラ基準の 8 方向移動・走行・ジャンプアニメーション切り替え**
+  - `StarterPlayer/StarterPlayerScripts/MovementAnimation.client.luau` および `CombatConfig.MOVEMENT_ANIMATIONS` を追加し、既存シフトロック・速度・戦闘アクション制御を維持したまま移動角度に応じた 8 方向歩行・走行・ジャンプモーションを自動切り替え
+  - ガード歩行時は移動速度に合わせて再生速度を半減、走行モーションは 90%（`1.62`）・走行移動速度は 110%（`21.12`）に調整
+- **ハートブレイク（よろけ 1.5 秒）＆ ブレイクショット（回転袈裟斬り）＆ ふっとび（`HitReact_Blowback`）**
+  - 蹴りヒットによるよろけ発生時にサーバー権威の `IsHeartbreak`（1.5 秒）を付与し、相手の心臓位置（左胸 `Torso` 追従）に白枠・赤中身のハートエフェクトを表示（クロスヘア照準一致時に強調表示）（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+  - ハートブレイク中のハート（8 スタッド以内）へクロスヘア中心を合わせて左クリックで発動する **ブレイクショット**（`回転袈裟斬り` `rbxassetid://107554826494893` / 判定 `0.58s〜0.74s` / ダメージ `100` / ガード不能＆ドッジ無敵貫通）を実装
+  - ブレイクショット専用の仰向け吹き飛びモーション **`HitReact_Blowback`**（`rbxassetid://75380648565057`、攻撃側→被弾側 `HumanoidRootPart` 直線方向へ 12 スタッド）を追加
+  - `animations/回転袈裟斬り.rbxm` および `animations/HitReact_Blowback.rbxm` を追加
+- **練習用キャラクター `NPC_3連撃`（`CounterCombo3Dummy`）**
+  - 攻撃を当てると被弾硬直明けに 1 回だけ 3 連撃を返し、自分の攻撃をガードされた際は弾かれ硬直明けに 0.5 秒ガードし、そのガード成功時に 3 連撃で反撃する練習用 NPC モードを実装（`CombatNpcAI.luau`, `CombatServer.server.luau`）
+
+### Changed
+
+- **全キャラクターの最大 HP を 200 に引き上げ**
+  - `CombatConfig.DEFAULT_MAX_HEALTH = 200` を追加し、プレイヤー（ログイン・リスポーン時）および全 NPC／ダミーの最大 HP・初期 HP を `100 → 200` に統一（`CombatConfig.luau`, `CombatServer.server.luau`, `LoginSpawnServer.server.luau`）
+- **ダメージ値・3 撃目発生・蹴り後隙のバランス調整**
+  - コンボ 1 撃目 `10`・2 撃目 `20`・3 撃目 `50`・蹴り全般 `10` に変更（`CombatConfig.luau`）
+  - 3 撃目（`Slash3`）の攻撃判定を `0.38s〜0.60s`、2 撃目カウンター硬直を `0.68s` に調整し、2 撃目ノーマルヒット時はどの持続フレームでも 3 撃目がガード可能・2 撃目カウンターヒット時は 3 撃目連続ヒットとなるよう改善
+  - 全 3 種の蹴り（前蹴り・MMA キック・飛び回し蹴り）に後隙延長 `EXTRA_RECOVERY = 0.12` 秒を追加（`CombatConfig.luau`, `CombatClient.client.luau`）
+- **よろけ 1.5 秒ルール・よろけ中蹴り扱い・継続ガード即時移行**
+  - よろけ（`FaceCrumple`）の完全硬直を `1.50s` に統一し、1.5 秒以内の追撃（蹴り含む）はよろけを解除してノーマルヒット扱い（`Small` 等で硬直上書き）に変更。1.5 秒経過後は入力がなければそのまま倒れ、移動・ガード等の入力でキャンセル可能に（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatNpcAI.luau`, `CombatClient.client.luau`）
+  - 被弾・よろけ・ガード硬直・ドッジ・剣撃・蹴りのすべての硬直解除フレームで、右クリック継続入力中なら遅延ゼロで即座にガードへ移行するよう統一
+- **敵 NPC ＆ `ガードのみ` の防御行動強化**
+  - `敵` NPC がプレイヤーの 3 撃目剣撃に対して 80% の確率でガードを試みるように拡張（`CombatConfig.luau`, `CombatNpcAI.luau`, `CombatServer.server.luau`）
+  - `ガードのみ`（`AutoGuardDummy`）が通常の戦闘ガードルールに従いつつ最寄りプレイヤー方向へ振り向いて常時ガードを試み、硬直解除と同時に即ガード復帰するよう改善（`CombatServer.server.luau`）
+- **Luau コーディング規約への統一とコメント同期**
+  - 全スクリプトの宣言順序（サービス → モジュール → 親オブジェクト → 定数 → 型定義・ファイル内変数）およびコメントを実装と一致するよう整理
+
+### Removed
+
+- `StarterPlayer/StarterPlayerScripts/AlwaysShiftLockClient.client.luau`（`CameraController.client.luau` へ統合のため削除）
+
 ## [0.5.0] - 2026-12-18
 
 ### Added

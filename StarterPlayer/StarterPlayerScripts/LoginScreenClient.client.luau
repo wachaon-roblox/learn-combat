@@ -1,20 +1,23 @@
 --!strict
 -- タイトル／ログイン画面を表示し、ログイン後に自身のアバターでゲームへ遷移するクライアント処理
 
+-- サービスの取得
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 
+-- 親オブジェクト経由の取得
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
-
 local remotesFolder = ReplicatedStorage:WaitForChild("Remotes")
 local requestLoginEvent = remotesFolder:WaitForChild("RequestLogin") :: RemoteEvent
 
+-- ファイル内の変数
 local isLoggingIn = false
 local hasEnteredGame = false
 local loginGui: ScreenGui? = nil
+local loginBackdrop: Frame? = nil
 local cameraLockConn: RBXScriptConnection? = nil
 
 local function stopLobbyCamera()
@@ -24,37 +27,12 @@ local function stopLobbyCamera()
 	end
 end
 
-local function restorePlayerCamera(character: Model)
+local function restorePlayerCamera(_character: Model)
+	-- ログイン後のカメラ制御は CameraController に引き継ぐため、ロビーカメラのロックのみ解除する
 	stopLobbyCamera()
-
-	local function applyCameraToCharacter()
-		if localPlayer.Character ~= character or not character.Parent then
-			return
-		end
-		local camera = workspace.CurrentCamera
-		if not camera then
-			return
-		end
-		local humanoid = character:FindFirstChildOfClass("Humanoid")
-		camera.CameraType = Enum.CameraType.Custom
-		if humanoid then
-			camera.CameraSubject = humanoid
-		end
-	end
-
-	-- まず即時設定し、Humanoid の生成待ち・次フレームでも念押し適用して CameraModule との競合を防ぐ
-	applyCameraToCharacter()
-	task.spawn(function()
-		local humanoid = character:WaitForChild("Humanoid", 10)
-		if humanoid and humanoid:IsA("Humanoid") then
-			applyCameraToCharacter()
-		end
-		task.defer(applyCameraToCharacter)
-		task.delay(0.15, applyCameraToCharacter)
-	end)
 end
 
--- 既にログイン済みの場合はログイン画面を出さずカメラだけ確実に復元する
+-- 既にログイン済みの場合はログイン画面を出さずロビーカメラのロックのみ解除する（通常カメラ制御は CameraController 側で実施）
 if localPlayer:GetAttribute("IsLoggedIn") == true then
 	hasEnteredGame = true
 	if localPlayer.Character then
@@ -92,7 +70,7 @@ local function startLobbyCamera()
 	end)
 end
 
-local function createLoginGui(): (ScreenGui, TextButton, TextLabel, Frame)
+local function createLoginGui(): (ScreenGui, Frame)
 	local screenGui = Instance.new("ScreenGui")
 	screenGui.Name = "LoginScreenGui"
 	screenGui.ResetOnSpawn = false
@@ -285,19 +263,18 @@ local function createLoginGui(): (ScreenGui, TextButton, TextLabel, Frame)
 	end)
 
 	screenGui.Parent = playerGui
-	return screenGui, loginButton, statusLabel, backdrop
+	return screenGui, backdrop
 end
 
 startLobbyCamera()
-local gui, _, _, backdrop = createLoginGui()
-loginGui = gui
+loginGui, loginBackdrop = createLoginGui()
 
 local function enterGameWithCharacter(character: Model)
 	if localPlayer:GetAttribute("IsLoggedIn") ~= true then
 		return
 	end
 
-	-- リスポーン時も含めて毎回カメラをプレイヤーの Humanoid に追従させる
+	-- リスポーン時も含めてロビーカメラのロックを確実に解除する（通常カメラ制御は CameraController 側で実施）
 	restorePlayerCamera(character)
 
 	if hasEnteredGame then
@@ -305,14 +282,15 @@ local function enterGameWithCharacter(character: Model)
 	end
 	hasEnteredGame = true
 
-	if loginGui and loginGui.Parent then
-		local fadeOut = TweenService:Create(backdrop, TweenInfo.new(0.3), { BackgroundTransparency = 1 })
+	if loginGui and loginGui.Parent and loginBackdrop then
+		local fadeOut = TweenService:Create(loginBackdrop, TweenInfo.new(0.3), { BackgroundTransparency = 1 })
 		fadeOut:Play()
 		fadeOut.Completed:Once(function()
 			if loginGui then
 				loginGui:Destroy()
 				loginGui = nil
 			end
+			loginBackdrop = nil
 		end)
 	end
 end

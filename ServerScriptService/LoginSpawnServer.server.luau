@@ -1,50 +1,44 @@
 --!strict
 -- プレイヤーのログイン要求を受けて、自身のアバターでゲームへスポーンさせるサーバー処理
 
+-- サービスの取得
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
+-- モジュールスクリプトの取得
 local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
 
--- ログイン前は自動でキャラクターをスポーンさせない
-Players.CharacterAutoLoads = false
--- 練習用のため死亡後2秒（CombatConfig.RESPAWN_DELAY）で復活させる
-Players.RespawnTime = CombatConfig.RESPAWN_DELAY
-
-local function getOrCreateRemotesFolder(): Folder
-	local existing = ReplicatedStorage:FindFirstChild("Remotes")
-	if existing and existing:IsA("Folder") then
-		return existing
-	end
-
+-- 親オブジェクト経由の取得
+local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes") :: Folder
+if not remotesFolder or not remotesFolder:IsA("Folder") then
 	local folder = Instance.new("Folder")
 	folder.Name = "Remotes"
 	folder.Parent = ReplicatedStorage
-	return folder
+	remotesFolder = folder
 end
 
-local function getOrCreateRequestLoginEvent(remotesFolder: Folder): RemoteEvent
-	local existing = remotesFolder:FindFirstChild("RequestLogin")
-	if existing and existing:IsA("RemoteEvent") then
-		return existing
-	end
-
+local requestLoginEvent = remotesFolder:FindFirstChild("RequestLogin") :: RemoteEvent
+if not requestLoginEvent or not requestLoginEvent:IsA("RemoteEvent") then
 	local remoteEvent = Instance.new("RemoteEvent")
 	remoteEvent.Name = "RequestLogin"
 	remoteEvent.Parent = remotesFolder
-	return remoteEvent
+	requestLoginEvent = remoteEvent
 end
 
-local remotesFolder = getOrCreateRemotesFolder()
-local requestLoginEvent = getOrCreateRequestLoginEvent(remotesFolder)
-
+-- 型定義
 type PlayerLoginState = {
 	loggedIn: boolean,
 	spawning: boolean,
 	cachedDescription: HumanoidDescription?,
 }
 
+-- ファイル内の変数
 local playerStates: { [Player]: PlayerLoginState } = {}
+
+-- ログイン前は自動でキャラクターをスポーンさせない
+Players.CharacterAutoLoads = false
+-- 練習用のため死亡後2秒（CombatConfig.RESPAWN_DELAY）で復活させる
+Players.RespawnTime = CombatConfig.RESPAWN_DELAY
 
 local function getOwnAvatarDescription(player: Player, state: PlayerLoginState): HumanoidDescription?
 	if state.cachedDescription then
@@ -162,6 +156,9 @@ local function setupPlayer(player: Player)
 		if not humanoid or not humanoid:IsA("Humanoid") then
 			return
 		end
+
+		humanoid.MaxHealth = CombatConfig.DEFAULT_MAX_HEALTH
+		humanoid.Health = CombatConfig.DEFAULT_MAX_HEALTH
 
 		-- ログイン後の死亡時に自動リスポーンさせる（CharacterAutoLoads = false のためサーバー側で管理）
 		humanoid.Died:Connect(function()
