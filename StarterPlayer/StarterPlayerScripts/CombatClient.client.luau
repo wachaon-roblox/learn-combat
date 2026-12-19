@@ -1,10 +1,13 @@
 --!strict
 -- 左クリック（melee モード時）: 3連撃コンボ（右クリックが押されていない場合）
--- 1撃目後、2発目に右クリック押下中 + 左クリック（melee モード時）: Mma Kick_R6_Custom 派生（2連撃で終了・ガード崩し）
+-- 1撃目後、2発目に右クリック押下中 + 左クリック（melee モード時）: 回転蹴り 派生（2連撃で終了・ガード崩し）
 -- 剣2連撃後、3発目に右クリック押下中 + 左クリック（melee モード時）: 飛び回し蹴り 派生（3連撃で終了・ガード崩し）
 -- ニュートラル時に右クリック押下中 + 左クリック（melee モード時）: 前蹴り（FrontKick・ガード崩し）
--- 右クリック長押し（melee モード時）: 盾ガード（剣撃防御・微量ガードバック・ガード側有利フレーム・移動速度半分）
--- シフト（＋WASD）: 8スタッド滑走ステップ（ドッジ・スタミナ35消費・移動開始から0.5秒間は打撃・蹴り無敵／前方・左右は継続入力でスプリント移行、バーンアウト中は不可）
+-- 右クリック長押し（melee モード時）: 盾ガード（剣撃防御・微量ガードバック・ガード側有利フレーム・移動速度半分／開始5F以内はジャストガードで発光＆相手硬直+10F＆ダッシュキャンセル不可）
+-- ジャストガード成功後5F以内に左クリック（melee モード時）: パリィ発動（ガード不能・ダメージ10・よろけ発生・剣撃モーション中にもヒット可能）
+-- シフト / Q（＋WASD）: 8スタッド滑走ステップ（ドッジ・スタミナ35消費・移動開始から30Fは打撃・蹴り無敵／方向キー無入力は後方ドッジ／前方・左右は継続入力でスプリント移行、バーンアウト中は不可）
+-- ドッジ中に左クリック（melee モード時）: ダッシュ攻撃へ派生（前方: 突き6スタッド／左右: 回転足払い12スタッド／後方: 回転斬り上げ10スタッド・転換時に無敵即解除）
+-- 通常3連撃の攻撃判定開始〜終了+5F（ガード弾かれ直後も含む）にシフト / Q: 剣撃／弾かれモーションをキャンセルしてドッジへ移行
 -- 被弾/弾かれ時: やられモーション（小・中・大・崩れダウン）再生・硬直制御・ヒット演出表示
 -- ※ ダメージ（1撃目10・2撃目20・3撃目50・蹴り10）・ガード設定・当たり判定・アニメーションID・前進設定は ReplicatedStorage.CombatConfig の冒頭で変更できます
 
@@ -28,6 +31,9 @@ local localPlayer = Players.LocalPlayer
 local remotesFolder = ReplicatedStorage:WaitForChild("Remotes")
 local combatActionEvent = remotesFolder:WaitForChild("CombatAction") :: RemoteEvent
 
+-- 定数
+local FRAME_RATE = CombatConfig.FRAME_RATE
+
 -- 型定義
 type CharacterTrackBundle = {
 	character: Model,
@@ -35,9 +41,11 @@ type CharacterTrackBundle = {
 	kickTrack: AnimationTrack?,
 	mmaKickTrack: AnimationTrack?,
 	spinKickTrack: AnimationTrack?,
+	parryTrack: AnimationTrack?,
 	breakShotTrack: AnimationTrack?,
 	guardTrack: AnimationTrack?,
 	dodgeTracks: { [string]: AnimationTrack },
+	dashAttackTracks: { [string]: AnimationTrack },
 	hitReactTracks: { [string]: AnimationTrack },
 	activeAttackTrack: AnimationTrack?,
 	swordTrail: Trail?,
@@ -59,8 +67,24 @@ type HeartEffectEntry = {
 	heartLabel: TextLabel,
 	stroke: UIStroke,
 	isLocked: boolean,
+	isInRange: boolean,
+	hasBeenGrazed: boolean,
+	prevSignedDist: number?,
 	isFading: boolean,
 	attrConn: RBXScriptConnection?,
+}
+
+type BreakShotOverlayRefs = {
+	gui: ScreenGui,
+	rotContainer: Frame,
+	leftDark: Frame,
+	rightDark: Frame,
+	leftSoftEdge: Frame,
+	rightSoftEdge: Frame,
+	isVisible: boolean,
+	lastViewportSize: Vector2,
+	lastSlitWidthPx: number,
+	fadeToken: number,
 }
 
 type LungeParams = {
@@ -102,6 +126,7 @@ type ActiveLungeState = {
 local localBundle: CharacterTrackBundle? = nil
 local activeTrails: { [Model]: TrailWindow } = {}
 local activeHearts: { [Model]: HeartEffectEntry } = {}
+local breakShotOverlay: BreakShotOverlayRefs? = nil
 
 local isRightMouseDown = false
 local isLocalGuarding = false
@@ -116,14 +141,22 @@ local localCanChainAt = 0
 local localComboResetAt = 0
 local localFinishCooldownUntil = 0
 local localStunnedUntil = 0
+local isLocalRecoilStunned = false
 local localGuardStunnedUntil = 0
+local localParryWindowUntil = 0
 local localDodgeEndTime = 0
 local localDodgeCooldownUntil = 0
+local localSlashDodgeCancelStartAt = 0
+local localSlashDodgeCancelUntil = 0
 local isLocalKicking = false
 local queuedNextAttack: ("Slash" | "Kick" | "MmaKick" | "SpinKick")? = nil
+local queuedBreakShotTarget: Model? = nil
 
 localPlayer:SetAttribute("IsDashing", false)
 localPlayer:SetAttribute("IsSprinting", false)
+if localPlayer:GetAttribute("BreakShotSlitWidthScale") == nil then
+	localPlayer:SetAttribute("BreakShotSlitWidthScale", CombatConfig.BREAK_SHOT.DEFAULT_SLIT_WIDTH_SCALE)
+end
 
 local function isRightClickHeld(): boolean
 	return isRightMouseDown or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
@@ -134,12 +167,19 @@ local function isMeleeCameraMode(): boolean
 	return mode == nil or mode == "melee"
 end
 
-local function isShiftDown(): boolean
+local function isDodgeKeyCode(keyCode: Enum.KeyCode): boolean
+	return keyCode == Enum.KeyCode.LeftShift
+		or keyCode == Enum.KeyCode.RightShift
+		or keyCode == Enum.KeyCode.Q
+end
+
+local function isDodgeKeyDown(): boolean
 	if UserInputService:GetFocusedTextBox() then
 		return false
 	end
 	return UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
 		or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
+		or UserInputService:IsKeyDown(Enum.KeyCode.Q)
 end
 
 local function isAnyMovementKeyDown(): boolean
@@ -204,6 +244,7 @@ local function loadLocalCharacterTracks(character: Model)
 	local kickTrack = loadTrack(animator, CombatConfig.KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local mmaKickTrack = loadTrack(animator, CombatConfig.MMA_KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local spinKickTrack = loadTrack(animator, CombatConfig.SPIN_KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local parryTrack = loadTrack(animator, CombatConfig.PARRY_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local breakShotTrack = loadTrack(animator, CombatConfig.BREAK_SHOT.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local guardTrack = loadTrack(animator, CombatConfig.GUARD_ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 
@@ -212,6 +253,14 @@ local function loadLocalCharacterTracks(character: Model)
 		local track = loadTrack(animator, animId, Enum.AnimationPriority.Action3, false)
 		if track then
 			dodgeTracks[dirKey] = track
+		end
+	end
+
+	local dashAttackTracks: { [string]: AnimationTrack } = {}
+	for dirKey, dashCfg in CombatConfig.DASH_ATTACKS do
+		local track = loadTrack(animator, dashCfg.ANIMATION_ID, Enum.AnimationPriority.Action, false)
+		if track then
+			dashAttackTracks[dirKey] = track
 		end
 	end
 
@@ -236,9 +285,11 @@ local function loadLocalCharacterTracks(character: Model)
 		kickTrack = kickTrack,
 		mmaKickTrack = mmaKickTrack,
 		spinKickTrack = spinKickTrack,
+		parryTrack = parryTrack,
 		breakShotTrack = breakShotTrack,
 		guardTrack = guardTrack,
 		dodgeTracks = dodgeTracks,
+		dashAttackTracks = dashAttackTracks,
 		hitReactTracks = hitReactTracks,
 		activeAttackTrack = nil,
 		swordTrail = if trail and trail:IsA("Trail") then trail else nil,
@@ -278,16 +329,16 @@ local function syncGuardAnimation(guarding: boolean)
 
 	if guarding then
 		if not bundle.guardTrack.IsPlaying then
-			bundle.guardTrack:Play(CombatConfig.GUARD_FADE_IN_TIME)
+			bundle.guardTrack:Play(CombatConfig.GUARD_FADE_IN_TIME / FRAME_RATE)
 		end
 	else
 		if bundle.guardTrack.IsPlaying then
-			bundle.guardTrack:Stop(CombatConfig.GUARD_FADE_OUT_TIME)
+			bundle.guardTrack:Stop(CombatConfig.GUARD_FADE_OUT_TIME / FRAME_RATE)
 		end
 	end
 end
 
--- よろけ硬直（1.5秒）解除後、移動・ガード・攻撃・ドッジ入力があった際によろけ（倒れ）モーションを即座にキャンセルする
+-- よろけ硬直（90F）解除後、移動・ガード・攻撃・ドッジ入力があった際によろけ（倒れ）モーションを即座にキャンセルする
 local function stopLocalStaggerAnimation(fadeTime: number?)
 	local bundle = localBundle
 	local staggerTrack: AnimationTrack?
@@ -296,7 +347,7 @@ local function stopLocalStaggerAnimation(fadeTime: number?)
 	end
 	staggerTrack = bundle.hitReactTracks.FaceCrumple
 	if staggerTrack and staggerTrack.IsPlaying then
-		staggerTrack:Stop(fadeTime or 0.10)
+		staggerTrack:Stop(fadeTime or (6 / FRAME_RATE))
 	end
 end
 
@@ -306,7 +357,7 @@ local function setLocalGuardState(wantGuard: boolean, suppressServerNotify: bool
 	end
 	isLocalGuarding = wantGuard
 	if wantGuard then
-		stopLocalStaggerAnimation(0.08)
+		stopLocalStaggerAnimation(5 / FRAME_RATE)
 		-- 1撃目・2撃目直後のコンボ受付中は右クリック→左クリックの蹴り派生（MmaKick / SpinKick）を成立させるため comboStep を維持する
 		if not ((localComboStep == 1 or localComboStep == 2) and os.clock() <= localComboResetAt) then
 			localComboStep = 0
@@ -401,7 +452,7 @@ local function stopLocalSprint(applyCooldown: boolean?, suppressServerNotify: bo
 	localPlayer:SetAttribute("IsSprinting", false)
 
 	if applyCooldown then
-		localDodgeCooldownUntil = math.max(localDodgeCooldownUntil, os.clock() + CombatConfig.DODGE_SETTINGS.COOLDOWN)
+		localDodgeCooldownUntil = math.max(localDodgeCooldownUntil, os.clock() + CombatConfig.DODGE_SETTINGS.COOLDOWN / FRAME_RATE)
 	end
 
 	if not suppressServerNotify then
@@ -451,7 +502,7 @@ local function tryTransitionToSprint(dodgeDirKey: string?, wasdHeldContinuously:
 	if not (wasdHeldContinuously or isAnyMovementKeyDown()) then
 		return false
 	end
-	if not isShiftDown() then
+	if not isDodgeKeyDown() then
 		return false
 	end
 	if isLocalGuarding or not canUseCombatInput() then
@@ -844,19 +895,56 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 	end
 	local highlight = Instance.new("Highlight")
 	highlight.Name = "CombatHitFlash"
-	highlight.FillColor = if hitKind == "Blocked"
-		then Color3.fromRGB(110, 195, 255)
-		elseif hitKind == "Dodged" then Color3.fromRGB(120, 255, 240)
-		elseif hitKind == "Recoil" then Color3.fromRGB(255, 220, 120)
-		elseif hitKind == "BreakShot" then Color3.fromRGB(255, 45, 90)
-		elseif hitKind == "GuardBreak" then Color3.fromRGB(255, 175, 45)
-		elseif hitKind == "CounterHit" then Color3.fromRGB(255, 210, 40)
-		else Color3.fromRGB(255, 75, 75)
-	highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
-	highlight.FillTransparency = 0.45
-	highlight.OutlineTransparency = 0.1
-	highlight.Parent = targetModel
-	Debris:AddItem(highlight, 0.14)
+	if hitKind == "JustBlocked" then
+		-- ジャストガード成功: ガード側が分かりやすく軽く光る金白色フラッシュ＋控えめな光輪
+		local flashDuration = CombatConfig.GUARD_SETTINGS.JUST_GUARD_FLASH_DURATION / FRAME_RATE
+		highlight.FillColor = Color3.fromRGB(255, 245, 165)
+		highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+		highlight.FillTransparency = 0.22
+		highlight.OutlineTransparency = 0
+		highlight.Parent = targetModel
+		TweenService:Create(highlight, TweenInfo.new(flashDuration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			FillTransparency = 1,
+			OutlineTransparency = 1,
+		}):Play()
+		Debris:AddItem(highlight, flashDuration + 2 / FRAME_RATE)
+
+		local lightHost = targetModel:FindFirstChild("Torso")
+			or targetModel:FindFirstChild("HumanoidRootPart")
+			or targetModel.PrimaryPart
+		if lightHost and lightHost:IsA("BasePart") then
+			local oldLight = lightHost:FindFirstChild("JustGuardGlow")
+			if oldLight then
+				oldLight:Destroy()
+			end
+			local glow = Instance.new("PointLight")
+			glow.Name = "JustGuardGlow"
+			glow.Color = Color3.fromRGB(255, 245, 185)
+			glow.Brightness = 2.4
+			glow.Range = 10
+			glow.Parent = lightHost
+			local lightDuration = math.max(10 / FRAME_RATE, flashDuration - 3 / FRAME_RATE)
+			TweenService:Create(glow, TweenInfo.new(lightDuration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Brightness = 0,
+			}):Play()
+			Debris:AddItem(glow, lightDuration + 2 / FRAME_RATE)
+		end
+	else
+		highlight.FillColor = if hitKind == "Blocked"
+			then Color3.fromRGB(110, 195, 255)
+			elseif hitKind == "Dodged" then Color3.fromRGB(120, 255, 240)
+			elseif hitKind == "JustRecoil" then Color3.fromRGB(255, 185, 70)
+			elseif hitKind == "Recoil" then Color3.fromRGB(255, 220, 120)
+			elseif hitKind == "BreakShot" then Color3.fromRGB(255, 45, 90)
+			elseif hitKind == "GuardBreak" then Color3.fromRGB(255, 175, 45)
+			elseif hitKind == "CounterHit" then Color3.fromRGB(255, 210, 40)
+			else Color3.fromRGB(255, 75, 75)
+		highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+		highlight.FillTransparency = 0.45
+		highlight.OutlineTransparency = 0.1
+		highlight.Parent = targetModel
+		Debris:AddItem(highlight, 8 / FRAME_RATE)
+	end
 
 	local billboard = Instance.new("BillboardGui")
 	billboard.Name = "CombatDamagePopup"
@@ -873,7 +961,11 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 	label.TextStrokeTransparency = 0.25
 	label.TextStrokeColor3 = Color3.fromRGB(15, 15, 20)
 
-	if hitKind == "Blocked" then
+	if hitKind == "JustBlocked" then
+		label.Text = if damage > 0 then string.format("JUST GUARD! -%d", damage) else "JUST GUARD!"
+		label.TextColor3 = Color3.fromRGB(255, 245, 130)
+		label.TextSize = 26
+	elseif hitKind == "Blocked" then
 		label.Text = if damage > 0 then string.format("GUARD -%d", damage) else "GUARD!"
 		label.TextColor3 = Color3.fromRGB(130, 210, 255)
 		label.TextSize = 22
@@ -881,6 +973,10 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 		label.Text = "DODGE!"
 		label.TextColor3 = Color3.fromRGB(125, 255, 240)
 		label.TextSize = 23
+	elseif hitKind == "JustRecoil" then
+		label.Text = "RECOIL!!"
+		label.TextColor3 = Color3.fromRGB(255, 195, 75)
+		label.TextSize = 24
 	elseif hitKind == "Recoil" then
 		label.Text = "RECOIL!"
 		label.TextColor3 = Color3.fromRGB(255, 225, 120)
@@ -915,14 +1011,14 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 	end
 	label.Parent = billboard
 
-	TweenService:Create(billboard, TweenInfo.new(0.65, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+	TweenService:Create(billboard, TweenInfo.new(39 / FRAME_RATE, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 		StudsOffsetWorldSpace = billboard.StudsOffsetWorldSpace + Vector3.new(0, 2.0, 0),
 	}):Play()
-	TweenService:Create(label, TweenInfo.new(0.65, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+	TweenService:Create(label, TweenInfo.new(39 / FRAME_RATE, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
 		TextTransparency = 1,
 		TextStrokeTransparency = 1,
 	}):Play()
-	Debris:AddItem(billboard, 0.70)
+	Debris:AddItem(billboard, 42 / FRAME_RATE)
 end
 
 local function destroyHeartEffect(targetModel: Model)
@@ -951,6 +1047,9 @@ local function playKickHeartEffect(targetModel: Model)
 	local stroke: UIStroke
 	local entry: HeartEffectEntry
 	local startSize: number
+	local popInDuration: number
+	local holdDuration: number
+	local fadeOutDuration: number
 	local totalLifetime: number
 
 	if not cfg or not cfg.ENABLED or not targetModel.Parent then
@@ -973,7 +1072,10 @@ local function playKickHeartEffect(targetModel: Model)
 	end
 
 	startSize = cfg.SIZE_STUDS * cfg.POP_START_SCALE
-	totalLifetime = cfg.HOLD_DURATION + cfg.FADE_OUT_DURATION
+	popInDuration = cfg.POP_IN_DURATION / FRAME_RATE
+	holdDuration = cfg.HOLD_DURATION / FRAME_RATE
+	fadeOutDuration = cfg.FADE_OUT_DURATION / FRAME_RATE
+	totalLifetime = holdDuration + fadeOutDuration
 
 	attachment = Instance.new("Attachment")
 	attachment.Name = "KickHeartAttachment"
@@ -1018,6 +1120,9 @@ local function playKickHeartEffect(targetModel: Model)
 		heartLabel = heartLabel,
 		stroke = stroke,
 		isLocked = false,
+		isInRange = false,
+		hasBeenGrazed = false,
+		prevSignedDist = nil,
 		isFading = false,
 		attrConn = nil,
 	}
@@ -1030,20 +1135,20 @@ local function playKickHeartEffect(targetModel: Model)
 		end
 	end)
 
-	if cfg.POP_IN_DURATION > 0 then
-		TweenService:Create(billboard, TweenInfo.new(cfg.POP_IN_DURATION, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+	if popInDuration > 0 then
+		TweenService:Create(billboard, TweenInfo.new(popInDuration, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
 			Size = UDim2.fromScale(cfg.SIZE_STUDS, cfg.SIZE_STUDS),
 		}):Play()
 	else
 		billboard.Size = UDim2.fromScale(cfg.SIZE_STUDS, cfg.SIZE_STUDS)
 	end
 
-	task.delay(cfg.HOLD_DURATION, function()
+	task.delay(holdDuration, function()
 		if activeHearts[targetModel] ~= entry or not attachment.Parent then
 			return
 		end
 		entry.isFading = true
-		local fadeInfo = TweenInfo.new(cfg.FADE_OUT_DURATION, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		local fadeInfo = TweenInfo.new(fadeOutDuration, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
 		local fadeLabel = TweenService:Create(heartLabel, fadeInfo, { TextTransparency = 1 })
 		TweenService:Create(stroke, fadeInfo, { Transparency = 1 }):Play()
 		fadeLabel:Play()
@@ -1056,29 +1161,289 @@ local function playKickHeartEffect(targetModel: Model)
 		end)
 	end)
 
-	Debris:AddItem(attachment, totalLifetime + 0.5)
+	Debris:AddItem(attachment, totalLifetime + 30 / FRAME_RATE)
 end
 
--- クロスヘア中心がハートブレイク中の相手のハート（8スタッド以内）に合っているか判定する
-local function findBreakShotTarget(): Model?
+-- 暗転解除ライン（中央クロスヘアから 10° 傾き）の画面幅 [px] をステータス Attribute／CombatConfig から動的に算出する
+-- ・BreakShotSlitWidthPx（数値 > 0）が Character または Player に設定されている場合はそのピクセル幅を直接適用
+-- ・BreakShotSlitWidthScale（数値 > 0）が設定されている場合は基準幅へ乗算して適用
+local function computeBreakShotSlitWidthPx(viewportSize: Vector2): number
+	local breakCfg = CombatConfig.BREAK_SHOT
+	local character = localPlayer.Character
+	local directPxAttr: unknown = nil
+	local scaleAttr: unknown = nil
+	local baseWidthPx: number
+	local widthScale: number
+
+	if character then
+		directPxAttr = character:GetAttribute("BreakShotSlitWidthPx")
+		scaleAttr = character:GetAttribute("BreakShotSlitWidthScale")
+	end
+	if typeof(directPxAttr) ~= "number" or directPxAttr <= 0 then
+		directPxAttr = localPlayer:GetAttribute("BreakShotSlitWidthPx")
+	end
+	if typeof(directPxAttr) == "number" and directPxAttr > 0 then
+		return math.max(4, directPxAttr)
+	end
+
+	if typeof(scaleAttr) ~= "number" or scaleAttr <= 0 then
+		scaleAttr = localPlayer:GetAttribute("BreakShotSlitWidthScale")
+	end
+	widthScale = if typeof(scaleAttr) == "number" and scaleAttr > 0
+		then scaleAttr
+		else breakCfg.DEFAULT_SLIT_WIDTH_SCALE
+
+	baseWidthPx = math.clamp(
+		viewportSize.Y * breakCfg.SLASH_LINE_WIDTH_RATIO,
+		breakCfg.SLASH_LINE_MIN_WIDTH_PX,
+		breakCfg.SLASH_LINE_MAX_WIDTH_PX
+	)
+	return math.max(4, baseWidthPx * widthScale)
+end
+
+-- よろけ（ハートブレイク）発生時の画面暗転＆10°傾き暗転解除ライン UI を生成・取得する
+local function getOrCreateBreakShotOverlay(viewportSize: Vector2): BreakShotOverlayRefs?
+	local breakCfg = CombatConfig.BREAK_SHOT
+	local playerGui: Instance?
+	local gui: ScreenGui
+	local rotContainer: Frame
+	local leftDark: Frame
+	local rightDark: Frame
+	local leftSoftEdge: Frame
+	local rightSoftEdge: Frame
+	local leftGrad: UIGradient
+	local rightGrad: UIGradient
+	local slitWidthPx: number
+	local halfSlitPx: number
+	local softEdgePx: number
+	local diag: number
+	local panelHeight: number
+
+	if breakShotOverlay and breakShotOverlay.gui.Parent then
+		return breakShotOverlay
+	end
+
+	playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then
+		return nil
+	end
+
+	local old = playerGui:FindFirstChild("BreakShotOverlayGui")
+	if old then
+		old:Destroy()
+	end
+
+	slitWidthPx = computeBreakShotSlitWidthPx(viewportSize)
+	halfSlitPx = math.floor(slitWidthPx * 0.5 + 0.5)
+	softEdgePx = math.min(breakCfg.OVERLAY_EDGE_SOFT_WIDTH_PX, halfSlitPx)
+	diag = math.ceil(math.sqrt(viewportSize.X * viewportSize.X + viewportSize.Y * viewportSize.Y)) + 240
+	panelHeight = math.ceil(diag * 1.35)
+
+	gui = Instance.new("ScreenGui")
+	gui.Name = "BreakShotOverlayGui"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 5
+	gui.Enabled = false
+	gui.Parent = playerGui
+
+	rotContainer = Instance.new("Frame")
+	rotContainer.Name = "TiltedSlitContainer"
+	rotContainer.AnchorPoint = Vector2.new(0.5, 0.5)
+	rotContainer.Position = UDim2.fromScale(0.5, 0.5)
+	rotContainer.Size = UDim2.fromOffset(diag, diag)
+	rotContainer.Rotation = breakCfg.SLASH_LINE_ANGLE_DEG
+	rotContainer.BackgroundTransparency = 1
+	rotContainer.BorderSizePixel = 0
+	rotContainer.Parent = gui
+
+	leftDark = Instance.new("Frame")
+	leftDark.Name = "LeftDarkPanel"
+	leftDark.AnchorPoint = Vector2.new(1, 0.5)
+	leftDark.Position = UDim2.new(0.5, -halfSlitPx, 0.5, 0)
+	leftDark.Size = UDim2.fromOffset(diag, panelHeight)
+	leftDark.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	leftDark.BackgroundTransparency = 1
+	leftDark.BorderSizePixel = 0
+	leftDark.ZIndex = 1
+	leftDark.Parent = rotContainer
+
+	rightDark = Instance.new("Frame")
+	rightDark.Name = "RightDarkPanel"
+	rightDark.AnchorPoint = Vector2.new(0, 0.5)
+	rightDark.Position = UDim2.new(0.5, halfSlitPx, 0.5, 0)
+	rightDark.Size = UDim2.fromOffset(diag, panelHeight)
+	rightDark.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	rightDark.BackgroundTransparency = 1
+	rightDark.BorderSizePixel = 0
+	rightDark.ZIndex = 1
+	rightDark.Parent = rotContainer
+
+	leftSoftEdge = Instance.new("Frame")
+	leftSoftEdge.Name = "LeftSoftEdge"
+	leftSoftEdge.AnchorPoint = Vector2.new(0, 0.5)
+	leftSoftEdge.Position = UDim2.new(0.5, -halfSlitPx, 0.5, 0)
+	leftSoftEdge.Size = UDim2.fromOffset(softEdgePx, panelHeight)
+	leftSoftEdge.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	leftSoftEdge.BackgroundTransparency = 1
+	leftSoftEdge.BorderSizePixel = 0
+	leftSoftEdge.ZIndex = 2
+	leftSoftEdge.Parent = rotContainer
+
+	leftGrad = Instance.new("UIGradient")
+	leftGrad.Rotation = 0
+	leftGrad.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	leftGrad.Parent = leftSoftEdge
+
+	rightSoftEdge = Instance.new("Frame")
+	rightSoftEdge.Name = "RightSoftEdge"
+	rightSoftEdge.AnchorPoint = Vector2.new(1, 0.5)
+	rightSoftEdge.Position = UDim2.new(0.5, halfSlitPx, 0.5, 0)
+	rightSoftEdge.Size = UDim2.fromOffset(softEdgePx, panelHeight)
+	rightSoftEdge.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	rightSoftEdge.BackgroundTransparency = 1
+	rightSoftEdge.BorderSizePixel = 0
+	rightSoftEdge.ZIndex = 2
+	rightSoftEdge.Parent = rotContainer
+
+	rightGrad = Instance.new("UIGradient")
+	rightGrad.Rotation = 0
+	rightGrad.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	rightGrad.Parent = rightSoftEdge
+
+	breakShotOverlay = {
+		gui = gui,
+		rotContainer = rotContainer,
+		leftDark = leftDark,
+		rightDark = rightDark,
+		leftSoftEdge = leftSoftEdge,
+		rightSoftEdge = rightSoftEdge,
+		isVisible = false,
+		lastViewportSize = viewportSize,
+		lastSlitWidthPx = slitWidthPx,
+		fadeToken = 0,
+	}
+	return breakShotOverlay
+end
+
+-- 暗転＆10°解除ラインの表示・非表示および幅の動的変化を更新する
+local function setBreakShotOverlayState(visible: boolean, viewportSize: Vector2)
+	local breakCfg = CombatConfig.BREAK_SHOT
+	local overlay = if visible then getOrCreateBreakShotOverlay(viewportSize) else breakShotOverlay
+	local slitWidthPx: number
+	local halfSlitPx: number
+	local softEdgePx: number
+	local diag: number
+	local panelHeight: number
+	local fadeInSec: number
+	local fadeOutSec: number
+	local darkTrans: number
+	local myToken: number
+
+	if not overlay or not overlay.gui.Parent then
+		return
+	end
+
+	if visible then
+		slitWidthPx = computeBreakShotSlitWidthPx(viewportSize)
+		if
+			(overlay.lastViewportSize - viewportSize).Magnitude > 0.5
+			or math.abs(overlay.lastSlitWidthPx - slitWidthPx) > 0.5
+		then
+			overlay.lastViewportSize = viewportSize
+			overlay.lastSlitWidthPx = slitWidthPx
+			halfSlitPx = math.floor(slitWidthPx * 0.5 + 0.5)
+			softEdgePx = math.min(breakCfg.OVERLAY_EDGE_SOFT_WIDTH_PX, halfSlitPx)
+			diag = math.ceil(math.sqrt(viewportSize.X * viewportSize.X + viewportSize.Y * viewportSize.Y)) + 240
+			panelHeight = math.ceil(diag * 1.35)
+
+			overlay.rotContainer.Size = UDim2.fromOffset(diag, diag)
+			overlay.rotContainer.Rotation = breakCfg.SLASH_LINE_ANGLE_DEG
+
+			overlay.leftDark.Position = UDim2.new(0.5, -halfSlitPx, 0.5, 0)
+			overlay.leftDark.Size = UDim2.fromOffset(diag, panelHeight)
+
+			overlay.rightDark.Position = UDim2.new(0.5, halfSlitPx, 0.5, 0)
+			overlay.rightDark.Size = UDim2.fromOffset(diag, panelHeight)
+
+			overlay.leftSoftEdge.Position = UDim2.new(0.5, -halfSlitPx, 0.5, 0)
+			overlay.leftSoftEdge.Size = UDim2.fromOffset(softEdgePx, panelHeight)
+
+			overlay.rightSoftEdge.Position = UDim2.new(0.5, halfSlitPx, 0.5, 0)
+			overlay.rightSoftEdge.Size = UDim2.fromOffset(softEdgePx, panelHeight)
+		end
+	end
+
+	darkTrans = breakCfg.OVERLAY_DARK_TRANSPARENCY
+
+	if overlay.isVisible ~= visible then
+		overlay.isVisible = visible
+		overlay.fadeToken += 1
+		myToken = overlay.fadeToken
+
+		if visible then
+			overlay.gui.Enabled = true
+			fadeInSec = breakCfg.OVERLAY_FADE_IN_DURATION / FRAME_RATE
+			local fadeInInfo = TweenInfo.new(fadeInSec, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+			TweenService:Create(overlay.leftDark, fadeInInfo, { BackgroundTransparency = darkTrans }):Play()
+			TweenService:Create(overlay.rightDark, fadeInInfo, { BackgroundTransparency = darkTrans }):Play()
+			TweenService:Create(overlay.leftSoftEdge, fadeInInfo, { BackgroundTransparency = darkTrans }):Play()
+			TweenService:Create(overlay.rightSoftEdge, fadeInInfo, { BackgroundTransparency = darkTrans }):Play()
+		else
+			fadeOutSec = breakCfg.OVERLAY_FADE_OUT_DURATION / FRAME_RATE
+			local fadeOutInfo = TweenInfo.new(fadeOutSec, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+			TweenService:Create(overlay.leftDark, fadeOutInfo, { BackgroundTransparency = 1 }):Play()
+			TweenService:Create(overlay.rightDark, fadeOutInfo, { BackgroundTransparency = 1 }):Play()
+			TweenService:Create(overlay.leftSoftEdge, fadeOutInfo, { BackgroundTransparency = 1 }):Play()
+			TweenService:Create(overlay.rightSoftEdge, fadeOutInfo, { BackgroundTransparency = 1 }):Play()
+			task.delay(fadeOutSec + 1 / FRAME_RATE, function()
+				if overlay.fadeToken == myToken and not overlay.isVisible and overlay.gui.Parent then
+					overlay.gui.Enabled = false
+				end
+			end)
+		end
+	end
+end
+
+-- 暗転解除された 10° 傾きラインと各ハートの重なり・横切り（かすめ）を更新し、
+-- (射程内ハートブレイク有無, かすめ済み最優先ターゲット) を返す
+local function evaluateBreakShotSlitTargets(): (boolean, Model?)
 	local breakCfg = CombatConfig.BREAK_SHOT
 	local heartCfg = CombatConfig.KICK_HEART_EFFECT
 	local character = localPlayer.Character
 	local myRoot = character and character:FindFirstChild("HumanoidRootPart")
 	local camera = workspace.CurrentCamera
+	local viewportSize: Vector2
 	local viewportCenter: Vector2
 	local halfFovTan: number
 	local halfHeight: number
-	local bestTarget: Model? = nil
-	local bestPixelDist = math.huge
+	local halfSlitPx: number
+	local rad: number
+	local cosRad: number
+	local sinRad: number
+	local hasNearbyHeartbreak = false
+	local bestGrazedTarget: Model? = nil
+	local bestGrazedDist3D = math.huge
 
-	if not isMeleeCameraMode() or not character or not myRoot or not myRoot:IsA("BasePart") or not camera then
-		return nil
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true or not isMeleeCameraMode() or not character or not myRoot or not myRoot:IsA("BasePart") or not camera then
+		return false, nil
 	end
 
-	viewportCenter = camera.ViewportSize * 0.5
+	viewportSize = camera.ViewportSize
+	viewportCenter = viewportSize * 0.5
 	halfFovTan = math.tan(math.rad(camera.FieldOfView * 0.5))
-	halfHeight = camera.ViewportSize.Y * 0.5
+	halfHeight = viewportSize.Y * 0.5
+	halfSlitPx = computeBreakShotSlitWidthPx(viewportSize) * 0.5
+	rad = math.rad(breakCfg.SLASH_LINE_ANGLE_DEG)
+	cosRad = math.cos(rad)
+	sinRad = math.sin(rad)
 
 	for model, entry in pairs(activeHearts) do
 		local hum: Humanoid?
@@ -1087,9 +1452,12 @@ local function findBreakShotTarget(): Model?
 		local heartPos: Vector3
 		local screenPos: Vector3
 		local onScreen: boolean
-		local pixelDist: number
+		local delta: Vector2
+		local signedDist: number
 		local apparentRadiusPx: number
-		local allowedRadiusPx: number
+		local hitHalfWidthPx: number
+		local isOverlapping: boolean
+		local crossedLine: boolean
 
 		if not model.Parent or not entry.attachment.Parent then
 			destroyHeartEffect(model)
@@ -1111,36 +1479,55 @@ local function findBreakShotTarget(): Model?
 			targetRoot.Position.Z - myRoot.Position.Z
 		)).Magnitude
 		if dist3D > breakCfg.MAX_RANGE then
+			entry.isInRange = false
+			entry.prevSignedDist = nil
 			continue
 		end
+
+		entry.isInRange = true
+		hasNearbyHeartbreak = true
 
 		heartPos = entry.attachment.WorldPosition
 		screenPos, onScreen = camera:WorldToViewportPoint(heartPos)
-		if not onScreen or screenPos.Z <= 0.1 then
-			continue
+		if onScreen and screenPos.Z > 0.1 then
+			delta = Vector2.new(screenPos.X, screenPos.Y) - viewportCenter
+			signedDist = delta.X * cosRad + delta.Y * sinRad
+			apparentRadiusPx = ((heartCfg.SIZE_STUDS * 0.5) / math.max(screenPos.Z * halfFovTan, 0.01)) * halfHeight
+			hitHalfWidthPx = halfSlitPx + math.max(breakCfg.MIN_AIM_PIXEL_RADIUS, apparentRadiusPx * breakCfg.AIM_TOLERANCE_MULTIPLIER)
+
+			isOverlapping = math.abs(signedDist) <= hitHalfWidthPx
+			crossedLine = (entry.prevSignedDist ~= nil) and (entry.prevSignedDist * signedDist <= 0)
+			if isOverlapping or crossedLine then
+				entry.hasBeenGrazed = true
+			end
+			entry.prevSignedDist = signedDist
+		else
+			entry.prevSignedDist = nil
 		end
 
-		pixelDist = (Vector2.new(screenPos.X, screenPos.Y) - viewportCenter).Magnitude
-		apparentRadiusPx = ((heartCfg.SIZE_STUDS * 0.5) / math.max(screenPos.Z * halfFovTan, 0.01)) * halfHeight
-		allowedRadiusPx = math.max(breakCfg.MIN_AIM_PIXEL_RADIUS, apparentRadiusPx * breakCfg.AIM_TOLERANCE_MULTIPLIER)
-
-		if pixelDist <= allowedRadiusPx and pixelDist < bestPixelDist then
-			bestPixelDist = pixelDist
-			bestTarget = model
+		if entry.hasBeenGrazed and dist3D < bestGrazedDist3D then
+			bestGrazedDist3D = dist3D
+			bestGrazedTarget = model
 		end
 	end
 
-	return bestTarget
+	return hasNearbyHeartbreak, bestGrazedTarget
 end
 
--- クロスヘアがハートに合っている間、ハートを強調表示する
+-- 10° 暗転解除ラインが一度でもかすめたハートブレイク中の相手（8スタッド以内）を返す
+local function findBreakShotTarget(): Model?
+	local _, grazedTarget = evaluateBreakShotSlitTargets()
+	return grazedTarget
+end
+
+-- よろけ暗転＋10°解除ライン演出および、ラインがかすめたハートの強調表示を毎フレーム更新する
 local function updateHeartLockVisuals()
 	local heartCfg = CombatConfig.KICK_HEART_EFFECT
-	local lockedTarget: Model? = nil
+	local camera = workspace.CurrentCamera
+	local viewportSize = if camera then camera.ViewportSize else Vector2.new(1280, 720)
+	local hasNearbyHeartbreak = evaluateBreakShotSlitTargets()
 
-	if localPlayer:GetAttribute("IsLoggedIn") == true and isMeleeCameraMode() then
-		lockedTarget = findBreakShotTarget()
-	end
+	setBreakShotOverlayState(hasNearbyHeartbreak, viewportSize)
 
 	for model, entry in pairs(activeHearts) do
 		if not model.Parent or not entry.attachment.Parent then
@@ -1151,7 +1538,7 @@ local function updateHeartLockVisuals()
 			continue
 		end
 
-		local wantLocked = (lockedTarget == model)
+		local wantLocked = hasNearbyHeartbreak and entry.isInRange and entry.hasBeenGrazed
 		if entry.isLocked ~= wantLocked then
 			entry.isLocked = wantLocked
 			if wantLocked then
@@ -1159,14 +1546,14 @@ local function updateHeartLockVisuals()
 				entry.stroke.Color = heartCfg.LOCK_OUTLINE_COLOR
 				entry.stroke.Thickness = heartCfg.OUTLINE_THICKNESS + 1.5
 				local lockedSize = heartCfg.SIZE_STUDS * heartCfg.LOCK_SCALE_MULTIPLIER
-				TweenService:Create(entry.billboard, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				TweenService:Create(entry.billboard, TweenInfo.new(5 / FRAME_RATE, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 					Size = UDim2.fromScale(lockedSize, lockedSize),
 				}):Play()
 			else
 				entry.heartLabel.TextColor3 = heartCfg.FILL_COLOR
 				entry.stroke.Color = heartCfg.OUTLINE_COLOR
 				entry.stroke.Thickness = heartCfg.OUTLINE_THICKNESS
-				TweenService:Create(entry.billboard, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				TweenService:Create(entry.billboard, TweenInfo.new(5 / FRAME_RATE, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 					Size = UDim2.fromScale(heartCfg.SIZE_STUDS, heartCfg.SIZE_STUDS),
 				}):Play()
 			end
@@ -1188,10 +1575,15 @@ local function onLocalCharacterAdded(character: Model)
 	localComboResetAt = 0
 	localFinishCooldownUntil = 0
 	localStunnedUntil = 0
+	isLocalRecoilStunned = false
 	localGuardStunnedUntil = 0
+	localParryWindowUntil = 0
 	localDodgeEndTime = 0
 	localDodgeCooldownUntil = 0
+	localSlashDodgeCancelStartAt = 0
+	localSlashDodgeCancelUntil = 0
 	queuedNextAttack = nil
+	queuedBreakShotTarget = nil
 
 	task.spawn(loadLocalCharacterTracks, character)
 
@@ -1224,16 +1616,21 @@ local function executeLocalComboStep(step: number, now: number)
 	end
 
 	local cfg = CombatConfig.getAttackConfig(step)
+	local hitCfg = CombatConfig.getHitboxConfig(cfg.HIT_KEY)
 	local moveLockDuration = CombatConfig.getMoveLockDuration(step)
 
 	isLocalKicking = false
+	isLocalRecoilStunned = false
 	localComboStep = step
 	localAttackStartTime = now
-	localAttackEndTime = now + cfg.DURATION
-	localCanChainAt = now + cfg.CANCEL_TIME
-	localComboResetAt = now + moveLockDuration + CombatConfig.COMBO_RESET_WINDOW
+	localAttackEndTime = now + cfg.DURATION / FRAME_RATE
+	localCanChainAt = now + cfg.CANCEL_TIME / FRAME_RATE
+	localSlashDodgeCancelStartAt = now + hitCfg.ACTIVE_START / FRAME_RATE
+	localSlashDodgeCancelUntil = now + (hitCfg.ACTIVE_END + CombatConfig.DODGE_SETTINGS.SLASH_CANCEL_GRACE_FRAMES) / FRAME_RATE
+	-- ディレイ入力禁止：先行入力による最速キャンセル（CANCEL_TIME）のみ連撃可能
+	localComboResetAt = localCanChainAt
 	if step >= CombatConfig.MAX_COMBO_STEP then
-		localFinishCooldownUntil = now + moveLockDuration + CombatConfig.COMBO_FINISH_COOLDOWN
+		localFinishCooldownUntil = now + moveLockDuration + CombatConfig.COMBO_FINISH_COOLDOWN / FRAME_RATE
 	else
 		localFinishCooldownUntil = 0
 	end
@@ -1242,11 +1639,11 @@ local function executeLocalComboStep(step: number, now: number)
 	local bundle = localBundle
 	if bundle then
 		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
-			bundle.activeAttackTrack:Stop(CombatConfig.SLASH_FADE_TIME)
+			bundle.activeAttackTrack:Stop(CombatConfig.SLASH_FADE_TIME / FRAME_RATE)
 		end
 		local track = bundle.slashTracks[step]
 		if track then
-			track:Play(CombatConfig.SLASH_FADE_TIME, 1, 1)
+			track:Play(CombatConfig.SLASH_FADE_TIME / FRAME_RATE, 1, 1)
 			bundle.activeAttackTrack = track
 		end
 	end
@@ -1259,7 +1656,7 @@ local function executeLocalComboStep(step: number, now: number)
 	playCombatSound("SwordSwing", character, (step - 1) * 0.05)
 
 	startLocalLunge(character, {
-		startDelay = cfg.LUNGE_START_DELAY,
+		startDelay = cfg.LUNGE_START_DELAY / FRAME_RATE,
 		lungeDuration = CombatConfig.getLungeDuration(step),
 		lockDuration = moveLockDuration,
 		totalDistance = cfg.LUNGE_DISTANCE,
@@ -1298,27 +1695,30 @@ local function executeLocalFrontKick(now: number)
 	clearLocalSwordTrail(character)
 
 	isLocalKicking = true
+	isLocalRecoilStunned = false
+	localSlashDodgeCancelStartAt = 0
+	localSlashDodgeCancelUntil = 0
 	localComboStep = 0
 	localComboResetAt = 0
 	localAttackStartTime = now
 	localAttackEndTime = now + moveLockDuration
 	localCanChainAt = now + moveLockDuration
-	localFinishCooldownUntil = now + moveLockDuration + kickCfg.COOLDOWN
+	localFinishCooldownUntil = now + moveLockDuration + kickCfg.COOLDOWN / FRAME_RATE
 	queuedNextAttack = nil
 
 	local bundle = localBundle
 	if bundle then
 		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
-			bundle.activeAttackTrack:Stop(kickCfg.FADE_TIME)
+			bundle.activeAttackTrack:Stop(kickCfg.FADE_TIME / FRAME_RATE)
 		end
 		if bundle.kickTrack then
-			bundle.kickTrack:Play(kickCfg.FADE_TIME, 1, 1)
+			bundle.kickTrack:Play(kickCfg.FADE_TIME / FRAME_RATE, 1, 1)
 			bundle.activeAttackTrack = bundle.kickTrack
 		end
 	end
 
 	startLocalLunge(character, {
-		startDelay = kickCfg.LUNGE_START_DELAY,
+		startDelay = kickCfg.LUNGE_START_DELAY / FRAME_RATE,
 		lungeDuration = CombatConfig.getKickLungeDuration(),
 		lockDuration = moveLockDuration,
 		totalDistance = kickCfg.LUNGE_DISTANCE,
@@ -1351,28 +1751,31 @@ local function executeLocalMmaKick(now: number)
 
 	-- 2発目派生フィニッシュ：2連撃でコンボ終了
 	isLocalKicking = true
+	isLocalRecoilStunned = false
+	localSlashDodgeCancelStartAt = 0
+	localSlashDodgeCancelUntil = 0
 	localComboStep = 0
 	localComboResetAt = 0
 	localAttackStartTime = now
 	localAttackEndTime = now + moveLockDuration
 	localCanChainAt = now + moveLockDuration
-	localFinishCooldownUntil = now + moveLockDuration + mmaCfg.COOLDOWN
+	localFinishCooldownUntil = now + moveLockDuration + mmaCfg.COOLDOWN / FRAME_RATE
 	queuedNextAttack = nil
 
 	local bundle = localBundle
 	if bundle then
 		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
-			bundle.activeAttackTrack:Stop(mmaCfg.FADE_TIME)
+			bundle.activeAttackTrack:Stop(mmaCfg.FADE_TIME / FRAME_RATE)
 		end
 		if bundle.mmaKickTrack then
-			bundle.mmaKickTrack:Play(mmaCfg.FADE_TIME, 1, speed)
+			bundle.mmaKickTrack:Play(mmaCfg.FADE_TIME / FRAME_RATE, 1, speed)
 			bundle.mmaKickTrack:AdjustSpeed(speed)
 			bundle.activeAttackTrack = bundle.mmaKickTrack
 		end
 	end
 
 	startLocalLunge(character, {
-		startDelay = mmaCfg.LUNGE_START_DELAY / speed,
+		startDelay = mmaCfg.LUNGE_START_DELAY / (FRAME_RATE * speed),
 		lungeDuration = CombatConfig.getMmaKickLungeDuration(),
 		lockDuration = moveLockDuration,
 		totalDistance = mmaCfg.LUNGE_DISTANCE,
@@ -1405,28 +1808,31 @@ local function executeLocalSpinKick(now: number)
 
 	-- 剣2連撃後の3発目派生フィニッシュ（飛び回し蹴り）：3連撃でコンボ終了
 	isLocalKicking = true
+	isLocalRecoilStunned = false
+	localSlashDodgeCancelStartAt = 0
+	localSlashDodgeCancelUntil = 0
 	localComboStep = 0
 	localComboResetAt = 0
 	localAttackStartTime = now
 	localAttackEndTime = now + moveLockDuration
 	localCanChainAt = now + moveLockDuration
-	localFinishCooldownUntil = now + moveLockDuration + spinCfg.COOLDOWN
+	localFinishCooldownUntil = now + moveLockDuration + spinCfg.COOLDOWN / FRAME_RATE
 	queuedNextAttack = nil
 
 	local bundle = localBundle
 	if bundle then
 		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
-			bundle.activeAttackTrack:Stop(spinCfg.FADE_TIME)
+			bundle.activeAttackTrack:Stop(spinCfg.FADE_TIME / FRAME_RATE)
 		end
 		if bundle.spinKickTrack then
-			bundle.spinKickTrack:Play(spinCfg.FADE_TIME, 1, speed)
+			bundle.spinKickTrack:Play(spinCfg.FADE_TIME / FRAME_RATE, 1, speed)
 			bundle.spinKickTrack:AdjustSpeed(speed)
 			bundle.activeAttackTrack = bundle.spinKickTrack
 		end
 	end
 
 	startLocalLunge(character, {
-		startDelay = spinCfg.LUNGE_START_DELAY / speed,
+		startDelay = spinCfg.LUNGE_START_DELAY / (FRAME_RATE * speed),
 		lungeDuration = CombatConfig.getSpinKickLungeDuration(),
 		lockDuration = moveLockDuration,
 		totalDistance = spinCfg.LUNGE_DISTANCE,
@@ -1443,7 +1849,7 @@ local function executeLocalBreakShot(targetModel: Model, now: number)
 	local myRoot: Instance?
 	local targetRoot: Instance?
 	local breakCfg = CombatConfig.BREAK_SHOT
-	local duration = breakCfg.DURATION
+	local duration = breakCfg.DURATION / FRAME_RATE
 	local lungeDir: Vector3? = nil
 	local lungeDistance = 0
 	local lungeDuration = 0
@@ -1480,21 +1886,24 @@ local function executeLocalBreakShot(targetModel: Model, now: number)
 	end
 
 	isLocalKicking = false
+	isLocalRecoilStunned = false
+	localSlashDodgeCancelStartAt = 0
+	localSlashDodgeCancelUntil = 0
 	localComboStep = 0
 	localComboResetAt = 0
 	localAttackStartTime = now
 	localAttackEndTime = now + duration
 	localCanChainAt = now + duration
-	localFinishCooldownUntil = now + duration + breakCfg.COOLDOWN
+	localFinishCooldownUntil = now + duration + breakCfg.COOLDOWN / FRAME_RATE
 	queuedNextAttack = nil
 
 	bundle = localBundle
 	if bundle then
 		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
-			bundle.activeAttackTrack:Stop(breakCfg.FADE_TIME)
+			bundle.activeAttackTrack:Stop(breakCfg.FADE_TIME / FRAME_RATE)
 		end
 		if bundle.breakShotTrack then
-			bundle.breakShotTrack:Play(breakCfg.FADE_TIME, 1, 1)
+			bundle.breakShotTrack:Play(breakCfg.FADE_TIME / FRAME_RATE, 1, 1)
 			bundle.breakShotTrack:AdjustSpeed(1)
 			bundle.activeAttackTrack = bundle.breakShotTrack
 		end
@@ -1511,7 +1920,7 @@ local function executeLocalBreakShot(targetModel: Model, now: number)
 	playCombatSound("SwordSwing", character, -0.08)
 
 	startLocalLunge(character, {
-		startDelay = breakCfg.LUNGE_START_DELAY,
+		startDelay = breakCfg.LUNGE_START_DELAY / FRAME_RATE,
 		lungeDuration = lungeDuration,
 		lockDuration = duration,
 		totalDistance = lungeDistance,
@@ -1520,7 +1929,198 @@ local function executeLocalBreakShot(targetModel: Model, now: number)
 		overrideDirectionXZ = lungeDir,
 	}, now)
 
+	destroyHeartEffect(targetModel)
 	combatActionEvent:FireServer("BreakShot", targetModel)
+end
+
+-- ダッシュ攻撃（ドッジ中に左クリックで派生・転換した瞬間にドッジ滑走と無敵を即時解除する）
+local function executeLocalDashAttack(dirKey: string, now: number)
+	local character = localPlayer.Character
+	local dashCfg = CombatConfig.getDashAttackConfig(dirKey)
+	local moveLockDuration = CombatConfig.getDashAttackMoveLockDuration(dirKey)
+	local fadeTime = dashCfg.FADE_TIME / FRAME_RATE
+	local oldDodgeFx: Instance?
+	local bundle: CharacterTrackBundle?
+	local dashTrack: AnimationTrack?
+
+	if not character then
+		return
+	end
+	if now < localFinishCooldownUntil then
+		return
+	end
+	if not localBundle or localBundle.character ~= character then
+		loadLocalCharacterTracks(character)
+	end
+
+	-- ドッジの滑走移動および無敵演出（シアンハイライト）を即座に終了させる
+	stopActiveLunge(true)
+	localDodgeEndTime = 0
+	localPlayer:SetAttribute("IsDashing", false)
+	oldDodgeFx = character:FindFirstChild("CombatDodgeFlash")
+	if oldDodgeFx then
+		oldDodgeFx:Destroy()
+	end
+	if isLocalGuarding then
+		setLocalGuardState(false, true)
+	end
+
+	isLocalKicking = false
+	isLocalRecoilStunned = false
+	localSlashDodgeCancelStartAt = 0
+	localSlashDodgeCancelUntil = 0
+	localComboStep = 0
+	localComboResetAt = 0
+	localAttackStartTime = now
+	localAttackEndTime = now + moveLockDuration
+	localCanChainAt = now + moveLockDuration
+	localFinishCooldownUntil = now + moveLockDuration + dashCfg.COOLDOWN / FRAME_RATE
+	queuedNextAttack = nil
+
+	bundle = localBundle
+	if bundle then
+		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
+			bundle.activeAttackTrack:Stop(fadeTime)
+		end
+		for _, oldTrack in bundle.dodgeTracks do
+			if oldTrack.IsPlaying then
+				oldTrack:Stop(fadeTime)
+			end
+		end
+		dashTrack = bundle.dashAttackTracks[dirKey] or bundle.dashAttackTracks.Forward
+		if dashTrack then
+			dashTrack:Play(fadeTime, 1, 1)
+			dashTrack:AdjustSpeed(1)
+			bundle.activeAttackTrack = dashTrack
+		end
+	end
+
+	activeTrails[character] = {
+		character = character,
+		step = 3,
+		startTime = now,
+		duration = dashCfg.DURATION / FRAME_RATE,
+		startRatio = dashCfg.TRAIL_START_RATIO,
+		endRatio = dashCfg.TRAIL_END_RATIO,
+	}
+	playCombatSound("SwordSwing", character, 0.04)
+
+	startLocalLunge(character, {
+		startDelay = dashCfg.LUNGE_START_DELAY / FRAME_RATE,
+		lungeDuration = CombatConfig.getDashAttackLungeDuration(dirKey),
+		lockDuration = moveLockDuration,
+		totalDistance = dashCfg.LUNGE_DISTANCE,
+		easingStyle = dashCfg.LUNGE_EASING_STYLE,
+		easingDirection = dashCfg.LUNGE_EASING_DIRECTION,
+	}, now)
+
+	combatActionEvent:FireServer("DashAttack", dirKey)
+end
+
+-- ジャストガード成功後 5F 以内（ガード硬直中でも発動可）か判定する
+local function canExecuteLocalParry(now: number): boolean
+	local character: Model?
+	local humanoid: Humanoid?
+	if localParryWindowUntil <= 0 or now > localParryWindowUntil then
+		return false
+	end
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
+		return false
+	end
+	if now < localStunnedUntil or now < localDodgeEndTime or activeLunge ~= nil then
+		return false
+	end
+	character = localPlayer.Character
+	if not character or character:GetAttribute("IsStunned") == true then
+		return false
+	end
+	humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return false
+	end
+	return true
+end
+
+-- ジャストガード成功後 5F 以内の左クリックで発動するパリィ（ガード不能・ダメージ10・よろけ発生・剣撃中もヒット可能）
+local function executeLocalParry(now: number)
+	local character = localPlayer.Character
+	local parryCfg: CombatConfig.ParryAttackConfig
+	local speed: number
+	local moveLockDuration: number
+	local rootPart: Instance?
+	local bundle: CharacterTrackBundle?
+
+	if not character then
+		return
+	end
+	if not localBundle or localBundle.character ~= character then
+		loadLocalCharacterTracks(character)
+	end
+
+	parryCfg = CombatConfig.PARRY_ATTACK
+	speed = if parryCfg.PLAYBACK_SPEED > 0 then parryCfg.PLAYBACK_SPEED else 1
+	moveLockDuration = CombatConfig.getParryMoveLockDuration()
+
+	-- ガード硬直・ガード状態・ガードバック押し戻しを即座にキャンセルしてパリィを発動
+	localParryWindowUntil = 0
+	localGuardStunnedUntil = 0
+	if isLocalGuarding then
+		setLocalGuardState(false, true)
+	end
+	if isLocalSprinting then
+		stopLocalSprint(false, true)
+	end
+	clearLocalSwordTrail(character)
+
+	rootPart = character:FindFirstChild("HumanoidRootPart")
+	if rootPart and rootPart:IsA("BasePart") then
+		local lv = rootPart:FindFirstChild("LocalPushbackVelocity")
+		if lv then
+			lv:Destroy()
+		end
+		local att = rootPart:FindFirstChild("LocalPushbackAttachment")
+		if att then
+			att:Destroy()
+		end
+	end
+
+	isLocalKicking = true
+	isLocalRecoilStunned = false
+	localSlashDodgeCancelStartAt = 0
+	localSlashDodgeCancelUntil = 0
+	localComboStep = 0
+	localComboResetAt = 0
+	localAttackStartTime = now
+	localAttackEndTime = now + moveLockDuration
+	localCanChainAt = now + moveLockDuration
+	localFinishCooldownUntil = now + moveLockDuration + parryCfg.COOLDOWN / FRAME_RATE
+	queuedNextAttack = nil
+	queuedBreakShotTarget = nil
+
+	bundle = localBundle
+	if bundle then
+		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
+			bundle.activeAttackTrack:Stop(parryCfg.FADE_TIME / FRAME_RATE)
+		end
+		if bundle.parryTrack then
+			bundle.parryTrack:Play(parryCfg.FADE_TIME / FRAME_RATE, 1, speed)
+			bundle.parryTrack:AdjustSpeed(speed)
+			bundle.activeAttackTrack = bundle.parryTrack
+		end
+	end
+
+	playCombatSound("SwordSwing", character, 0.25)
+
+	startLocalLunge(character, {
+		startDelay = parryCfg.LUNGE_START_DELAY / (FRAME_RATE * speed),
+		lungeDuration = CombatConfig.getParryLungeDuration(),
+		lockDuration = moveLockDuration,
+		totalDistance = parryCfg.LUNGE_DISTANCE,
+		easingStyle = parryCfg.LUNGE_EASING_STYLE,
+		easingDirection = parryCfg.LUNGE_EASING_DIRECTION,
+	}, now)
+
+	combatActionEvent:FireServer("Parry")
 end
 
 local function handleLocalAttackInput()
@@ -1529,57 +2129,38 @@ local function handleLocalAttackInput()
 	end
 
 	local now = os.clock()
-	if now < localFinishCooldownUntil then
-		return
-	end
-
 	local wantKick = isRightClickHeld()
 	local isAttacking = (activeLunge ~= nil) or (now < localAttackEndTime)
 
-	-- ハートブレイク中のハート（8スタッド以内）にクロスヘア中心が合っていればブレイクショットを優先発動する
-	if not isAttacking or (not isLocalKicking and now >= localCanChainAt) then
-		local breakTarget = findBreakShotTarget()
-		if breakTarget then
+	-- 10°暗転解除ラインがハートをかすめた後であれば、ブレイクショットを最優先発動（蹴り・パリィ硬直中は先行入力予約）
+	local breakTarget = findBreakShotTarget()
+	if breakTarget then
+		if (not isAttacking or (not isLocalKicking and now >= localCanChainAt)) and now >= localFinishCooldownUntil then
+			queuedBreakShotTarget = nil
 			executeLocalBreakShot(breakTarget, now)
-			return
+		else
+			queuedBreakShotTarget = breakTarget
+			queuedNextAttack = nil
 		end
+		return
+	end
+
+	if now < localFinishCooldownUntil then
+		return
 	end
 
 	if isAttacking then
 		if isLocalKicking then
 			return
 		end
-		if wantKick then
-			local isMmaBranch = (localComboStep == 1)
-			local isSpinBranch = (localComboStep == 2)
-			if now >= localCanChainAt then
-				if isMmaBranch then
-					executeLocalMmaKick(now)
-				elseif isSpinBranch then
-					executeLocalSpinKick(now)
+		-- ディレイ入力禁止：1撃目・2撃目の CANCEL_TIME 到達前の先行入力のみ次段（剣連撃／回転蹴り／飛び回し蹴り）を予約できる
+		if localComboStep > 0 and localComboStep < CombatConfig.MAX_COMBO_STEP and now < localCanChainAt then
+			local curCfg = CombatConfig.getAttackConfig(localComboStep)
+			local elapsed = now - localAttackStartTime
+			if elapsed >= (curCfg.DURATION / FRAME_RATE) * CombatConfig.COMBO_BUFFER_RATIO then
+				if wantKick then
+					queuedNextAttack = if localComboStep == 1 then "MmaKick" else "SpinKick"
 				else
-					executeLocalFrontKick(now)
-				end
-			else
-				local curCfg = CombatConfig.getAttackConfig(localComboStep)
-				local elapsed = now - localAttackStartTime
-				if elapsed >= curCfg.DURATION * CombatConfig.COMBO_BUFFER_RATIO then
-					queuedNextAttack = if isMmaBranch
-						then "MmaKick"
-						elseif isSpinBranch then "SpinKick"
-						else "Kick"
-				end
-			end
-			return
-		end
-
-		if localComboStep > 0 and localComboStep < CombatConfig.MAX_COMBO_STEP then
-			if now >= localCanChainAt then
-				executeLocalComboStep(localComboStep + 1, now)
-			else
-				local curCfg = CombatConfig.getAttackConfig(localComboStep)
-				local elapsed = now - localAttackStartTime
-				if elapsed >= curCfg.DURATION * CombatConfig.COMBO_BUFFER_RATIO then
 					queuedNextAttack = "Slash"
 				end
 			end
@@ -1587,22 +2168,13 @@ local function handleLocalAttackInput()
 		return
 	end
 
+	-- ニュートラル時（ディレイ入力不可のため常に前蹴り または 1撃目から開始）
 	if wantKick then
-		if localComboStep == 1 and now <= localComboResetAt then
-			executeLocalMmaKick(now)
-		elseif localComboStep == 2 and now <= localComboResetAt then
-			executeLocalSpinKick(now)
-		else
-			executeLocalFrontKick(now)
-		end
+		executeLocalFrontKick(now)
 		return
 	end
 
-	local nextStep = 1
-	if localComboStep > 0 and localComboStep < CombatConfig.MAX_COMBO_STEP and now <= localComboResetAt then
-		nextStep = localComboStep + 1
-	end
-	executeLocalComboStep(nextStep, now)
+	executeLocalComboStep(1, now)
 end
 
 local function computeDodgeDirectionAndKey(character: Model): (Vector3, string)
@@ -1641,9 +2213,9 @@ local function computeDodgeDirectionAndKey(character: Model): (Vector3, string)
 		moveRight -= 1
 	end
 
-	-- シフトのみ（移動キー無入力）または W+シフト は前方へステップ
+	-- 方向キー（W/A/S/D）無入力のドッジは後方へステップ
 	if moveForward == 0 and moveRight == 0 then
-		return forwardXZ, "Forward"
+		return -forwardXZ, "Backward"
 	end
 
 	local dirKey = if moveForward > 0
@@ -1656,18 +2228,45 @@ local function computeDodgeDirectionAndKey(character: Model): (Vector3, string)
 	if combined.Magnitude > 1e-4 then
 		return combined.Unit, dirKey
 	end
-	return forwardXZ, "Forward"
+	return -forwardXZ, "Backward"
+end
+
+-- 通常3連撃の攻撃判定開始〜終了+5F、またはガード弾かれ直後の受付ウィンドウ内か判定する
+local function canCancelSlashIntoDodge(now: number): boolean
+	local character = localPlayer.Character
+	local humanoid: Humanoid?
+	if localSlashDodgeCancelUntil <= 0 then
+		return false
+	end
+	if not character then
+		return false
+	end
+	humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return false
+	end
+	if now < localGuardStunnedUntil or character:GetAttribute("IsGuardStunned") == true then
+		return false
+	end
+	if isLocalRecoilStunned and now < localStunnedUntil then
+		return now <= localSlashDodgeCancelUntil
+	end
+	if not isLocalKicking and localComboStep > 0 and (now < localAttackEndTime or activeLunge ~= nil) then
+		return now >= localSlashDodgeCancelStartAt and now <= localSlashDodgeCancelUntil
+	end
+	return false
 end
 
 local function executeLocalDodge()
 	local now = os.clock()
+	local isSlashCancel = canCancelSlashIntoDodge(now)
 	if isLocalSprinting then
 		return
 	end
 	if now < localDodgeEndTime or now < localDodgeCooldownUntil then
 		return
 	end
-	if now < localAttackEndTime or isLocalKicking or activeLunge then
+	if not isSlashCancel and (now < localAttackEndTime or isLocalKicking or activeLunge) then
 		return
 	end
 
@@ -1683,32 +2282,66 @@ local function executeLocalDodge()
 
 	local dodgeCfg = CombatConfig.DODGE_SETTINGS
 	local dodgeDuration = CombatConfig.getDodgeDuration()
+	local invincibleDuration = dodgeCfg.INVINCIBLE_DURATION / FRAME_RATE
+	local animFadeTime = dodgeCfg.ANIMATION_FADE_TIME / FRAME_RATE
 	local stepDirXZ, dirKey = computeDodgeDirectionAndKey(character)
+
+	if isSlashCancel then
+		-- 剣撃モーション／踏み込み／剣閃トレイル／ガード弾かれ硬直を即座にキャンセルする
+		stopActiveLunge(true)
+		clearLocalSwordTrail(character)
+		localAttackEndTime = 0
+		localCanChainAt = 0
+		localStunnedUntil = 0
+		isLocalRecoilStunned = false
+		localSlashDodgeCancelStartAt = 0
+		localSlashDodgeCancelUntil = 0
+		local oldPushVel = character:FindFirstChild("HumanoidRootPart")
+		if oldPushVel and oldPushVel:IsA("BasePart") then
+			local lv = oldPushVel:FindFirstChild("LocalPushbackVelocity")
+			if lv then
+				lv:Destroy()
+			end
+			local att = oldPushVel:FindFirstChild("LocalPushbackAttachment")
+			if att then
+				att:Destroy()
+			end
+		end
+	end
 
 	if isLocalGuarding then
 		setLocalGuardState(false, true)
 	end
+	localParryWindowUntil = 0
 	localComboStep = 0
 	localComboResetAt = 0
 	queuedNextAttack = nil
+	queuedBreakShotTarget = nil
 	localDodgeEndTime = now + dodgeDuration
-	localDodgeCooldownUntil = now + dodgeCfg.COOLDOWN
+	localDodgeCooldownUntil = now + dodgeCfg.COOLDOWN / FRAME_RATE
 	localPlayer:SetAttribute("IsDashing", true)
 
 	-- 方向に応じたスタイリッシュなドッジモーションを再生
 	local bundle = localBundle
 	if bundle and bundle.character == character then
 		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
-			bundle.activeAttackTrack:Stop(dodgeCfg.ANIMATION_FADE_TIME)
+			bundle.activeAttackTrack:Stop(animFadeTime)
+		end
+		if isSlashCancel then
+			for _, oldTrack in bundle.hitReactTracks do
+				if oldTrack.IsPlaying then
+					oldTrack:Stop(animFadeTime)
+				end
+			end
 		end
 		for _, oldTrack in bundle.dodgeTracks do
 			if oldTrack.IsPlaying then
-				oldTrack:Stop(dodgeCfg.ANIMATION_FADE_TIME)
+				oldTrack:Stop(animFadeTime)
 			end
 		end
 		local dodgeTrack = bundle.dodgeTracks[dirKey] or bundle.dodgeTracks.Forward
 		if dodgeTrack then
-			dodgeTrack:Play(dodgeCfg.ANIMATION_FADE_TIME, 1, 1)
+			dodgeTrack:Play(animFadeTime, 1, 1)
 			bundle.activeAttackTrack = dodgeTrack
 		end
 	end
@@ -1739,11 +2372,11 @@ local function executeLocalDodge()
 	dodgeHighlight.FillTransparency = 0.65
 	dodgeHighlight.OutlineTransparency = 0.2
 	dodgeHighlight.Parent = character
-	TweenService:Create(dodgeHighlight, TweenInfo.new(dodgeCfg.INVINCIBLE_DURATION, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+	TweenService:Create(dodgeHighlight, TweenInfo.new(invincibleDuration, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
 		FillTransparency = 1,
 		OutlineTransparency = 1,
 	}):Play()
-	Debris:AddItem(dodgeHighlight, dodgeCfg.INVINCIBLE_DURATION + 0.05)
+	Debris:AddItem(dodgeHighlight, invincibleDuration + 3 / FRAME_RATE)
 
 	-- 残量35未満の最後の1回ドッジでサーバー側 IsBurnout 判定と競合しないよう、先に Dodge を送信してからスタミナを消費する
 	combatActionEvent:FireServer("Dodge")
@@ -1779,20 +2412,39 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 		return
 	end
 
-	if not canUseCombatInput() then
-		return
-	end
-
-	if input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.RightShift then
-		executeLocalDodge()
+	if isDodgeKeyCode(input.KeyCode) then
+		if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
+			return
+		end
+		if canUseCombatInput() or canCancelSlashIntoDodge(os.clock()) then
+			executeLocalDodge()
+		end
 		return
 	end
 
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		local now = os.clock()
+		if isMeleeCameraMode() and canExecuteLocalParry(now) then
+			executeLocalParry(now)
+			return
+		end
+	end
+
+	if not canUseCombatInput() then
+		return
+	end
+
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		local now = os.clock()
 		if not isMeleeCameraMode() then
 			return
 		end
-		if os.clock() < localDodgeEndTime then
+		-- ドッジ（ダッシュ）中に攻撃ボタンを押すと方向別のダッシュ攻撃へ即座に派生する
+		if activeLunge and activeLunge.isDodge then
+			executeLocalDashAttack(activeLunge.dodgeDirKey or "Forward", now)
+			return
+		end
+		if now < localDodgeEndTime then
 			return
 		end
 		if isLocalSprinting then
@@ -1803,8 +2455,8 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 end)
 
 UserInputService.InputEnded:Connect(function(input: InputObject)
-	if input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.RightShift then
-		if isLocalSprinting then
+	if isDodgeKeyCode(input.KeyCode) then
+		if isLocalSprinting and not isDodgeKeyDown() then
 			stopLocalSprint(true)
 		end
 	elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
@@ -1826,6 +2478,7 @@ localPlayer:GetAttributeChangedSignal("CameraMode"):Connect(function()
 		local wasDown = isRightMouseDown
 		isRightMouseDown = false
 		queuedNextAttack = nil
+		queuedBreakShotTarget = nil
 		if isLocalGuarding then
 			setLocalGuardState(false)
 		elseif wasDown then
@@ -1837,6 +2490,7 @@ end)
 GuiService.MenuOpened:Connect(function()
 	isRightMouseDown = false
 	queuedNextAttack = nil
+	queuedBreakShotTarget = nil
 	stopLocalSprint(false)
 	setLocalGuardState(false)
 end)
@@ -1870,11 +2524,39 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			character = character,
 			step = 3,
 			startTime = os.clock(),
-			duration = breakCfg.DURATION,
+			duration = breakCfg.DURATION / FRAME_RATE,
 			startRatio = breakCfg.TRAIL_START_RATIO,
 			endRatio = breakCfg.TRAIL_END_RATIO,
 		}
 		playCombatSound("SwordSwing", character, -0.08)
+	elseif action == "DashAttack" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
+			return
+		end
+		local character = arg1.Character
+		if not character then
+			return
+		end
+		local dirKey = if typeof(arg2) == "string" then arg2 else "Forward"
+		local dashCfg = CombatConfig.getDashAttackConfig(dirKey)
+		activeTrails[character] = {
+			character = character,
+			step = 3,
+			startTime = os.clock(),
+			duration = dashCfg.DURATION / FRAME_RATE,
+			startRatio = dashCfg.TRAIL_START_RATIO,
+			endRatio = dashCfg.TRAIL_END_RATIO,
+		}
+		playCombatSound("SwordSwing", character, 0.04)
+	elseif action == "Parry" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
+			return
+		end
+		local character = arg1.Character
+		if not character then
+			return
+		end
+		playCombatSound("SwordSwing", character, 0.25)
 	elseif action == "NpcSlash" then
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
 			return
@@ -1886,22 +2568,94 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			startTime = os.clock(),
 		}
 		playCombatSound("SwordSwing", arg1, (step - 1) * 0.05)
-	elseif action == "HitReact" or action == "AttackRecoil" then
+	elseif action == "NpcDashAttack" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
+			return
+		end
+		local dirKey = if typeof(arg2) == "string" then arg2 else "Forward"
+		local dashCfg = CombatConfig.getDashAttackConfig(dirKey)
+		activeTrails[arg1] = {
+			character = arg1,
+			step = 3,
+			startTime = os.clock(),
+			duration = dashCfg.DURATION / FRAME_RATE,
+			startRatio = dashCfg.TRAIL_START_RATIO,
+			endRatio = dashCfg.TRAIL_END_RATIO,
+		}
+		playCombatSound("SwordSwing", arg1, 0.04)
+	elseif action == "NpcBreakShot" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
+			return
+		end
+		local breakCfg = CombatConfig.BREAK_SHOT
+		activeTrails[arg1] = {
+			character = arg1,
+			step = 3,
+			startTime = os.clock(),
+			duration = breakCfg.DURATION / FRAME_RATE,
+			startRatio = breakCfg.TRAIL_START_RATIO,
+			endRatio = breakCfg.TRAIL_END_RATIO,
+		}
+		playCombatSound("SwordSwing", arg1, -0.08)
+	elseif action == "NpcDodge" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") or not arg1.Parent then
+			return
+		end
+		local invincibleDuration = if typeof(arg2) == "number" then arg2 else CombatConfig.DODGE_SETTINGS.INVINCIBLE_DURATION / FRAME_RATE
+		local oldDodgeFx = arg1:FindFirstChild("CombatDodgeFlash")
+		if oldDodgeFx then
+			oldDodgeFx:Destroy()
+		end
+		local dodgeHighlight = Instance.new("Highlight")
+		dodgeHighlight.Name = "CombatDodgeFlash"
+		dodgeHighlight.FillColor = Color3.fromRGB(115, 240, 255)
+		dodgeHighlight.OutlineColor = Color3.fromRGB(220, 255, 255)
+		dodgeHighlight.FillTransparency = 0.65
+		dodgeHighlight.OutlineTransparency = 0.2
+		dodgeHighlight.Parent = arg1
+		TweenService:Create(dodgeHighlight, TweenInfo.new(invincibleDuration, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+			FillTransparency = 1,
+			OutlineTransparency = 1,
+		}):Play()
+		Debris:AddItem(dodgeHighlight, invincibleDuration + 3 / FRAME_RATE)
+	elseif action == "NpcDodgeEnd" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
+			return
+		end
+		local oldDodgeFx = arg1:FindFirstChild("CombatDodgeFlash")
+		if oldDodgeFx then
+			oldDodgeFx:Destroy()
+		end
+	elseif action == "HitReact" or action == "AttackRecoil" or action == "JustAttackRecoil" then
 		-- 被弾 または 盾に弾かれたとき: 攻撃・前進・ガードを即座に中断して硬直＋モーション＋押し戻し
+		-- ※ ジャストガードされた場合（"JustAttackRecoil"）は +10F 延長硬直かつダッシュキャンセル不可
 		local reactionKey = if typeof(arg1) == "string" then arg1 else "Small"
-		local stunDuration = if typeof(arg2) == "number" then arg2 else 0.25
+		local stunDuration = if typeof(arg2) == "number" then arg2 else 15 / FRAME_RATE
 		local pushDir = if typeof(arg3) == "Vector3" then arg3 else Vector3.zero
 		local pushSpeed = if typeof(arg4) == "number" then arg4 else 0
 		local pushDuration = if typeof(arg5) == "number" then arg5 else 0
 
-		-- よろけ中 1.5 秒以内に追撃を喰らった場合も、よろけを解除して新しい攻撃の硬直時間で上書きする
-		localStunnedUntil = os.clock() + stunDuration
+		-- よろけ中 90F 以内に追撃を喰らった場合も、よろけを解除して新しい攻撃の硬直時間で上書きする
+		local now = os.clock()
+		localStunnedUntil = now + stunDuration
+		localParryWindowUntil = 0
+		if action == "AttackRecoil" and localSlashDodgeCancelUntil > 0 then
+			local graceSec = CombatConfig.DODGE_SETTINGS.SLASH_CANCEL_GRACE_FRAMES / FRAME_RATE
+			isLocalRecoilStunned = true
+			localSlashDodgeCancelStartAt = math.min(localSlashDodgeCancelStartAt, now)
+			localSlashDodgeCancelUntil = math.max(localSlashDodgeCancelUntil, now + graceSec)
+		else
+			isLocalRecoilStunned = false
+			localSlashDodgeCancelStartAt = 0
+			localSlashDodgeCancelUntil = 0
+		end
 		stopActiveLunge(false)
 		stopLocalSprint(false, true)
 		isLocalKicking = false
 		localComboStep = 0
 		localAttackEndTime = 0
 		queuedNextAttack = nil
+		queuedBreakShotTarget = nil
 		if isLocalGuarding then
 			setLocalGuardState(false, true)
 		end
@@ -1919,16 +2673,16 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		local bundle = localBundle
 		if bundle then
 			if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
-				bundle.activeAttackTrack:Stop(0.05)
+				bundle.activeAttackTrack:Stop(3 / FRAME_RATE)
 			end
 			for _, oldTrack in bundle.dodgeTracks do
 				if oldTrack.IsPlaying then
-					oldTrack:Stop(0.05)
+					oldTrack:Stop(3 / FRAME_RATE)
 				end
 			end
 			for _, oldTrack in bundle.hitReactTracks do
 				if oldTrack.IsPlaying then
-					oldTrack:Stop(0.05)
+					oldTrack:Stop(3 / FRAME_RATE)
 				end
 			end
 			local track = bundle.hitReactTracks[reactionKey]
@@ -1936,9 +2690,9 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 				local playSpeed = 1
 				if reactionKey ~= "FaceCrumple" and reactionKey ~= "Blowback" then
 					local reactionCfg = CombatConfig.getHitReactionConfig(reactionKey :: CombatConfig.HitReactionKey)
-					playSpeed = math.clamp(reactionCfg.DURATION / math.max(stunDuration, 0.1), 0.50, 1.25)
+					playSpeed = math.clamp((reactionCfg.DURATION / FRAME_RATE) / math.max(stunDuration, 6 / FRAME_RATE), 0.50, 1.25)
 				end
-				track:Play(0.05, 1, playSpeed)
+				track:Play(3 / FRAME_RATE, 1, playSpeed)
 				track:AdjustSpeed(playSpeed)
 			end
 		end
@@ -1947,13 +2701,18 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			applyLocalPushback(pushDir, pushSpeed, pushDuration)
 		end
 	elseif action == "GuardBlocked" then
-		-- 盾ガード成功: 短いガード硬直＋微量のガードバック（ガード側が有利にすぐ反撃可能）
-		local guardStun = if typeof(arg1) == "number" then arg1 else 0.16
+		-- 盾ガード成功: 短いガード硬直＋微量のガードバック（ジャストガード時は 5F のパリィ受付を付与）
+		local guardStun = if typeof(arg1) == "number" then arg1 else 10 / FRAME_RATE
 		local pushDir = if typeof(arg2) == "Vector3" then arg2 else Vector3.zero
 		local pushSpeed = if typeof(arg3) == "number" then arg3 else 10
-		local pushDuration = if typeof(arg4) == "number" then arg4 else 0.09
+		local pushDuration = if typeof(arg4) == "number" then arg4 else 5 / FRAME_RATE
+		local isJustGuard = (arg5 == true)
+		local now = os.clock()
 
-		localGuardStunnedUntil = math.max(localGuardStunnedUntil, os.clock() + guardStun)
+		localGuardStunnedUntil = math.max(localGuardStunnedUntil, now + guardStun)
+		localParryWindowUntil = if isJustGuard
+			then (now + CombatConfig.PARRY_ATTACK.INPUT_WINDOW / FRAME_RATE)
+			else 0
 		applyLocalPushback(pushDir, pushSpeed, pushDuration)
 	elseif action == "HitEffect" then
 		if typeof(arg1) == "Instance" and arg1:IsA("Model") then
@@ -1963,13 +2722,21 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			local attackKind = if typeof(arg5) == "string" then arg5 else "Slash"
 			playHitVisualEffect(arg1, damage, reactionKey, hitKind)
 
-			if hitKind == "Blocked" then
+			if hitKind == "JustBlocked" then
+				playCombatSound("GuardBlock", arg1, 0.35)
+			elseif hitKind == "Blocked" then
 				playCombatSound("GuardBlock", arg1)
 			elseif hitKind == "BreakShot" then
 				playCombatSound("SwordHit", arg1, -0.10)
 				playCombatSound("KickHit", arg1, -0.08)
 			elseif hitKind == "Hit" or hitKind == "GuardBreak" or hitKind == "CounterHit" then
-				if attackKind == "Kick" then
+				if attackKind == "Parry" then
+					playCombatSound("GuardBlock", arg1, 0.25)
+					playCombatSound("KickHit", arg1, 0.05)
+					if reactionKey == "FaceCrumple" then
+						playKickHeartEffect(arg1)
+					end
+				elseif attackKind == "Kick" then
 					playCombatSound("KickHit", arg1)
 					if reactionKey == "FaceCrumple" then
 						playKickHeartEffect(arg1)
@@ -2012,6 +2779,9 @@ RunService.Stepped:Connect(function(_, dt: number)
 	-- 硬直・ガード硬直終了時の移動速度・ガード復帰処理
 	if localStunnedUntil > 0 and now >= localStunnedUntil then
 		localStunnedUntil = 0
+		isLocalRecoilStunned = false
+		localSlashDodgeCancelStartAt = 0
+		localSlashDodgeCancelUntil = 0
 	end
 	if localDodgeEndTime > 0 and now >= localDodgeEndTime then
 		localDodgeEndTime = 0
@@ -2042,7 +2812,7 @@ RunService.Stepped:Connect(function(_, dt: number)
 	then
 		setLocalGuardState(true)
 	end
-	-- よろけ硬直（1.5秒）解除後：何も入力がなければそのまま倒れ、移動・ガード・攻撃・ドッジ入力があれば即キャンセル
+	-- よろけ硬直（90F）解除後：何も入力がなければそのまま倒れ、移動・ガード・攻撃・ドッジ入力があれば即キャンセル
 	if localStunnedUntil == 0 and localBundle then
 		local staggerTrack = localBundle.hitReactTracks.FaceCrumple
 		if staggerTrack and staggerTrack.IsPlaying then
@@ -2050,7 +2820,7 @@ RunService.Stepped:Connect(function(_, dt: number)
 			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 			local hasMoveInput = isAnyMovementKeyDown() or (humanoid ~= nil and humanoid.MoveDirection.Magnitude > 0.05)
 			if isLocalGuarding or isRightClickHeld() or hasMoveInput or activeLunge ~= nil or now < localAttackEndTime or now < localDodgeEndTime then
-				stopLocalStaggerAnimation(0.10)
+				stopLocalStaggerAnimation(6 / FRAME_RATE)
 			end
 		end
 	end
@@ -2070,7 +2840,7 @@ RunService.Stepped:Connect(function(_, dt: number)
 			or not canUseCombatInput()
 			or isLocalGuarding
 			or activeLunge ~= nil
-			or not isShiftDown()
+			or not isDodgeKeyDown()
 			or StaminaManager.IsBurnout()
 			or not StaminaManager.CanConsume(staminaCfg.SPRINT_STAMINA_COST)
 		then
@@ -2103,6 +2873,27 @@ RunService.Stepped:Connect(function(_, dt: number)
 		end
 	end
 
+	if queuedBreakShotTarget then
+		if not queuedBreakShotTarget.Parent or queuedBreakShotTarget:GetAttribute("IsHeartbreak") ~= true then
+			queuedBreakShotTarget = nil
+		elseif
+			now >= localCanChainAt
+			and now >= localFinishCooldownUntil
+			and now >= localAttackEndTime
+			and canUseCombatInput()
+			and isMeleeCameraMode()
+		then
+			local bufferedTarget = queuedBreakShotTarget
+			queuedBreakShotTarget = nil
+			local confirmedTarget = findBreakShotTarget()
+			if confirmedTarget == bufferedTarget then
+				executeLocalBreakShot(bufferedTarget, now)
+			elseif confirmedTarget then
+				executeLocalBreakShot(confirmedTarget, now)
+			end
+		end
+	end
+
 	if queuedNextAttack and now >= localCanChainAt and canUseCombatInput() and isMeleeCameraMode() then
 		if queuedNextAttack == "SpinKick" or (isRightClickHeld() and localComboStep == 2) then
 			executeLocalSpinKick(now)
@@ -2120,9 +2911,9 @@ RunService.Stepped:Connect(function(_, dt: number)
 	if localAttackEndTime > 0 and now >= localAttackEndTime then
 		localAttackEndTime = 0
 		isLocalKicking = false
-		if localComboStep >= CombatConfig.MAX_COMBO_STEP then
-			localComboStep = 0
-		end
+		localComboStep = 0
+		localComboResetAt = 0
+		queuedNextAttack = nil
 		if not activeLunge and not isLocalSprinting and isRightClickHeld() and isMeleeCameraMode() and canUseCombatInput() then
 			setLocalGuardState(true)
 		end
@@ -2138,7 +2929,7 @@ RunService.Stepped:Connect(function(_, dt: number)
 		end
 
 		local cfg = CombatConfig.getAttackConfig(window.step)
-		local totalDur = window.duration or cfg.DURATION
+		local totalDur = window.duration or (cfg.DURATION / FRAME_RATE)
 		local startRatio = window.startRatio or cfg.TRAIL_START_RATIO
 		local endRatio = window.endRatio or cfg.TRAIL_END_RATIO
 		local elapsed = now - window.startTime

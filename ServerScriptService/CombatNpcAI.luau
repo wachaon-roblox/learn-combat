@@ -19,11 +19,20 @@ local TweenService = game:GetService("TweenService")
 local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
 
 -- 定数
-local COUNTER_COMBO3_RECOIL_GUARD_DURATION = 0.5
+local FRAME_RATE = CombatConfig.FRAME_RATE
+local COUNTER_COMBO3_RECOIL_GUARD_DURATION = 30 -- [F]（弾かれ硬直明けの 30F ガード）
+local MOVE_CFG = CombatConfig.MOVEMENT_ANIMATIONS
+local LOCO_FADE_TIME = MOVE_CFG.FADE_TIME / FRAME_RATE
 
 export type NpcCombatHooks = {
-	startNpcHitbox: (npcModel: Model, hitKey: string, attackToken: number) -> (),
+	startNpcHitbox: (npcModel: Model, hitKey: string, attackToken: number, timeScale: number?) -> (),
+	startNpcBreakShotHitbox: ((npcModel: Model, targetChar: Model, attackToken: number) -> ())?,
+	consumeHeartbreak: ((targetModel: Model) -> ())?,
 	broadcastNpcSlash: (npcModel: Model, step: number) -> (),
+	broadcastNpcDashAttack: ((npcModel: Model, dirKey: string) -> ())?,
+	broadcastNpcBreakShot: ((npcModel: Model) -> ())?,
+	broadcastNpcDodge: ((npcModel: Model, invincibleDuration: number) -> ())?,
+	broadcastNpcDodgeEnd: ((npcModel: Model) -> ())?,
 	stopHitReaction: ((npcModel: Model, fadeTime: number?) -> ())?,
 }
 
@@ -36,6 +45,7 @@ type NpcLungeState = {
 	easingStyle: Enum.EasingStyle,
 	easingDirection: Enum.EasingDirection,
 	directionXZ: Vector3,
+	skipTargetStopper: boolean,
 	prevProgress: number,
 	attachment: Attachment,
 	linearVelocity: LinearVelocity,
@@ -48,17 +58,28 @@ type NpcAgent = {
 	alignAttachment: Attachment,
 	alignOrientation: AlignOrientation,
 	walkTrack: AnimationTrack?,
+	locomotionTracks: { [string]: AnimationTrack },
+	currentLocoName: string?,
+	currentLocoSpeed: number,
 	guardTrack: AnimationTrack?,
 	kickTrack: AnimationTrack?,
+	mmaKickTrack: AnimationTrack?,
+	spinKickTrack: AnimationTrack?,
+	parryTrack: AnimationTrack?,
+	breakShotTrack: AnimationTrack?,
 	slashTracks: { [number]: AnimationTrack },
+	dodgeTracks: { [string]: AnimationTrack },
+	dashAttackTracks: { [string]: AnimationTrack },
 	activeAttackTrack: AnimationTrack?,
 	attackToken: number,
+	dodgeToken: number,
 	isActivated: boolean,
 	isCounterCombo3Dummy: boolean,
 	pendingCounterCombo3: boolean,
 	pendingCounterCombo3Guard: boolean,
-	state: "Idle" | "ApproachOpen" | "ApproachGuard" | "Slashing" | "Kicking" | "Retreating" | "Stunned",
+	state: "Idle" | "ApproachOpen" | "ApproachGuard" | "Slashing" | "Kicking" | "Parrying" | "Dodging" | "DashAttacking" | "BreakShotting" | "Retreating" | "Stunned",
 	isGuarding: boolean,
+	isSprinting: boolean,
 	comboStep: number,
 	targetComboMax: number,
 	isSuddenMidCombo: boolean,
@@ -67,10 +88,25 @@ type NpcAgent = {
 	attackEndTime: number,
 	retreatEndTime: number,
 	slashWindowEndAt: number,
+	slashDodgeCancelStartAt: number,
+	slashDodgeCancelUntil: number,
+	plannedSlashCancelAt: number,
+	isRecoilStunned: boolean,
+	plannedRecoilCancelAt: number,
+	dodgeDirKey: string,
+	dodgeEndTime: number,
+	dodgeCooldownUntil: number,
+	invincibleUntil: number,
+	plannedDashAttackAt: number,
+	stamina: number,
+	isBurnout: boolean,
+	lastStaminaConsumeTime: number,
+	sprintStaminaTimer: number,
 	forcedGuardUntil: number,
 	forcedNoGuardUntil: number,
 	stunEndTime: number,
 	guardStunEndTime: number,
+	plannedParryAt: number,
 	pendingCounterSlash: boolean,
 	pendingFollowupCombo3: boolean,
 	pendingAfterSlash2: boolean,
@@ -142,36 +178,178 @@ local function setNpcGuard(agent: NpcAgent, wantGuard: boolean)
 	end
 	agent.isGuarding = wantGuard
 	agent.model:SetAttribute("IsGuarding", wantGuard)
+	agent.model:SetAttribute("GuardStartedAt", if wantGuard then os.clock() else 0)
 
 	local guardTrack = agent.guardTrack
 	if guardTrack then
 		if wantGuard then
 			if not guardTrack.IsPlaying then
-				guardTrack:Play(CombatConfig.GUARD_FADE_IN_TIME)
+				guardTrack:Play(CombatConfig.GUARD_FADE_IN_TIME / FRAME_RATE)
 			end
 		else
 			if guardTrack.IsPlaying then
-				guardTrack:Stop(CombatConfig.GUARD_FADE_OUT_TIME)
+				guardTrack:Stop(CombatConfig.GUARD_FADE_OUT_TIME / FRAME_RATE)
 			end
 		end
 	end
 end
 
+local function stopNpcLocomotion(agent: NpcAgent, fadeTime: number?)
+	local fade = fadeTime or LOCO_FADE_TIME
+	if agent.currentLocoName then
+		local track = agent.locomotionTracks[agent.currentLocoName]
+		if track and track.IsPlaying then
+			track:Stop(fade)
+		end
+		agent.currentLocoName = nil
+		agent.currentLocoSpeed = 0
+	end
+	if agent.walkTrack and agent.walkTrack.IsPlaying then
+		agent.walkTrack:Stop(fade)
+	end
+	if agent.isSprinting then
+		agent.isSprinting = false
+		agent.sprintStaminaTimer = 0
+		agent.model:SetAttribute("IsSprinting", false)
+	end
+end
+
 local function setWalkAnimPlaying(agent: NpcAgent, shouldPlay: boolean, speedRatio: number?)
+	if not shouldPlay then
+		stopNpcLocomotion(agent, 9 / FRAME_RATE)
+		return
+	end
 	local track = agent.walkTrack
 	if not track then
 		return
 	end
-	if shouldPlay then
-		if not track.IsPlaying then
-			track:Play(0.15)
-		end
-		track:AdjustSpeed(speedRatio or 1)
+	if not track.IsPlaying then
+		track:Play(9 / FRAME_RATE)
+	end
+	track:AdjustSpeed(speedRatio or 1)
+end
+
+-- キャラクターの向き基準で 8 方向歩行またはスプリント（RunForward）モーションを自動切替する
+local function updateNpcLocomotion(agent: NpcAgent, moveDirWorld: Vector3, faceDirXZ: Vector3, isRunning: boolean, isGuarding: boolean)
+	local flatMove = Vector3.new(moveDirWorld.X, 0, moveDirWorld.Z)
+	if flatMove.Magnitude <= 0.05 then
+		stopNpcLocomotion(agent, LOCO_FADE_TIME)
+		return
+	end
+
+	local unitMove = flatMove.Unit
+	local angle = math.deg(
+		math.atan2(unitMove.X, unitMove.Z) - math.atan2(faceDirXZ.X, faceDirXZ.Z)
+	)
+	angle = (angle + 360) % 360
+
+	local animName: string
+	if isRunning then
+		animName = "RunForward"
 	else
-		if track.IsPlaying then
-			track:Stop(0.15)
+		if angle >= 337.5 or angle < 22.5 then
+			animName = "WalkForward"
+		elseif angle < 67.5 then
+			animName = "WalkForwardRight"
+		elseif angle < 112.5 then
+			animName = "WalkRight"
+		elseif angle < 157.5 then
+			animName = "WalkBackwardRight"
+		elseif angle < 202.5 then
+			animName = "WalkBackward"
+		elseif angle < 247.5 then
+			animName = "WalkBackwardLeft"
+		elseif angle < 292.5 then
+			animName = "WalkLeft"
+		else
+			animName = "WalkForwardLeft"
 		end
 	end
+
+	local track = agent.locomotionTracks[animName]
+	if not track then
+		-- 8方向モーション未ロード時は標準歩行へフォールバック
+		setWalkAnimPlaying(agent, true, if isRunning then 1.25 elseif isGuarding then 0.55 else 0.95)
+		return
+	end
+
+	local targetSpeed = if isRunning then MOVE_CFG.RUN_SPEED_COEFFICIENT else MOVE_CFG.BASE_SPEED_COEFFICIENT
+	if isGuarding and not isRunning then
+		targetSpeed *= CombatConfig.GUARD_SPEED_MULTIPLIER
+	end
+
+	if agent.walkTrack and agent.walkTrack.IsPlaying then
+		agent.walkTrack:Stop(LOCO_FADE_TIME)
+	end
+
+	if agent.currentLocoName ~= animName or not track.IsPlaying then
+		if agent.currentLocoName then
+			local prev = agent.locomotionTracks[agent.currentLocoName]
+			if prev and prev.IsPlaying then
+				prev:Stop(LOCO_FADE_TIME)
+			end
+		end
+		agent.currentLocoName = animName
+		agent.currentLocoSpeed = targetSpeed
+		track:Play(LOCO_FADE_TIME, 1, targetSpeed)
+		track:AdjustWeight(1)
+	elseif math.abs(agent.currentLocoSpeed - targetSpeed) > 1e-3 then
+		agent.currentLocoSpeed = targetSpeed
+		track:AdjustSpeed(targetSpeed)
+	end
+end
+
+-- NPC のスタミナ消費（プレイヤーと同じバーンアウト仕様）
+local function consumeNpcStamina(agent: NpcAgent, amount: number, curNow: number)
+	local sCfg = CombatConfig.STAMINA_SETTINGS
+	agent.lastStaminaConsumeTime = curNow
+	agent.stamina = math.max(0, agent.stamina - amount)
+	if agent.stamina <= 0 then
+		agent.stamina = 0
+		agent.isBurnout = true
+		agent.model:SetAttribute("IsBurnout", true)
+	end
+	agent.model:SetAttribute("Stamina", math.floor(agent.stamina))
+	if agent.stamina > sCfg.MAX_STAMINA then
+		agent.stamina = sCfg.MAX_STAMINA
+	end
+end
+
+local function updateNpcStamina(agent: NpcAgent, curNow: number, dt: number)
+	local sCfg = CombatConfig.STAMINA_SETTINGS
+	if not sCfg.REGEN_ENABLED then
+		return
+	end
+	if agent.isBurnout then
+		if (curNow - agent.lastStaminaConsumeTime) >= sCfg.BURNOUT_START_DELAY then
+			local burnoutRate = sCfg.MAX_STAMINA / math.max(0.1, sCfg.BURNOUT_TOTAL_RECOVERY_TIME - sCfg.BURNOUT_START_DELAY)
+			agent.stamina = math.min(sCfg.MAX_STAMINA, agent.stamina + burnoutRate * dt)
+			if agent.stamina >= sCfg.MAX_STAMINA then
+				agent.stamina = sCfg.MAX_STAMINA
+				agent.isBurnout = false
+				agent.model:SetAttribute("IsBurnout", false)
+			end
+			agent.model:SetAttribute("Stamina", math.floor(agent.stamina))
+		end
+	elseif agent.stamina < sCfg.MAX_STAMINA then
+		if (curNow - agent.lastStaminaConsumeTime) >= sCfg.REGEN_DELAY_AFTER_CONSUME then
+			agent.stamina = math.min(sCfg.MAX_STAMINA, agent.stamina + sCfg.REGEN_RATE_PER_SECOND * dt)
+			agent.model:SetAttribute("Stamina", math.floor(agent.stamina))
+		end
+	end
+end
+
+local function canNpcUseDodge(agent: NpcAgent, curNow: number): boolean
+	if agent.isCounterCombo3Dummy then
+		return false
+	end
+	if agent.isBurnout or agent.stamina <= 0 then
+		return false
+	end
+	if curNow < agent.dodgeCooldownUntil then
+		return false
+	end
+	return true
 end
 
 local function findNearestPlayerTarget(agent: NpcAgent): (Model?, BasePart?, number)
@@ -246,7 +424,8 @@ local function startNpcLungeCustom(
 	lockDuration: number,
 	totalDistance: number,
 	easingStyle: Enum.EasingStyle,
-	easingDirection: Enum.EasingDirection
+	easingDirection: Enum.EasingDirection,
+	skipTargetStopper: boolean?
 )
 	stopNpcLunge(agent)
 
@@ -274,6 +453,7 @@ local function startNpcLungeCustom(
 		easingStyle = easingStyle,
 		easingDirection = easingDirection,
 		directionXZ = dirXZ,
+		skipTargetStopper = skipTargetStopper == true,
 		prevProgress = 0,
 		attachment = att,
 		linearVelocity = lv,
@@ -301,7 +481,10 @@ local function updateNpcLunge(agent: NpcAgent, curNow: number, dt: number, targe
 		if lunge.prevProgress < 1 then
 			local remaining = 1 - lunge.prevProgress
 			lunge.prevProgress = 1
-			local stepDist = clampNpcLungeStep(agent, lunge.directionXZ, lunge.totalDistance * remaining, targetRoot)
+			local rawDist = lunge.totalDistance * remaining
+			local stepDist = if lunge.skipTargetStopper
+				then rawDist
+				else clampNpcLungeStep(agent, lunge.directionXZ, rawDist, targetRoot)
 			local v = lunge.directionXZ * (stepDist / safeDt)
 			lunge.linearVelocity.PlaneVelocity = Vector2.new(v.X, v.Z)
 		else
@@ -312,7 +495,10 @@ local function updateNpcLunge(agent: NpcAgent, curNow: number, dt: number, targe
 		local eased = TweenService:GetValue(alpha, lunge.easingStyle, lunge.easingDirection)
 		local deltaProg = eased - lunge.prevProgress
 		lunge.prevProgress = eased
-		local stepDist = clampNpcLungeStep(agent, lunge.directionXZ, lunge.totalDistance * deltaProg, targetRoot)
+		local rawDist = lunge.totalDistance * deltaProg
+		local stepDist = if lunge.skipTargetStopper
+			then rawDist
+			else clampNpcLungeStep(agent, lunge.directionXZ, rawDist, targetRoot)
 		local v = lunge.directionXZ * (stepDist / safeDt)
 		lunge.linearVelocity.PlaneVelocity = Vector2.new(v.X, v.Z)
 	end
@@ -332,14 +518,27 @@ local function startNpcSlashStep(agent: NpcAgent, step: number, faceDirXZ: Vecto
 	local cfg = CombatConfig.getAttackConfig(step)
 	local hitCfg = CombatConfig.getHitboxConfig(cfg.HIT_KEY)
 	local lockDuration = CombatConfig.getMoveLockDuration(step)
+	local aiCfg = CombatConfig.NPC_AI_SETTINGS
+	local graceFrames = CombatConfig.DODGE_SETTINGS.SLASH_CANCEL_GRACE_FRAMES
 
 	agent.attackToken += 1
 	local token = agent.attackToken
 	agent.state = "Slashing"
 	agent.comboStep = step
-	agent.canChainAt = now + cfg.CANCEL_TIME
+	agent.canChainAt = now + cfg.CANCEL_TIME / FRAME_RATE
 	agent.attackEndTime = now + lockDuration
-	agent.slashWindowEndAt = now + hitCfg.ACTIVE_END
+	agent.slashWindowEndAt = now + hitCfg.ACTIVE_END / FRAME_RATE
+	agent.slashDodgeCancelStartAt = now + hitCfg.ACTIVE_START / FRAME_RATE
+	agent.slashDodgeCancelUntil = now + (hitCfg.ACTIVE_END + graceFrames) / FRAME_RATE
+	agent.plannedSlashCancelAt = 0
+	agent.isRecoilStunned = false
+	agent.plannedRecoilCancelAt = 0
+	-- 通常3連撃の最終段予定なら、一定確率で判定終了直後のダッシュキャンセルを予約する
+	if not agent.isCounterCombo3Dummy and step >= agent.targetComboMax and canNpcUseDodge(agent, now) then
+		if math.random() < aiCfg.SLASH_DASH_CANCEL_CHANCE then
+			agent.plannedSlashCancelAt = now + (hitCfg.ACTIVE_END + randRange(1, graceFrames)) / FRAME_RATE
+		end
+	end
 	agent.model:SetAttribute("IsSlashing", true)
 	agent.model:SetAttribute("IsKicking", false)
 	agent.model:SetAttribute("IsRetreating", false)
@@ -348,11 +547,11 @@ local function startNpcSlashStep(agent: NpcAgent, step: number, faceDirXZ: Vecto
 	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
 
 	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
-		agent.activeAttackTrack:Stop(CombatConfig.SLASH_FADE_TIME)
+		agent.activeAttackTrack:Stop(CombatConfig.SLASH_FADE_TIME / FRAME_RATE)
 	end
 	local track = agent.slashTracks[step]
 	if track then
-		track:Play(CombatConfig.SLASH_FADE_TIME, 1, 1)
+		track:Play(CombatConfig.SLASH_FADE_TIME / FRAME_RATE, 1, 1)
 		agent.activeAttackTrack = track
 	end
 
@@ -360,7 +559,7 @@ local function startNpcSlashStep(agent: NpcAgent, step: number, faceDirXZ: Vecto
 		agent,
 		faceDirXZ,
 		now,
-		cfg.LUNGE_START_DELAY,
+		cfg.LUNGE_START_DELAY / FRAME_RATE,
 		CombatConfig.getLungeDuration(step),
 		lockDuration,
 		cfg.LUNGE_DISTANCE,
@@ -391,11 +590,14 @@ local function startNpcKick(agent: NpcAgent, faceDirXZ: Vector3, now: number)
 	agent.isSuddenMidCombo = false
 	agent.comboLandedHit = false
 	agent.slashWindowEndAt = 0
+	agent.slashDodgeCancelStartAt = 0
+	agent.slashDodgeCancelUntil = 0
+	agent.plannedSlashCancelAt = 0
 	agent.pendingFollowupCombo3 = false
 	agent.attackEndTime = now + lockDuration
-	agent.kickCooldownUntil = now + lockDuration + aiCfg.KICK_COOLDOWN
+	agent.kickCooldownUntil = now + lockDuration + aiCfg.KICK_COOLDOWN / FRAME_RATE
 	agent.playerGuardTime = 0
-	agent.playerGuardKickThreshold = randRange(aiCfg.PLAYER_GUARD_KICK_DELAY_MIN, aiCfg.PLAYER_GUARD_KICK_DELAY_MAX)
+	agent.playerGuardKickThreshold = randRange(aiCfg.PLAYER_GUARD_KICK_DELAY_MIN, aiCfg.PLAYER_GUARD_KICK_DELAY_MAX) / FRAME_RATE
 
 	agent.model:SetAttribute("IsSlashing", false)
 	agent.model:SetAttribute("IsKicking", true)
@@ -405,10 +607,10 @@ local function startNpcKick(agent: NpcAgent, faceDirXZ: Vector3, now: number)
 	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
 
 	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
-		agent.activeAttackTrack:Stop(kickCfg.FADE_TIME)
+		agent.activeAttackTrack:Stop(kickCfg.FADE_TIME / FRAME_RATE)
 	end
 	if agent.kickTrack then
-		agent.kickTrack:Play(kickCfg.FADE_TIME, 1, 1)
+		agent.kickTrack:Play(kickCfg.FADE_TIME / FRAME_RATE, 1, 1)
 		agent.activeAttackTrack = agent.kickTrack
 	end
 
@@ -416,7 +618,7 @@ local function startNpcKick(agent: NpcAgent, faceDirXZ: Vector3, now: number)
 		agent,
 		faceDirXZ,
 		now,
-		kickCfg.LUNGE_START_DELAY,
+		kickCfg.LUNGE_START_DELAY / FRAME_RATE,
 		CombatConfig.getKickLungeDuration(),
 		lockDuration,
 		kickCfg.LUNGE_DISTANCE,
@@ -429,10 +631,449 @@ local function startNpcKick(agent: NpcAgent, faceDirXZ: Vector3, now: number)
 	end
 end
 
+-- ジャストガード成功後 5F 以内に発動する NPC パリィ（ガード不能・よろけ付与・剣撃モーション中にもヒット可能）
+local function startNpcParry(agent: NpcAgent, faceDirXZ: Vector3, now: number)
+	local parryCfg = CombatConfig.PARRY_ATTACK
+	local speed = if parryCfg.PLAYBACK_SPEED > 0 then parryCfg.PLAYBACK_SPEED else 1
+	local lockDuration = CombatConfig.getParryMoveLockDuration()
+	local token: number
+
+	setNpcGuard(agent, false)
+	setWalkAnimPlaying(agent, false)
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
+
+	agent.attackToken += 1
+	token = agent.attackToken
+	agent.guardStunEndTime = 0
+	agent.plannedParryAt = 0
+	agent.pendingCounterSlash = false
+	agent.forcedGuardUntil = 0
+	agent.state = "Parrying"
+	agent.comboStep = 0
+	agent.isSuddenMidCombo = false
+	agent.comboLandedHit = false
+	agent.slashWindowEndAt = 0
+	agent.slashDodgeCancelStartAt = 0
+	agent.slashDodgeCancelUntil = 0
+	agent.plannedSlashCancelAt = 0
+	agent.pendingFollowupCombo3 = false
+	agent.attackEndTime = now + lockDuration
+
+	agent.model:SetAttribute("IsSlashing", false)
+	agent.model:SetAttribute("IsKicking", false)
+	agent.model:SetAttribute("IsParrying", true)
+	agent.model:SetAttribute("IsRetreating", false)
+	agent.model:SetAttribute("ComboStep", 0)
+
+	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
+
+	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+		agent.activeAttackTrack:Stop(parryCfg.FADE_TIME / FRAME_RATE)
+	end
+	if agent.parryTrack then
+		agent.parryTrack:Play(parryCfg.FADE_TIME / FRAME_RATE, 1, speed)
+		agent.parryTrack:AdjustSpeed(speed)
+		agent.activeAttackTrack = agent.parryTrack
+	end
+
+	startNpcLungeCustom(
+		agent,
+		faceDirXZ,
+		now,
+		parryCfg.LUNGE_START_DELAY / (FRAME_RATE * speed),
+		CombatConfig.getParryLungeDuration(),
+		lockDuration,
+		parryCfg.LUNGE_DISTANCE,
+		parryCfg.LUNGE_EASING_STYLE,
+		parryCfg.LUNGE_EASING_DIRECTION
+	)
+
+	if hooks then
+		hooks.startNpcHitbox(agent.model, parryCfg.HIT_KEY, token, parryCfg.PLAYBACK_SPEED)
+	end
+end
+
+-- コンボ2段目派生：回転蹴り（1.5x再生・ガード崩し＆よろけ）
+local function startNpcMmaKick(agent: NpcAgent, faceDirXZ: Vector3, now: number)
+	local mmaCfg = CombatConfig.MMA_KICK_ATTACK
+	local speed = if mmaCfg.PLAYBACK_SPEED > 0 then mmaCfg.PLAYBACK_SPEED else 1
+	local lockDuration = CombatConfig.getMmaKickMoveLockDuration()
+	local aiCfg = CombatConfig.NPC_AI_SETTINGS
+	local token: number
+
+	setNpcGuard(agent, false)
+	stopNpcLocomotion(agent, 6 / FRAME_RATE)
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
+
+	agent.attackToken += 1
+	token = agent.attackToken
+	agent.state = "Kicking"
+	agent.comboStep = 0
+	agent.isSuddenMidCombo = false
+	agent.comboLandedHit = false
+	agent.slashWindowEndAt = 0
+	agent.slashDodgeCancelStartAt = 0
+	agent.slashDodgeCancelUntil = 0
+	agent.plannedSlashCancelAt = 0
+	agent.pendingFollowupCombo3 = false
+	agent.attackEndTime = now + lockDuration
+	agent.kickCooldownUntil = now + lockDuration + aiCfg.KICK_COOLDOWN / FRAME_RATE
+
+	agent.model:SetAttribute("IsSlashing", false)
+	agent.model:SetAttribute("IsKicking", true)
+	agent.model:SetAttribute("IsRetreating", false)
+	agent.model:SetAttribute("ComboStep", 0)
+	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
+
+	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+		agent.activeAttackTrack:Stop(mmaCfg.FADE_TIME / FRAME_RATE)
+	end
+	if agent.mmaKickTrack then
+		agent.mmaKickTrack:Play(mmaCfg.FADE_TIME / FRAME_RATE, 1, speed)
+		agent.mmaKickTrack:AdjustSpeed(speed)
+		agent.activeAttackTrack = agent.mmaKickTrack
+	end
+
+	startNpcLungeCustom(
+		agent,
+		faceDirXZ,
+		now,
+		mmaCfg.LUNGE_START_DELAY / (FRAME_RATE * speed),
+		CombatConfig.getMmaKickLungeDuration(),
+		lockDuration,
+		mmaCfg.LUNGE_DISTANCE,
+		mmaCfg.LUNGE_EASING_STYLE,
+		mmaCfg.LUNGE_EASING_DIRECTION,
+		false
+	)
+
+	if hooks then
+		hooks.startNpcHitbox(agent.model, mmaCfg.HIT_KEY, token, speed)
+	end
+end
+
+-- コンボ3段目派生：飛び回し蹴り（2.5x再生・ガード崩し＆よろけ）
+local function startNpcSpinKick(agent: NpcAgent, faceDirXZ: Vector3, now: number)
+	local spinCfg = CombatConfig.SPIN_KICK_ATTACK
+	local speed = if spinCfg.PLAYBACK_SPEED > 0 then spinCfg.PLAYBACK_SPEED else 1
+	local lockDuration = CombatConfig.getSpinKickMoveLockDuration()
+	local aiCfg = CombatConfig.NPC_AI_SETTINGS
+	local token: number
+
+	setNpcGuard(agent, false)
+	stopNpcLocomotion(agent, 6 / FRAME_RATE)
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
+
+	agent.attackToken += 1
+	token = agent.attackToken
+	agent.state = "Kicking"
+	agent.comboStep = 0
+	agent.isSuddenMidCombo = false
+	agent.comboLandedHit = false
+	agent.slashWindowEndAt = 0
+	agent.slashDodgeCancelStartAt = 0
+	agent.slashDodgeCancelUntil = 0
+	agent.plannedSlashCancelAt = 0
+	agent.pendingFollowupCombo3 = false
+	agent.attackEndTime = now + lockDuration
+	agent.kickCooldownUntil = now + lockDuration + aiCfg.KICK_COOLDOWN / FRAME_RATE
+
+	agent.model:SetAttribute("IsSlashing", false)
+	agent.model:SetAttribute("IsKicking", true)
+	agent.model:SetAttribute("IsRetreating", false)
+	agent.model:SetAttribute("ComboStep", 0)
+	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
+
+	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+		agent.activeAttackTrack:Stop(spinCfg.FADE_TIME / FRAME_RATE)
+	end
+	if agent.spinKickTrack then
+		agent.spinKickTrack:Play(spinCfg.FADE_TIME / FRAME_RATE, 1, speed)
+		agent.spinKickTrack:AdjustSpeed(speed)
+		agent.activeAttackTrack = agent.spinKickTrack
+	end
+
+	startNpcLungeCustom(
+		agent,
+		faceDirXZ,
+		now,
+		spinCfg.LUNGE_START_DELAY / (FRAME_RATE * speed),
+		CombatConfig.getSpinKickLungeDuration(),
+		lockDuration,
+		spinCfg.LUNGE_DISTANCE,
+		spinCfg.LUNGE_EASING_STYLE,
+		spinCfg.LUNGE_EASING_DIRECTION,
+		false
+	)
+
+	if hooks then
+		hooks.startNpcHitbox(agent.model, spinCfg.HIT_KEY, token, speed)
+	end
+end
+
+-- ブレイクショット（回転袈裟斬り・100ダメージ・ガード不能・無敵貫通・12スタッド仰向けふっとび）
+local function startNpcBreakShot(agent: NpcAgent, targetChar: Model, targetRoot: BasePart, faceDirXZ: Vector3, now: number)
+	local breakCfg = CombatConfig.BREAK_SHOT
+	local hitCfg = CombatConfig.getHitboxConfig(breakCfg.HIT_KEY)
+	local duration = breakCfg.DURATION / FRAME_RATE
+	local dist = (Vector3.new(targetRoot.Position.X - agent.rootPart.Position.X, 0, targetRoot.Position.Z - agent.rootPart.Position.Z)).Magnitude
+	local lungeDistance = math.max(0, dist - breakCfg.LUNGE_STOP_DISTANCE)
+	local lungeDuration = if breakCfg.LUNGE_SPEED > 0 and lungeDistance > 0 then lungeDistance / breakCfg.LUNGE_SPEED else 0
+	local token: number
+
+	setNpcGuard(agent, false)
+	stopNpcLocomotion(agent, 5 / FRAME_RATE)
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
+
+	if hooks and hooks.consumeHeartbreak then
+		hooks.consumeHeartbreak(targetChar)
+	end
+
+	agent.attackToken += 1
+	token = agent.attackToken
+	agent.state = "BreakShotting"
+	agent.comboStep = 0
+	agent.isSuddenMidCombo = false
+	agent.comboLandedHit = false
+	agent.pendingFollowupCombo3 = false
+	agent.slashWindowEndAt = now + hitCfg.ACTIVE_END / FRAME_RATE
+	agent.slashDodgeCancelStartAt = 0
+	agent.slashDodgeCancelUntil = 0
+	agent.plannedSlashCancelAt = 0
+	agent.attackEndTime = now + duration
+
+	agent.model:SetAttribute("IsSlashing", true)
+	agent.model:SetAttribute("IsKicking", false)
+	agent.model:SetAttribute("IsRetreating", false)
+	agent.model:SetAttribute("ComboStep", 0)
+	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
+
+	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+		agent.activeAttackTrack:Stop(breakCfg.FADE_TIME / FRAME_RATE)
+	end
+	if agent.breakShotTrack then
+		agent.breakShotTrack:Play(breakCfg.FADE_TIME / FRAME_RATE, 1, 1)
+		agent.breakShotTrack:AdjustSpeed(1)
+		agent.activeAttackTrack = agent.breakShotTrack
+	end
+
+	startNpcLungeCustom(
+		agent,
+		faceDirXZ,
+		now,
+		breakCfg.LUNGE_START_DELAY / FRAME_RATE,
+		lungeDuration,
+		duration,
+		lungeDistance,
+		breakCfg.LUNGE_EASING_STYLE,
+		breakCfg.LUNGE_EASING_DIRECTION,
+		false
+	)
+
+	if hooks then
+		if hooks.startNpcBreakShotHitbox then
+			hooks.startNpcBreakShotHitbox(agent.model, targetChar, token)
+		else
+			hooks.startNpcHitbox(agent.model, breakCfg.HIT_KEY, token)
+		end
+		if hooks.broadcastNpcBreakShot then
+			hooks.broadcastNpcBreakShot(agent.model)
+		end
+	end
+end
+
+-- ドッジ（4方向 8スタッド滑走・無敵 30F・スタミナ 35 消費・確率でダッシュ攻撃へ派生）
+local function startNpcDodge(agent: NpcAgent, dirKey: string, faceDirXZ: Vector3, now: number, allowDashAttack: boolean)
+	local dodgeCfg = CombatConfig.DODGE_SETTINGS
+	local aiCfg = CombatConfig.NPC_AI_SETTINGS
+	local sCfg = CombatConfig.STAMINA_SETTINGS
+	local dodgeDuration = CombatConfig.getDodgeDuration()
+	local invincibleDuration = dodgeCfg.INVINCIBLE_DURATION / FRAME_RATE
+	local fadeTime = dodgeCfg.ANIMATION_FADE_TIME / FRAME_RATE
+	local rightDir = Vector3.new(-faceDirXZ.Z, 0, faceDirXZ.X)
+	local stepDirXZ: Vector3
+	local myDodgeToken: number
+	local dodgeTrack: AnimationTrack?
+
+	if dirKey == "Backward" then
+		stepDirXZ = -faceDirXZ
+	elseif dirKey == "Left" then
+		stepDirXZ = -rightDir
+	elseif dirKey == "Right" then
+		stepDirXZ = rightDir
+	else
+		stepDirXZ = faceDirXZ
+	end
+
+	setNpcGuard(agent, false)
+	stopNpcLocomotion(agent, fadeTime)
+	if hooks and hooks.stopHitReaction then
+		hooks.stopHitReaction(agent.model, fadeTime)
+	end
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
+
+	consumeNpcStamina(agent, sCfg.DASH_STAMINA_COST, now)
+
+	agent.attackToken += 1
+	agent.dodgeToken += 1
+	myDodgeToken = agent.dodgeToken
+	agent.state = "Dodging"
+	agent.dodgeDirKey = dirKey
+	agent.dodgeEndTime = now + dodgeDuration
+	agent.invincibleUntil = now + invincibleDuration
+	agent.dodgeCooldownUntil = now + (dodgeCfg.COOLDOWN + aiCfg.DODGE_COOLDOWN_EXTRA) / FRAME_RATE
+	agent.comboStep = 0
+	agent.isSuddenMidCombo = false
+	agent.comboLandedHit = false
+	agent.slashWindowEndAt = 0
+	agent.slashDodgeCancelStartAt = 0
+	agent.slashDodgeCancelUntil = 0
+	agent.plannedSlashCancelAt = 0
+	agent.isRecoilStunned = false
+	agent.plannedRecoilCancelAt = 0
+	agent.stunEndTime = 0
+
+	if allowDashAttack and math.random() < aiCfg.DASH_ATTACK_AFTER_DODGE_CHANCE then
+		agent.plannedDashAttackAt = now + randRange(aiCfg.DASH_ATTACK_TRIGGER_DELAY_MIN, aiCfg.DASH_ATTACK_TRIGGER_DELAY_MAX) / FRAME_RATE
+	else
+		agent.plannedDashAttackAt = 0
+	end
+
+	agent.model:SetAttribute("IsSlashing", false)
+	agent.model:SetAttribute("IsKicking", false)
+	agent.model:SetAttribute("IsRetreating", false)
+	agent.model:SetAttribute("IsDodging", true)
+	agent.model:SetAttribute("IsInvincible", true)
+	agent.model:SetAttribute("ComboStep", 0)
+	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
+
+	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+		agent.activeAttackTrack:Stop(fadeTime)
+	end
+	for _, oldTrack in agent.dodgeTracks do
+		if oldTrack.IsPlaying then
+			oldTrack:Stop(fadeTime)
+		end
+	end
+	dodgeTrack = agent.dodgeTracks[dirKey] or agent.dodgeTracks.Forward
+	if dodgeTrack then
+		dodgeTrack:Play(fadeTime, 1, 1)
+		agent.activeAttackTrack = dodgeTrack
+	end
+
+	startNpcLungeCustom(
+		agent,
+		stepDirXZ,
+		now,
+		0,
+		dodgeDuration,
+		dodgeDuration,
+		dodgeCfg.DISTANCE,
+		dodgeCfg.EASING_STYLE,
+		dodgeCfg.EASING_DIRECTION,
+		true
+	)
+
+	if hooks and hooks.broadcastNpcDodge then
+		hooks.broadcastNpcDodge(agent.model, invincibleDuration)
+	end
+
+	task.delay(invincibleDuration, function()
+		if not agent.dead and agent.dodgeToken == myDodgeToken and agent.model.Parent then
+			agent.invincibleUntil = 0
+			agent.model:SetAttribute("IsInvincible", false)
+		end
+	end)
+end
+
+-- ダッシュ攻撃（ドッジ中から派生・転換した瞬間に無敵を即時解除する）
+local function startNpcDashAttack(agent: NpcAgent, dirKey: string, faceDirXZ: Vector3, now: number)
+	local dashCfg = CombatConfig.getDashAttackConfig(dirKey)
+	local hitCfg = CombatConfig.getHitboxConfig(dashCfg.HIT_KEY)
+	local lockDuration = CombatConfig.getDashAttackMoveLockDuration(dirKey)
+	local fadeTime = dashCfg.FADE_TIME / FRAME_RATE
+	local token: number
+	local dashTrack: AnimationTrack?
+
+	setNpcGuard(agent, false)
+	stopNpcLocomotion(agent, fadeTime)
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
+
+	-- 転換した瞬間にドッジ無敵を即時解除する
+	agent.dodgeToken += 1
+	agent.invincibleUntil = 0
+	agent.dodgeEndTime = 0
+	agent.plannedDashAttackAt = 0
+	agent.model:SetAttribute("IsDodging", false)
+	agent.model:SetAttribute("IsInvincible", false)
+	if hooks and hooks.broadcastNpcDodgeEnd then
+		hooks.broadcastNpcDodgeEnd(agent.model)
+	end
+
+	agent.attackToken += 1
+	token = agent.attackToken
+	agent.state = "DashAttacking"
+	agent.comboStep = 0
+	agent.isSuddenMidCombo = false
+	agent.comboLandedHit = false
+	agent.slashWindowEndAt = now + hitCfg.ACTIVE_END / FRAME_RATE
+	agent.slashDodgeCancelStartAt = 0
+	agent.slashDodgeCancelUntil = 0
+	agent.plannedSlashCancelAt = 0
+	agent.attackEndTime = now + lockDuration
+
+	agent.model:SetAttribute("IsSlashing", true)
+	agent.model:SetAttribute("IsKicking", false)
+	agent.model:SetAttribute("IsRetreating", false)
+	agent.model:SetAttribute("ComboStep", 0)
+	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
+
+	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+		agent.activeAttackTrack:Stop(fadeTime)
+	end
+	for _, oldTrack in agent.dodgeTracks do
+		if oldTrack.IsPlaying then
+			oldTrack:Stop(fadeTime)
+		end
+	end
+	dashTrack = agent.dashAttackTracks[dirKey] or agent.dashAttackTracks.Forward
+	if dashTrack then
+		dashTrack:Play(fadeTime, 1, 1)
+		dashTrack:AdjustSpeed(1)
+		agent.activeAttackTrack = dashTrack
+	end
+
+	startNpcLungeCustom(
+		agent,
+		faceDirXZ,
+		now,
+		dashCfg.LUNGE_START_DELAY / FRAME_RATE,
+		CombatConfig.getDashAttackLungeDuration(dirKey),
+		lockDuration,
+		dashCfg.LUNGE_DISTANCE,
+		dashCfg.LUNGE_EASING_STYLE,
+		dashCfg.LUNGE_EASING_DIRECTION,
+		false
+	)
+
+	if hooks then
+		hooks.startNpcHitbox(agent.model, dashCfg.HIT_KEY, token)
+		if hooks.broadcastNpcDashAttack then
+			hooks.broadcastNpcDashAttack(agent.model, dirKey)
+		end
+	end
+end
+
 local function startNpcRetreat(agent: NpcAgent, faceDirXZ: Vector3, distance: number, now: number)
 	local aiCfg = CombatConfig.NPC_AI_SETTINGS
 	local speed = math.max(1, aiCfg.MID_RETREAT_SPEED)
-	local duration = math.max(0.08, distance / speed)
+	local duration = math.max(5 / FRAME_RATE, distance / speed)
 
 	agent.attackToken += 1
 	agent.state = "Retreating"
@@ -445,7 +1086,7 @@ local function startNpcRetreat(agent: NpcAgent, faceDirXZ: Vector3, distance: nu
 	agent.humanoid.WalkSpeed = 0
 
 	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
-		agent.activeAttackTrack:Stop(0.08)
+		agent.activeAttackTrack:Stop(5 / FRAME_RATE)
 	end
 
 	setNpcGuard(agent, true)
@@ -471,7 +1112,7 @@ end
 
 local function pickNewFootwork(agent: NpcAgent, now: number)
 	local aiCfg = CombatConfig.NPC_AI_SETTINGS
-	agent.nextStrafeSwitchAt = now + randRange(aiCfg.STRAFE_SWITCH_MIN, aiCfg.STRAFE_SWITCH_MAX)
+	agent.nextStrafeSwitchAt = now + randRange(aiCfg.STRAFE_SWITCH_MIN, aiCfg.STRAFE_SWITCH_MAX) / FRAME_RATE
 	agent.midWalkNoGuard = (math.random() < aiCfg.MID_NO_GUARD_CHANCE)
 
 	-- 前後左右へ揺さぶりながら間合いを詰める
@@ -528,10 +1169,65 @@ end
 -- 剣撃モーションの最初からその剣撃の攻撃判定終了（ACTIVE_END）までにあるか判定する
 function CombatNpcAI.isInSlashWindow(model: Model): boolean
 	local agent = agents[model]
-	if not agent or agent.dead or agent.state ~= "Slashing" then
+	if not agent or agent.dead then
+		return false
+	end
+	if agent.state ~= "Slashing" and agent.state ~= "DashAttacking" and agent.state ~= "BreakShotting" then
 		return false
 	end
 	return os.clock() <= agent.slashWindowEndAt
+end
+
+-- プレイヤーが剣撃・ダッシュ攻撃を開始した際、射程内の敵 NPC が一定確率でドッジ回避（→ダッシュ攻撃反撃）を試みる
+function CombatNpcAI.onPlayerAttackStarted(playerChar: Model, _attackKind: string?)
+	local pRoot = playerChar:FindFirstChild("HumanoidRootPart")
+	local aiCfg = CombatConfig.NPC_AI_SETTINGS
+	local now = os.clock()
+
+	if not pRoot or not pRoot:IsA("BasePart") then
+		return
+	end
+
+	for _, agent in agents do
+		local diff: Vector3
+		local dist: number
+		local faceDir: Vector3
+		local dirRoll: number
+		local dodgeDirKey: string
+
+		if agent.dead or not agent.model.Parent or agent.humanoid.Health <= 0 then
+			continue
+		end
+		if not agent.isActivated or agent.isCounterCombo3Dummy then
+			continue
+		end
+		if agent.state ~= "Idle" and agent.state ~= "ApproachOpen" and agent.state ~= "ApproachGuard" then
+			continue
+		end
+		if now < agent.stunEndTime or now < agent.guardStunEndTime or not canNpcUseDodge(agent, now) then
+			continue
+		end
+
+		diff = Vector3.new(pRoot.Position.X - agent.rootPart.Position.X, 0, pRoot.Position.Z - agent.rootPart.Position.Z)
+		dist = diff.Magnitude
+		if dist > aiCfg.DODGE_REACT_RANGE or dist <= 1e-4 then
+			continue
+		end
+
+		if math.random() < aiCfg.DODGE_REACT_SLASH_CHANCE then
+			faceDir = diff / dist
+			dirRoll = math.random()
+			if dirRoll < 0.38 then
+				dodgeDirKey = "Left"
+			elseif dirRoll < 0.76 then
+				dodgeDirKey = "Right"
+			else
+				dodgeDirKey = "Backward"
+			end
+			agent.forcedGuardUntil = 0
+			startNpcDodge(agent, dodgeDirKey, faceDir, now, true)
+		end
+	end
 end
 
 -- ガード接近中にプレイヤーがキック（FrontKick / MmaKick / SpinKick）を出した瞬間、約1/3で剣撃コンボで潰す
@@ -615,11 +1311,11 @@ function CombatNpcAI.notifyPlayerSlash3(playerChar: Model)
 				agent.pendingCounterSlash = false
 				agent.forcedNoGuardUntil = 0
 				agent.state = "ApproachGuard"
-				agent.forcedGuardUntil = now + aiCfg.SLASH3_GUARD_DURATION
+				agent.forcedGuardUntil = now + aiCfg.SLASH3_GUARD_DURATION / FRAME_RATE
 				setNpcGuard(agent, true)
 			else
 				agent.forcedGuardUntil = 0
-				agent.forcedNoGuardUntil = now + aiCfg.SLASH3_GUARD_DURATION
+				agent.forcedNoGuardUntil = now + aiCfg.SLASH3_GUARD_DURATION / FRAME_RATE
 				agent.state = "ApproachOpen"
 				setNpcGuard(agent, false)
 			end
@@ -669,11 +1365,20 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 	end
 
 	local now = os.clock()
+	local aiCfg = CombatConfig.NPC_AI_SETTINGS
+	local graceSec = CombatConfig.DODGE_SETTINGS.SLASH_CANCEL_GRACE_FRAMES / FRAME_RATE
+	local prevCancelUntil = agent.slashDodgeCancelUntil
 	agent.attackToken += 1 -- 実行中の当たり判定を即座に中断
+	agent.dodgeToken += 1
+	agent.invincibleUntil = 0
+	agent.dodgeEndTime = 0
+	agent.plannedDashAttackAt = 0
+	agent.plannedParryAt = 0
 	agent.slashWindowEndAt = 0
+	agent.plannedSlashCancelAt = 0
 	stopNpcLunge(agent)
 	setNpcGuard(agent, false)
-	setWalkAnimPlaying(agent, false)
+	stopNpcLocomotion(agent, 5 / FRAME_RATE)
 	agent.pendingCounterSlash = false
 	agent.pendingFollowupCombo3 = false
 	agent.forcedGuardUntil = 0
@@ -681,9 +1386,9 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 	agent.pendingSlash3Guard = nil
 	if agent.isCounterCombo3Dummy then
 		-- NPC_3連撃:
-		-- ・自分の攻撃がガードされて弾かれた場合（"Recoil"）: 硬直解除直後に 0.5 秒だけガードする
+		-- ・自分の攻撃がガードされて弾かれた場合（"Recoil" / "JustRecoil"）: 硬直解除直後に 30F だけガードする
 		-- ・プレイヤーから攻撃を当てられた場合（hitKey ~= nil）: 硬直解除直後に 1 回だけ 3 連撃を返す
-		if hitKey == "Recoil" then
+		if hitKey == "Recoil" or hitKey == "JustRecoil" then
 			agent.pendingCounterCombo3 = false
 			agent.pendingCounterCombo3Guard = true
 		elseif hitKey ~= nil then
@@ -694,29 +1399,55 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 			agent.pendingCounterCombo3Guard = false
 		end
 		agent.pendingAfterSlash2 = false
+		agent.isRecoilStunned = false
+		agent.slashDodgeCancelStartAt = 0
+		agent.slashDodgeCancelUntil = 0
+		agent.plannedRecoilCancelAt = 0
 	else
 		-- プレイヤーの連撃を2発目まで喰らった場合のみ、硬直明けの50%ガード/50%2連撃分岐を予約する
 		agent.pendingAfterSlash2 = (hitKey == "Slash2")
+		-- 敵の3連撃を通常ガードで弾かれた場合のみ、確率で弾かれモーションをダッシュキャンセルする（ジャストガード "JustRecoil" はキャンセル不可）
+		if hitKey == "Recoil" and prevCancelUntil > 0 then
+			agent.isRecoilStunned = true
+			agent.slashDodgeCancelStartAt = math.min(agent.slashDodgeCancelStartAt, now)
+			agent.slashDodgeCancelUntil = math.max(prevCancelUntil, now + graceSec)
+			if canNpcUseDodge(agent, now) and math.random() < aiCfg.RECOIL_DASH_CANCEL_CHANCE then
+				agent.plannedRecoilCancelAt = now + randRange(1, CombatConfig.DODGE_SETTINGS.SLASH_CANCEL_GRACE_FRAMES) / FRAME_RATE
+			else
+				agent.plannedRecoilCancelAt = 0
+			end
+		else
+			agent.isRecoilStunned = false
+			agent.slashDodgeCancelStartAt = 0
+			agent.slashDodgeCancelUntil = 0
+			agent.plannedRecoilCancelAt = 0
+		end
 	end
 	agent.comboStep = 0
 	agent.isSuddenMidCombo = false
 	agent.comboLandedHit = false
 	agent.state = "Stunned"
-	-- よろけ中 1.5 秒以内に追撃を喰らった場合も、よろけを解除して新しい攻撃の硬直時間で上書きする
+	-- よろけ中 90F 以内に追撃を喰らった場合も、よろけを解除して新しい攻撃の硬直時間で上書きする
 	agent.stunEndTime = now + stunDuration
 	agent.model:SetAttribute("IsSlashing", false)
 	agent.model:SetAttribute("IsKicking", false)
+	agent.model:SetAttribute("IsParrying", false)
+	agent.model:SetAttribute("IsDodging", false)
+	agent.model:SetAttribute("IsInvincible", false)
 	agent.model:SetAttribute("IsRetreating", false)
 	agent.model:SetAttribute("ComboStep", 0)
+	if hooks and hooks.broadcastNpcDodgeEnd then
+		hooks.broadcastNpcDodgeEnd(agent.model)
+	end
 	agent.humanoid:Move(Vector3.zero, false)
 	agent.humanoid.WalkSpeed = 0
 
 	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
-		agent.activeAttackTrack:Stop(0.05)
+		agent.activeAttackTrack:Stop(3 / FRAME_RATE)
 	end
 end
 
-function CombatNpcAI.onGuardBlocked(model: Model, guardStun: number)
+function CombatNpcAI.onGuardBlocked(model: Model, guardStun: number, isJustGuard: boolean?)
 	local agent = agents[model]
 	if not agent or agent.dead then
 		return
@@ -725,15 +1456,23 @@ function CombatNpcAI.onGuardBlocked(model: Model, guardStun: number)
 	local aiCfg = CombatConfig.NPC_AI_SETTINGS
 	local now = os.clock()
 	agent.guardStunEndTime = math.max(agent.guardStunEndTime, now + guardStun)
+	agent.plannedParryAt = 0
 	agent.humanoid:Move(Vector3.zero, false)
 	agent.humanoid.WalkSpeed = 0
 	setWalkAnimPlaying(agent, false)
 
 	if agent.isCounterCombo3Dummy then
-		-- NPC_3連撃: 0.5 秒ガード中にプレイヤーの剣撃をガード成功したら、ガード硬直明けにそのまま 3 連撃で反撃する
+		-- NPC_3連撃: 30F ガード中にプレイヤーの剣撃をガード成功したら、ガード硬直明けにそのまま 3 連撃で反撃する
 		agent.pendingCounterCombo3 = true
 		agent.pendingCounterCombo3Guard = false
 		agent.forcedGuardUntil = 0
+		return
+	end
+
+	-- ジャストガード成功時は一定確率で 5F 以内にパリィを発動する
+	if isJustGuard and math.random() < aiCfg.PARRY_AFTER_JUST_GUARD_CHANCE then
+		agent.plannedParryAt = now + randRange(1, CombatConfig.PARRY_ATTACK.INPUT_WINDOW) / FRAME_RATE
+		agent.pendingCounterSlash = false
 		return
 	end
 
@@ -776,8 +1515,35 @@ function CombatNpcAI.register(model: Model)
 	end
 
 	local walkTrack = loadTrack(animator, aiCfg.WALK_ANIMATION_ID, Enum.AnimationPriority.Movement, true)
+	local locomotionTracks: { [string]: AnimationTrack } = {}
+	for name, animId in MOVE_CFG.ANIMATION_IDS do
+		if name ~= "Jump" then
+			local track = loadTrack(animator, animId, Enum.AnimationPriority.Movement, true)
+			if track then
+				locomotionTracks[name] = track
+			end
+		end
+	end
 	local guardTrack = loadTrack(animator, CombatConfig.GUARD_ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 	local kickTrack = loadTrack(animator, CombatConfig.KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local mmaKickTrack = loadTrack(animator, CombatConfig.MMA_KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local spinKickTrack = loadTrack(animator, CombatConfig.SPIN_KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local parryTrack = loadTrack(animator, CombatConfig.PARRY_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local breakShotTrack = loadTrack(animator, CombatConfig.BREAK_SHOT.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local dodgeTracks: { [string]: AnimationTrack } = {}
+	for dirKey, animId in CombatConfig.DODGE_SETTINGS.ANIMATION_IDS do
+		local track = loadTrack(animator, animId, Enum.AnimationPriority.Action3, false)
+		if track then
+			dodgeTracks[dirKey] = track
+		end
+	end
+	local dashAttackTracks: { [string]: AnimationTrack } = {}
+	for dirKey, dashCfg in CombatConfig.DASH_ATTACKS do
+		local track = loadTrack(animator, dashCfg.ANIMATION_ID, Enum.AnimationPriority.Action, false)
+		if track then
+			dashAttackTracks[dirKey] = track
+		end
+	end
 
 	local alignAtt = Instance.new("Attachment")
 	alignAtt.Name = "NpcFaceAttachment"
@@ -804,17 +1570,28 @@ function CombatNpcAI.register(model: Model)
 		alignAttachment = alignAtt,
 		alignOrientation = alignOri,
 		walkTrack = walkTrack,
+		locomotionTracks = locomotionTracks,
+		currentLocoName = nil,
+		currentLocoSpeed = 0,
 		guardTrack = guardTrack,
 		kickTrack = kickTrack,
+		mmaKickTrack = mmaKickTrack,
+		spinKickTrack = spinKickTrack,
+		parryTrack = parryTrack,
+		breakShotTrack = breakShotTrack,
 		slashTracks = slashTracks,
+		dodgeTracks = dodgeTracks,
+		dashAttackTracks = dashAttackTracks,
 		activeAttackTrack = nil,
 		attackToken = 0,
+		dodgeToken = 0,
 		isActivated = startActivated,
 		isCounterCombo3Dummy = isCounterCombo3Dummy,
 		pendingCounterCombo3 = false,
 		pendingCounterCombo3Guard = false,
 		state = "Idle",
 		isGuarding = false,
+		isSprinting = false,
 		comboStep = 0,
 		targetComboMax = 1,
 		isSuddenMidCombo = false,
@@ -823,20 +1600,35 @@ function CombatNpcAI.register(model: Model)
 		attackEndTime = 0,
 		retreatEndTime = 0,
 		slashWindowEndAt = 0,
+		slashDodgeCancelStartAt = 0,
+		slashDodgeCancelUntil = 0,
+		plannedSlashCancelAt = 0,
+		isRecoilStunned = false,
+		plannedRecoilCancelAt = 0,
+		dodgeDirKey = "Forward",
+		dodgeEndTime = 0,
+		dodgeCooldownUntil = 0,
+		invincibleUntil = 0,
+		plannedDashAttackAt = 0,
+		stamina = CombatConfig.STAMINA_SETTINGS.INITIAL_STAMINA,
+		isBurnout = false,
+		lastStaminaConsumeTime = 0,
+		sprintStaminaTimer = 0,
 		forcedGuardUntil = 0,
 		forcedNoGuardUntil = 0,
 		stunEndTime = 0,
 		guardStunEndTime = 0,
+		plannedParryAt = 0,
 		pendingCounterSlash = false,
 		pendingFollowupCombo3 = false,
 		pendingAfterSlash2 = false,
 		pendingSlash3Guard = nil,
 		playerGuardTime = 0,
-		playerGuardKickThreshold = randRange(aiCfg.PLAYER_GUARD_KICK_DELAY_MIN, aiCfg.PLAYER_GUARD_KICK_DELAY_MAX),
+		playerGuardKickThreshold = randRange(aiCfg.PLAYER_GUARD_KICK_DELAY_MIN, aiCfg.PLAYER_GUARD_KICK_DELAY_MAX) / FRAME_RATE,
 		kickCooldownUntil = 0,
-		nextDecisionAt = now + 0.8,
-		nextMidSuddenAt = now + randRange(aiCfg.MID_SUDDEN_COMBO_INTERVAL_MIN, aiCfg.MID_SUDDEN_COMBO_INTERVAL_MAX),
-		nextStrafeSwitchAt = now + 0.5,
+		nextDecisionAt = now + 48 / FRAME_RATE,
+		nextMidSuddenAt = now + randRange(aiCfg.MID_SUDDEN_COMBO_INTERVAL_MIN, aiCfg.MID_SUDDEN_COMBO_INTERVAL_MAX) / FRAME_RATE,
+		nextStrafeSwitchAt = now + 30 / FRAME_RATE,
 		midWalkNoGuard = (math.random() < aiCfg.MID_NO_GUARD_CHANCE),
 		strafeSign = 1,
 		depthBias = 0.65,
@@ -848,9 +1640,16 @@ function CombatNpcAI.register(model: Model)
 
 	model:SetAttribute("NpcActivated", startActivated)
 	model:SetAttribute("IsGuarding", false)
+	model:SetAttribute("GuardStartedAt", 0)
 	model:SetAttribute("IsSlashing", false)
 	model:SetAttribute("IsKicking", false)
+	model:SetAttribute("IsParrying", false)
+	model:SetAttribute("IsDodging", false)
+	model:SetAttribute("IsInvincible", false)
+	model:SetAttribute("IsSprinting", false)
 	model:SetAttribute("IsRetreating", false)
+	model:SetAttribute("Stamina", CombatConfig.STAMINA_SETTINGS.INITIAL_STAMINA)
+	model:SetAttribute("IsBurnout", false)
 	model:SetAttribute("ComboStep", 0)
 
 	humanoid.Died:Connect(function()
@@ -882,8 +1681,8 @@ function CombatNpcAI.register(model: Model)
 
 		-- 0.5. NPC_3連撃（CounterCombo3Dummy）専用ループ：
 		-- ・攻撃を当てられたとき: 硬直明けに 1 回だけ 3 連撃を出し、終了後は待機に戻る
-		-- ・自分の攻撃をガードされたとき: 弾かれ硬直が切れた瞬間に 0.5 秒だけガードする
-		-- ・その 0.5 秒ガード中にプレイヤーの剣撃をガード成功したとき: ガード硬直明けにそのまま 3 連撃で反撃する
+		-- ・自分の攻撃をガードされたとき: 弾かれ硬直が切れた瞬間に 30F だけガードする
+		-- ・その 30F ガード中にプレイヤーの剣撃をガード成功したとき: ガード硬直明けにそのまま 3 連撃で反撃する
 		if agent.isCounterCombo3Dummy then
 			local function getCounterDummyFaceDir(targetRoot: BasePart?): Vector3
 				local fDir = Vector3.new(rootPart.CFrame.LookVector.X, 0, rootPart.CFrame.LookVector.Z)
@@ -906,7 +1705,7 @@ function CombatNpcAI.register(model: Model)
 					return
 				end
 				if hooks and hooks.stopHitReaction then
-					hooks.stopHitReaction(agent.model, 0.10)
+					hooks.stopHitReaction(agent.model, 6 / FRAME_RATE)
 				end
 				local _, targetRoot = findNearestPlayerTarget(agent)
 				local fDir = getCounterDummyFaceDir(targetRoot)
@@ -914,7 +1713,7 @@ function CombatNpcAI.register(model: Model)
 					agent.pendingCounterCombo3Guard = false
 					agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, fDir)
 					agent.state = "ApproachGuard"
-					agent.forcedGuardUntil = curNow + COUNTER_COMBO3_RECOIL_GUARD_DURATION
+					agent.forcedGuardUntil = curNow + COUNTER_COMBO3_RECOIL_GUARD_DURATION / FRAME_RATE
 					setNpcGuard(agent, true)
 					return
 				end
@@ -946,14 +1745,14 @@ function CombatNpcAI.register(model: Model)
 				end
 				return
 			elseif curNow < agent.guardStunEndTime then
-				-- 0.5 秒ガード成功後の短いガード硬直中
+				-- 30F ガード成功後の短いガード硬直中
 				agent.humanoid:Move(Vector3.zero, false)
 				agent.humanoid.WalkSpeed = 0
 				setWalkAnimPlaying(agent, false)
 				setNpcGuard(agent, true)
 				return
 			elseif agent.pendingCounterCombo3 then
-				-- 0.5 秒ガードでプレイヤーの剣撃をガード成功した直後：そのまま 3 連撃で反撃
+				-- 30F ガードでプレイヤーの剣撃をガード成功した直後：そのまま 3 連撃で反撃
 				agent.pendingCounterCombo3 = false
 				local _, targetRoot = findNearestPlayerTarget(agent)
 				local fDir = getCounterDummyFaceDir(targetRoot)
@@ -961,7 +1760,7 @@ function CombatNpcAI.register(model: Model)
 				startNpcSlashStep(agent, 1, fDir, curNow, false)
 				return
 			elseif curNow < agent.forcedGuardUntil then
-				-- 弾かれ硬直明けの 0.5 秒間ガード維持
+				-- 弾かれ硬直明けの 30F ガード維持
 				local _, targetRoot = findNearestPlayerTarget(agent)
 				local fDir = getCounterDummyFaceDir(targetRoot)
 				agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, fDir)
@@ -981,17 +1780,41 @@ function CombatNpcAI.register(model: Model)
 			return
 		end
 
-		-- 1. 被弾・弾かれ硬直中
+		-- 1. 被弾・弾かれ硬直中（スタミナ自然回復は毎フレーム更新）
+		updateNpcStamina(agent, curNow, dt)
 		if agent.state == "Stunned" then
+			-- 3連撃をガードされて弾かれた直後：予約があれば弾かれモーションをダッシュキャンセルする
+			if
+				agent.isRecoilStunned
+				and agent.plannedRecoilCancelAt > 0
+				and curNow >= agent.plannedRecoilCancelAt
+				and curNow <= agent.slashDodgeCancelUntil
+				and canNpcUseDodge(agent, curNow)
+			then
+				agent.plannedRecoilCancelAt = 0
+				local _, tRoot = findNearestPlayerTarget(agent)
+				if tRoot then
+					local toT = Vector3.new(tRoot.Position.X - rootPart.Position.X, 0, tRoot.Position.Z - rootPart.Position.Z)
+					local fDir = if toT.Magnitude > 1e-4 then toT.Unit else Vector3.new(0, 0, -1)
+					local roll = math.random()
+					local dKey = if roll < 0.35 then "Left" elseif roll < 0.70 then "Right" else "Backward"
+					startNpcDodge(agent, dKey, fDir, curNow, true)
+					return
+				end
+			end
 			if curNow < agent.stunEndTime then
 				agent.humanoid:Move(Vector3.zero, false)
 				agent.humanoid.WalkSpeed = 0
 				return
 			end
+			agent.isRecoilStunned = false
+			agent.plannedRecoilCancelAt = 0
+			agent.slashDodgeCancelStartAt = 0
+			agent.slashDodgeCancelUntil = 0
 
 			-- 硬直解除：再生中のよろけ・やられモーションを停止し、3撃目（Slash3）への 80% ガード試行を最優先で処理
 			if hooks and hooks.stopHitReaction then
-				hooks.stopHitReaction(agent.model, 0.10)
+				hooks.stopHitReaction(agent.model, 6 / FRAME_RATE)
 			end
 			local targetChar, targetRoot, dist = findNearestPlayerTarget(agent)
 			if agent.pendingSlash3Guard ~= nil then
@@ -1007,16 +1830,16 @@ function CombatNpcAI.register(model: Model)
 						-- 80%: 即座にガードして3撃目の剣撃を防ぐ
 						agent.forcedNoGuardUntil = 0
 						agent.state = "ApproachGuard"
-						agent.forcedGuardUntil = curNow + cfg.SLASH3_GUARD_DURATION
+						agent.forcedGuardUntil = curNow + cfg.SLASH3_GUARD_DURATION / FRAME_RATE
 						setNpcGuard(agent, true)
 						return
 					else
 						-- 20%: ガードせず3撃目に備えない（無防備状態）
 						agent.forcedGuardUntil = 0
-						agent.forcedNoGuardUntil = curNow + cfg.SLASH3_GUARD_DURATION
+						agent.forcedNoGuardUntil = curNow + cfg.SLASH3_GUARD_DURATION / FRAME_RATE
 						agent.state = "ApproachOpen"
 						setNpcGuard(agent, false)
-						agent.nextDecisionAt = curNow + 0.35
+						agent.nextDecisionAt = curNow + 21 / FRAME_RATE
 						return
 					end
 				end
@@ -1032,7 +1855,7 @@ function CombatNpcAI.register(model: Model)
 					if math.random() < cfg.AFTER_SLASH2_GUARD_CHANCE then
 						-- 50%: 即座にガードして3発目を防ぐ
 						agent.state = "ApproachGuard"
-						agent.forcedGuardUntil = curNow + cfg.AFTER_SLASH2_GUARD_DURATION
+						agent.forcedGuardUntil = curNow + cfg.AFTER_SLASH2_GUARD_DURATION / FRAME_RATE
 						setNpcGuard(agent, true)
 						return
 					else
@@ -1045,7 +1868,7 @@ function CombatNpcAI.register(model: Model)
 			end
 
 			agent.state = if dist <= cfg.OPEN_STRAIGHT_RANGE then "ApproachGuard" else "ApproachOpen"
-			agent.nextDecisionAt = curNow + 0.35
+			agent.nextDecisionAt = curNow + 21 / FRAME_RATE
 		end
 
 		local targetChar, targetRoot, dist = findNearestPlayerTarget(agent)
@@ -1065,24 +1888,68 @@ function CombatNpcAI.register(model: Model)
 		local toTarget = Vector3.new(targetRoot.Position.X - rootPart.Position.X, 0, targetRoot.Position.Z - rootPart.Position.Z)
 		local faceDir = if toTarget.Magnitude > 1e-4 then toTarget.Unit else Vector3.new(0, 0, -1)
 
-		-- 2. 前蹴りモーション中
-		if agent.state == "Kicking" then
+		-- 2. 蹴り・パリィモーション中（前蹴り・回転蹴り・飛び回し蹴り・パリィ）
+		if agent.state == "Kicking" or agent.state == "Parrying" then
 			updateNpcLunge(agent, curNow, dt, targetRoot)
 			if curNow >= agent.attackEndTime then
 				stopNpcLunge(agent)
 				agent.model:SetAttribute("IsKicking", false)
+				agent.model:SetAttribute("IsParrying", false)
 
-				-- プレイヤーが蹴りで崩れたら、そのまま3連撃まで追撃する！
+				-- プレイヤーが蹴りでよろけ（ハートブレイク）たら、50%でブレイクショット／50%で3連撃追撃！
 				if agent.pendingFollowupCombo3 then
 					agent.pendingFollowupCombo3 = false
+					if
+						targetChar:GetAttribute("IsHeartbreak") == true
+						and dist <= CombatConfig.BREAK_SHOT.MAX_RANGE
+						and math.random() < cfg.BREAK_SHOT_FOLLOWUP_CHANCE
+					then
+						startNpcBreakShot(agent, targetChar, targetRoot, faceDir, curNow)
+						return
+					end
 					agent.targetComboMax = 3
 					startNpcSlashStep(agent, 1, faceDir, curNow)
 					return
 				end
 
 				agent.state = if dist <= cfg.OPEN_STRAIGHT_RANGE then "ApproachGuard" else "ApproachOpen"
-				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX)
-				agent.nextMidSuddenAt = curNow + randRange(cfg.MID_SUDDEN_COMBO_INTERVAL_MIN, cfg.MID_SUDDEN_COMBO_INTERVAL_MAX)
+				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX) / FRAME_RATE
+				agent.nextMidSuddenAt = curNow + randRange(cfg.MID_SUDDEN_COMBO_INTERVAL_MIN, cfg.MID_SUDDEN_COMBO_INTERVAL_MAX) / FRAME_RATE
+				pickNewFootwork(agent, curNow)
+			end
+			return
+		end
+
+		-- 2.5. ドッジ滑走中（15F間に予約があれば方向別のダッシュ攻撃へ転換し無敵即時解除）
+		if agent.state == "Dodging" then
+			agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDir)
+			updateNpcLunge(agent, curNow, dt, nil)
+			if agent.plannedDashAttackAt > 0 and curNow >= agent.plannedDashAttackAt and dist <= 15.0 then
+				startNpcDashAttack(agent, agent.dodgeDirKey, faceDir, curNow)
+				return
+			end
+			if curNow >= agent.dodgeEndTime then
+				stopNpcLunge(agent)
+				agent.plannedDashAttackAt = 0
+				agent.model:SetAttribute("IsDodging", false)
+				agent.state = if dist <= cfg.OPEN_STRAIGHT_RANGE then "ApproachGuard" else "ApproachOpen"
+				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX) / FRAME_RATE
+				pickNewFootwork(agent, curNow)
+			end
+			return
+		end
+
+		-- 2.6. ダッシュ攻撃 / ブレイクショット中
+		if agent.state == "DashAttacking" or agent.state == "BreakShotting" then
+			updateNpcLunge(agent, curNow, dt, targetRoot)
+			if curNow >= agent.attackEndTime then
+				stopNpcLunge(agent)
+				agent.slashWindowEndAt = 0
+				agent.model:SetAttribute("IsSlashing", false)
+				agent.model:SetAttribute("ComboStep", 0)
+				agent.state = if dist <= cfg.OPEN_STRAIGHT_RANGE then "ApproachGuard" else "ApproachOpen"
+				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX) / FRAME_RATE
+				agent.nextMidSuddenAt = curNow + randRange(cfg.MID_SUDDEN_COMBO_INTERVAL_MIN, cfg.MID_SUDDEN_COMBO_INTERVAL_MAX) / FRAME_RATE
 				pickNewFootwork(agent, curNow)
 			end
 			return
@@ -1091,6 +1958,21 @@ function CombatNpcAI.register(model: Model)
 		-- 3. 斬撃モーション＆連撃中
 		if agent.state == "Slashing" then
 			updateNpcLunge(agent, curNow, dt, targetRoot)
+
+			-- 3連撃の判定終了〜+5F でのダッシュキャンセル予約を実行
+			if
+				agent.plannedSlashCancelAt > 0
+				and curNow >= agent.plannedSlashCancelAt
+				and curNow >= agent.slashDodgeCancelStartAt
+				and curNow <= agent.slashDodgeCancelUntil
+				and canNpcUseDodge(agent, curNow)
+			then
+				agent.plannedSlashCancelAt = 0
+				local roll = math.random()
+				local dKey = if roll < 0.35 then "Left" elseif roll < 0.70 then "Right" else "Backward"
+				startNpcDodge(agent, dKey, faceDir, curNow, true)
+				return
+			end
 
 			-- 10〜5スタッドからの突然2連撃：2撃目のチェインタイミングで 30%/40%/30% 分岐
 			if agent.isSuddenMidCombo and agent.comboStep == 2 and curNow >= agent.canChainAt then
@@ -1104,8 +1986,12 @@ function CombatNpcAI.register(model: Model)
 						return
 					end
 				elseif roll < cfg.MID_COMBO_THIRD_HIT_CHANCE + cfg.MID_COMBO_KICK_CHANCE then
-					-- 40%: 前蹴りを出す
-					startNpcKick(agent, faceDir, curNow)
+					-- 40%: 蹴り（前蹴り or 飛び回し蹴り）を出す
+					if math.random() < 0.5 then
+						startNpcSpinKick(agent, faceDir, curNow)
+					else
+						startNpcKick(agent, faceDir, curNow)
+					end
 					return
 				else
 					-- 30%: 後ろに3スタッド下がる
@@ -1114,9 +2000,23 @@ function CombatNpcAI.register(model: Model)
 				end
 			end
 
-			-- 連撃派生チェック（1→2→3）
+			-- 連撃派生チェック（1→2→3、途中で回転蹴り / 飛び回し蹴りへの派生も混ぜる）
 			local maxChainDist = if agent.isSuddenMidCombo then (cfg.GUARD_STRAIGHT_RANGE + 2.0) else (cfg.ENGAGE_RANGE + 3.0)
 			if agent.comboStep < agent.targetComboMax and curNow >= agent.canChainAt and dist <= maxChainDist then
+				local pGuard = targetChar:GetAttribute("IsGuarding") == true
+				if not agent.isSuddenMidCombo and agent.comboStep == 1 and curNow >= agent.kickCooldownUntil then
+					local mmaChance = if pGuard then cfg.MMA_KICK_BRANCH_GUARD_CHANCE else cfg.MMA_KICK_BRANCH_CHANCE
+					if math.random() < mmaChance then
+						startNpcMmaKick(agent, faceDir, curNow)
+						return
+					end
+				elseif not agent.isSuddenMidCombo and agent.comboStep == 2 and curNow >= agent.kickCooldownUntil then
+					local spinChance = if pGuard then cfg.SPIN_KICK_BRANCH_GUARD_CHANCE else cfg.SPIN_KICK_BRANCH_CHANCE
+					if math.random() < spinChance then
+						startNpcSpinKick(agent, faceDir, curNow)
+						return
+					end
+				end
 				startNpcSlashStep(agent, agent.comboStep + 1, faceDir, curNow, agent.isSuddenMidCombo)
 				return
 			end
@@ -1127,11 +2027,14 @@ function CombatNpcAI.register(model: Model)
 				agent.isSuddenMidCombo = false
 				agent.comboLandedHit = false
 				agent.slashWindowEndAt = 0
+				agent.slashDodgeCancelStartAt = 0
+				agent.slashDodgeCancelUntil = 0
+				agent.plannedSlashCancelAt = 0
 				agent.model:SetAttribute("IsSlashing", false)
 				agent.model:SetAttribute("ComboStep", 0)
 				agent.state = if dist <= cfg.OPEN_STRAIGHT_RANGE then "ApproachGuard" else "ApproachOpen"
-				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX)
-				agent.nextMidSuddenAt = curNow + randRange(cfg.MID_SUDDEN_COMBO_INTERVAL_MIN, cfg.MID_SUDDEN_COMBO_INTERVAL_MAX)
+				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX) / FRAME_RATE
+				agent.nextMidSuddenAt = curNow + randRange(cfg.MID_SUDDEN_COMBO_INTERVAL_MIN, cfg.MID_SUDDEN_COMBO_INTERVAL_MAX) / FRAME_RATE
 				pickNewFootwork(agent, curNow)
 			end
 			return
@@ -1146,8 +2049,8 @@ function CombatNpcAI.register(model: Model)
 				setWalkAnimPlaying(agent, false)
 				agent.model:SetAttribute("IsRetreating", false)
 				agent.state = if dist <= cfg.OPEN_STRAIGHT_RANGE then "ApproachGuard" else "ApproachOpen"
-				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX)
-				agent.nextMidSuddenAt = curNow + randRange(cfg.MID_SUDDEN_COMBO_INTERVAL_MIN, cfg.MID_SUDDEN_COMBO_INTERVAL_MAX)
+				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX) / FRAME_RATE
+				agent.nextMidSuddenAt = curNow + randRange(cfg.MID_SUDDEN_COMBO_INTERVAL_MIN, cfg.MID_SUDDEN_COMBO_INTERVAL_MAX) / FRAME_RATE
 				pickNewFootwork(agent, curNow)
 			end
 			return
@@ -1156,13 +2059,21 @@ function CombatNpcAI.register(model: Model)
 		-- 常時プレイヤーの方へ滑らかに向き直す
 		agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDir)
 
-		-- 4. ガード硬直中（プレイヤーの剣撃を受けた直後の短い硬直）
+		-- 4. ガード硬直中（プレイヤーの剣撃を受けた直後の短い硬直／ジャストガード後 5F 以内ならパリィ発動可）
 		if curNow < agent.guardStunEndTime then
+			if agent.plannedParryAt > 0 and curNow >= agent.plannedParryAt then
+				agent.plannedParryAt = 0
+				if dist <= cfg.ENGAGE_RANGE + 2.5 then
+					startNpcParry(agent, faceDir, curNow)
+					return
+				end
+			end
 			agent.humanoid:Move(Vector3.zero, false)
 			agent.humanoid.WalkSpeed = 0
 			setWalkAnimPlaying(agent, false)
 			return
 		end
+		agent.plannedParryAt = 0
 
 		-- ガード成功直後の反撃剣撃
 		if agent.pendingCounterSlash then
@@ -1190,13 +2101,42 @@ function CombatNpcAI.register(model: Model)
 		local rightDir = Vector3.new(-faceDir.Z, 0, faceDir.X)
 
 		if dist > cfg.OPEN_STRAIGHT_RANGE and curNow >= agent.forcedGuardUntil then
-			-- 【15スタッド以遠】ガードせずにまっすぐプレイヤーへ向かう
+			-- 【15スタッド以遠】ガードせずにまっすぐプレイヤーへ向かう（スタミナに余裕があればスプリント接近）
+			local sCfg = CombatConfig.STAMINA_SETTINGS
+			local wantSprint = dist >= cfg.SPRINT_APPROACH_RANGE
+				and not agent.isBurnout
+				and agent.stamina >= cfg.SPRINT_MIN_STAMINA
 			agent.state = "ApproachOpen"
 			setNpcGuard(agent, false)
-			agent.humanoid.WalkSpeed = cfg.WALK_SPEED
-			agent.humanoid:Move(faceDir, false)
-			setWalkAnimPlaying(agent, true, 0.95)
+			if wantSprint then
+				agent.isSprinting = true
+				agent.model:SetAttribute("IsSprinting", true)
+				agent.humanoid.WalkSpeed = CombatConfig.SPRINT_SPEED
+				agent.sprintStaminaTimer += dt
+				if agent.sprintStaminaTimer >= sCfg.SPRINT_STAMINA_INTERVAL then
+					local count = math.floor(agent.sprintStaminaTimer / sCfg.SPRINT_STAMINA_INTERVAL)
+					agent.sprintStaminaTimer -= count * sCfg.SPRINT_STAMINA_INTERVAL
+					consumeNpcStamina(agent, count * sCfg.SPRINT_STAMINA_COST, curNow)
+				end
+				agent.humanoid:Move(faceDir, false)
+				updateNpcLocomotion(agent, faceDir, faceDir, true, false)
+			else
+				if agent.isSprinting then
+					agent.isSprinting = false
+					agent.sprintStaminaTimer = 0
+					agent.model:SetAttribute("IsSprinting", false)
+				end
+				agent.humanoid.WalkSpeed = cfg.WALK_SPEED
+				agent.humanoid:Move(faceDir, false)
+				updateNpcLocomotion(agent, faceDir, faceDir, false, false)
+			end
 			return
+		end
+
+		if agent.isSprinting then
+			agent.isSprinting = false
+			agent.sprintStaminaTimer = 0
+			agent.model:SetAttribute("IsSprinting", false)
 		end
 
 		if dist > cfg.GUARD_STRAIGHT_RANGE and curNow >= agent.forcedNoGuardUntil then
@@ -1205,14 +2145,20 @@ function CombatNpcAI.register(model: Model)
 			setNpcGuard(agent, true)
 			agent.humanoid.WalkSpeed = cfg.WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
 			agent.humanoid:Move(faceDir, false)
-			setWalkAnimPlaying(agent, true, 0.55)
+			updateNpcLocomotion(agent, faceDir, faceDir, false, true)
 			return
 		end
 
 		if dist > cfg.CLOSE_COMBAT_RANGE and curNow >= agent.forcedGuardUntil then
-			-- 【10〜5スタッド】前後左右ランダム移動（盾ガード／ノーガード歩行を混在）＋突然の2連撃
+			-- 【10〜5スタッド】前後左右ランダム移動（盾ガード／ノーガード歩行を混在）＋突然の2連撃／ドッジ差し込み
 			if curNow >= agent.nextMidSuddenAt and curNow >= agent.forcedNoGuardUntil then
-				agent.nextMidSuddenAt = curNow + randRange(cfg.MID_SUDDEN_COMBO_INTERVAL_MIN, cfg.MID_SUDDEN_COMBO_INTERVAL_MAX)
+				agent.nextMidSuddenAt = curNow + randRange(cfg.MID_SUDDEN_COMBO_INTERVAL_MIN, cfg.MID_SUDDEN_COMBO_INTERVAL_MAX) / FRAME_RATE
+				if canNpcUseDodge(agent, curNow) and math.random() < cfg.DODGE_NEUTRAL_CHANCE then
+					local dRoll = math.random()
+					local dKey = if dRoll < 0.45 then "Forward" elseif dRoll < 0.72 then "Left" else "Right"
+					startNpcDodge(agent, dKey, faceDir, curNow, true)
+					return
+				end
 				if math.random() < cfg.MID_SUDDEN_COMBO_CHANCE then
 					agent.targetComboMax = 2
 					startNpcSlashStep(agent, 1, faceDir, curNow, true)
@@ -1220,13 +2166,12 @@ function CombatNpcAI.register(model: Model)
 				end
 			end
 
-			local walkAnimSpeed = 0.55
-			if agent.midWalkNoGuard or curNow < agent.forcedNoGuardUntil then
+			local isMidGuarding = not (agent.midWalkNoGuard or curNow < agent.forcedNoGuardUntil)
+			if not isMidGuarding then
 				-- 盾を構えないで前後左右にランダム移動
 				agent.state = "ApproachOpen"
 				setNpcGuard(agent, false)
 				agent.humanoid.WalkSpeed = cfg.WALK_SPEED
-				walkAnimSpeed = 0.90
 			else
 				-- 盾を構えながら前後左右にランダム移動
 				agent.state = "ApproachGuard"
@@ -1237,16 +2182,17 @@ function CombatNpcAI.register(model: Model)
 			local midMove = faceDir * agent.depthBias + rightDir * (agent.strafeSign * 0.78)
 			if midMove.Magnitude > 0.1 then
 				agent.humanoid:Move(midMove.Unit, false)
-				setWalkAnimPlaying(agent, true, walkAnimSpeed)
+				updateNpcLocomotion(agent, midMove.Unit, faceDir, false, isMidGuarding)
 			else
 				agent.humanoid:Move(Vector3.zero, false)
-				setWalkAnimPlaying(agent, false)
+				stopNpcLocomotion(agent, LOCO_FADE_TIME)
 			end
 			return
 		end
 
 		-- 【5〜0スタッド】ガードしながら相手の方を向き、前後左右にランダム移動しつつ戦闘アルゴリズムを実行
-		if curNow < agent.forcedNoGuardUntil then
+		local isCloseGuarding = not (curNow < agent.forcedNoGuardUntil)
+		if not isCloseGuarding then
 			agent.state = "ApproachOpen"
 			setNpcGuard(agent, false)
 			agent.humanoid.WalkSpeed = cfg.WALK_SPEED
@@ -1257,6 +2203,14 @@ function CombatNpcAI.register(model: Model)
 		end
 
 		if curNow >= agent.forcedGuardUntil then
+			-- プレイヤーがハートブレイク中なら 50% でブレイクショットを発動
+			if targetChar:GetAttribute("IsHeartbreak") == true and dist <= CombatConfig.BREAK_SHOT.MAX_RANGE and curNow >= agent.nextDecisionAt then
+				if math.random() < cfg.BREAK_SHOT_FOLLOWUP_CHANCE then
+					startNpcBreakShot(agent, targetChar, targetRoot, faceDir, curNow)
+					return
+				end
+			end
+
 			-- プレイヤーがずっとガードし続けている場合は、たまに前蹴りを打つ
 			if
 				playerGuarding
@@ -1268,11 +2222,16 @@ function CombatNpcAI.register(model: Model)
 				return
 			end
 
-			-- 剣撃が届く間合いに入ったら一定間隔で通常剣撃も仕掛ける（ガード維持との駆け引き）
+			-- 剣撃が届く間合いに入ったら一定間隔で通常剣撃やドッジ駆け引きを仕掛ける
 			local playerAttacking = targetChar:GetAttribute("IsSlashing") == true
 				or targetChar:GetAttribute("IsKicking") == true
 			if dist <= cfg.ENGAGE_RANGE and not playerAttacking and curNow >= agent.nextDecisionAt then
-				if math.random() < cfg.NEUTRAL_SLASH_CHANCE then
+				if canNpcUseDodge(agent, curNow) and math.random() < (cfg.DODGE_NEUTRAL_CHANCE * 0.6) then
+					local dRoll = math.random()
+					local dKey = if dRoll < 0.35 then "Left" elseif dRoll < 0.70 then "Right" else "Backward"
+					startNpcDodge(agent, dKey, faceDir, curNow, true)
+					return
+				elseif math.random() < cfg.NEUTRAL_SLASH_CHANCE then
 					local maxStep = 1
 					if math.random() < cfg.COMBO2_CHANCE then
 						maxStep = 2
@@ -1284,7 +2243,7 @@ function CombatNpcAI.register(model: Model)
 					startNpcSlashStep(agent, 1, faceDir, curNow, false)
 					return
 				else
-					agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX)
+					agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX) / FRAME_RATE
 				end
 			end
 		end
@@ -1302,10 +2261,10 @@ function CombatNpcAI.register(model: Model)
 		local guardMove = faceDir * creepForward + rightDir * (agent.strafeSign * 0.78)
 		if guardMove.Magnitude > 0.1 then
 			agent.humanoid:Move(guardMove.Unit, false)
-			setWalkAnimPlaying(agent, true, 0.55)
+			updateNpcLocomotion(agent, guardMove.Unit, faceDir, false, isCloseGuarding)
 		else
 			agent.humanoid:Move(Vector3.zero, false)
-			setWalkAnimPlaying(agent, false)
+			stopNpcLocomotion(agent, LOCO_FADE_TIME)
 		end
 	end)
 end

@@ -26,8 +26,11 @@ local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
 local localPlayer = Players.LocalPlayer
 
 -- 定数
+local FRAME_RATE = CombatConfig.FRAME_RATE
 local MOVEMENT_CFG = CombatConfig.MOVEMENT_ANIMATIONS
 local ANIMATION_IDS = MOVEMENT_CFG.ANIMATION_IDS
+local MOVE_FADE_TIME = MOVEMENT_CFG.FADE_TIME / FRAME_RATE
+local JUMP_FADE_TIME = MOVEMENT_CFG.JUMP_FADE_TIME / FRAME_RATE
 
 -- 型定義
 type LoadedTrackEntry = {
@@ -91,6 +94,7 @@ local function isCombatActionBlockingMovement(character: Model, humanoid: Humano
 	if
 		character:GetAttribute("IsSlashing") == true
 		or character:GetAttribute("IsKicking") == true
+		or character:GetAttribute("IsParrying") == true
 		or character:GetAttribute("IsDodging") == true
 		or character:GetAttribute("IsStunned") == true
 		or character:GetAttribute("IsGuardStunned") == true
@@ -117,7 +121,7 @@ local function stopCurrentMovementAnim(fadeTime: number?)
 	if currentAnimName and bundle then
 		local entry = bundle.tracks[currentAnimName]
 		if entry and entry.track.IsPlaying then
-			entry.track:Stop(fadeTime or MOVEMENT_CFG.FADE_TIME)
+			entry.track:Stop(fadeTime or MOVE_FADE_TIME)
 		end
 	end
 	currentAnimName = nil
@@ -129,7 +133,7 @@ local function stopJumpAnim(fadeTime: number?)
 	if bundle then
 		local jumpEntry = bundle.tracks.Jump
 		if jumpEntry and jumpEntry.track.IsPlaying then
-			jumpEntry.track:Stop(fadeTime or MOVEMENT_CFG.JUMP_FADE_TIME)
+			jumpEntry.track:Stop(fadeTime or JUMP_FADE_TIME)
 		end
 	end
 end
@@ -272,11 +276,11 @@ local function bindCharacter(character: Model)
 			end
 
 			isJumping = true
-			stopCurrentMovementAnim(MOVEMENT_CFG.JUMP_FADE_TIME)
+			stopCurrentMovementAnim(JUMP_FADE_TIME)
 
 			local jumpEntry = bundle.tracks.Jump
 			if jumpEntry then
-				jumpEntry.track:Play(MOVEMENT_CFG.JUMP_FADE_TIME)
+				jumpEntry.track:Play(JUMP_FADE_TIME)
 				jumpEntry.track:AdjustSpeed(MOVEMENT_CFG.JUMP_SPEED)
 			end
 		elseif
@@ -326,10 +330,10 @@ RunService.RenderStepped:Connect(function()
 
 	-- 攻撃・蹴り・ドッジ・硬直中などは移動/ジャンプモーションを停止
 	if isCombatActionBlockingMovement(character, humanoid) then
-		stopCurrentMovementAnim(0.08)
+		stopCurrentMovementAnim(JUMP_FADE_TIME)
 		if isJumping then
 			isJumping = false
-			stopJumpAnim(0.08)
+			stopJumpAnim(JUMP_FADE_TIME)
 		end
 		return
 	end
@@ -360,21 +364,21 @@ RunService.RenderStepped:Connect(function()
 
 		local entry = bundle.tracks[animName]
 		if not entry then
-			stopCurrentMovementAnim(MOVEMENT_CFG.FADE_TIME)
+			stopCurrentMovementAnim(MOVE_FADE_TIME)
 			return
 		end
 
 		if currentAnimName ~= animName or not entry.track.IsPlaying then
-			stopCurrentMovementAnim(MOVEMENT_CFG.FADE_TIME)
+			stopCurrentMovementAnim(MOVE_FADE_TIME)
 			currentAnimName = animName
 			currentAnimSpeed = targetSpeed
-			entry.track:Play(MOVEMENT_CFG.FADE_TIME, 1, targetSpeed)
+			entry.track:Play(MOVE_FADE_TIME, 1, targetSpeed)
 			entry.track:AdjustWeight(1)
 		elseif math.abs(currentAnimSpeed - targetSpeed) > 1e-3 then
 			currentAnimSpeed = targetSpeed
 			entry.track:AdjustSpeed(targetSpeed)
 		end
 	else
-		stopCurrentMovementAnim(MOVEMENT_CFG.FADE_TIME)
+		stopCurrentMovementAnim(MOVE_FADE_TIME)
 	end
 end)

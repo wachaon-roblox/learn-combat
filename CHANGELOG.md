@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-20
+
+### Added
+
+- **方向別ダッシュ攻撃＆ 3 連撃／ガード弾かれダッシュキャンセル**
+  - ドッジ（ダッシュ）中に左クリックで転換時の無敵を即解除して発動する方向別ダッシュ攻撃を実装（前方: `突き` `6.0` スタッド前進・`44F`・ダメージ `20`／左右: `回転足払い` `12.0` スタッド前進・`42F`・ダメージ `25`／後方: `回転斬り上げ` `10.0` スタッド前進・`46F`・ダメージ `30`）（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+  - 通常 3 連撃の攻撃判定開始〜判定終了後 `5F`（およびガード弾かれ直後 `5F`）のダッシュキャンセルを実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+- **ジャストガード（`5F` 受付・発光・硬直延長）＆ パリィ（`5F` 反撃・ガード不能・よろけ）**
+  - 非ガードからガード移行後 `5F` 以内に技を防ぐと **ジャストガード** が発動し、ガード側が金白色で軽く発光（`18F`）・高めの金属音＋`JUST GUARD!` 表示、攻撃側の弾かれ硬直を通常 `33F` から `+10F`（計 `43F`）へ延長かつダッシュキャンセル不可とする仕様を実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatNpcAI.luau`, `CombatClient.client.luau`）
+  - 3 連撃の 2 発目通常ヒット硬直（`Medium.STUN_DURATION`）を `31F`（持続後半ヒット時も `37F` 基準へ補正）に調整し、最速 3 撃目（`40F`）に対する硬直明け最速ガードが確実に `5F` 以内のジャストガードになるよう調整（2 発目カウンターヒット `41F` からの 3 撃目連続ヒットは維持）
+  - ジャストガード成功後 `5F` 以内の左クリックでガード硬直・ガード状態を即キャンセルして発動する **パリィ**（`パリィ` `rbxassetid://88199350799690` / `1.5x` 約 `51F` / 判定 `11F〜24F` / ダメージ `10` / ガード不能 / よろけ `90F` ハートブレイク付与 / 剣撃モーション中にもヒット可能）を実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatNpcAI.luau`, `CombatClient.client.luau`, `MovementAnimation.client.luau`）
+- **ブレイクショットの画面暗転＆ `10°` 傾き解除ライン・かすめ発動システム**
+  - 射程内（`8.0` スタッド以内）の相手によろけが発生している間、画面全体を暗転（フェードイン `5F`／フェードアウト `8F`）し、中央クロスヘアから時計回り `10°` 傾けたラインのみ暗転解除する UI（`BreakShotOverlayGui`）を実装（`CombatConfig.luau`, `CombatClient.client.luau`）
+  - 暗転解除ライン幅のハードコードを廃止し、Player／Character のステータス Attribute（`BreakShotSlitWidthScale` / `BreakShotSlitWidthPx`）から見た目と判定幅を動的に変更可能に
+  - `10°` 解除ラインがハートをかすめた（重なり／素早い横切り通過）後にハートが白→赤へ切り替わり、通り過ぎた後や重ねた状態でも左クリックでブレイクショットが発動するかすめ判定および蹴り・パリィ硬直中の先行入力予約を実装
+- **戦闘 NPC（`敵`）のプレイヤーアクション全対応**
+  - `敵` NPC が `回転蹴り`・`飛び回し蹴り`・`ブレイクショット`・4 方向ドッジ（スタミナ／バーンアウト管理含む）・方向別ダッシュ攻撃・剣撃／弾かれダッシュキャンセル・ジャストガード後パリィ・8 方向歩行＆スプリント接近を使用できるよう拡張（`CombatConfig.luau`, `CombatNpcAI.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+- **アニメーションアセット追加**
+  - `animations/回転蹴り.rbxm`, `animations/ジャンプ蹴り.rbxm`, `animations/回転足払い.rbxm`, `animations/突き.rbxm`, `animations/回転斬り上げ.rbxm`, `animations/パリィ.rbxm` を追加
+
+### Changed
+
+- **全戦闘スクリプトの 60F 整数フレーム管理化**
+  - `CombatConfig.FRAME_RATE = 60` を基準に、技・アクション・当たり判定・硬直・ガード・フェード・クールダウン・AI 待機などの時間設定を秒から整数フレームへ統一し、`フレーム数 / FRAME_RATE`（再生速度倍率ありは `FRAME_RATE * speed`）で計算するよう全面改修（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatNpcAI.luau`, `CombatClient.client.luau`, `MovementAnimation.client.luau`）
+- **モーション差し替え・名称変更**
+  - 3 連撃の 3 段目（`Slash3`）を新 `回転水平斬り`（`rbxassetid://119427418420578` / `42F` / 判定 `20F〜27F`）へ差し替え、`animations/回転水平斬り.rbxm` を更新
+  - 旧 `Mma Kick_R6_Custom` を `回転蹴り`、旧 `Kicking_R6_Custom` を `ジャンプ蹴り`、旧 `回転水平斬り` を `回転足払い` へ改称
+- **ドッジ（ダッシュ）の操作拡張**
+  - `Q` キー（`Enum.KeyCode.Q`）でもドッジ発動・ダッシュキャンセル・長押しスプリントを行えるように対応し、方向キー無入力時のドッジ方向を前方から後方（`Backward`）へ変更（`CombatClient.client.luau`）
+- **3 連撃・蹴り派生のディレイ入力禁止**
+  - `COMBO_RESET_WINDOW = 0`・`COMBO_BUFFER_RATIO = 0.20`（1 撃目 `15F` / 2 撃目 `14F` 受付）とし、`CANCEL_TIME` 到達前の先行入力のみ次段（剣連撃・回転蹴り・飛び回し蹴り）へ繋がり、遅延入力での連撃継続を不可に変更（`CombatConfig.luau`, `CombatClient.client.luau`, `CombatServer.server.luau`）
+- **`敵` NPC の増殖条件変更**
+  - プレイヤーにダメージを与えられずに死亡した際の増殖条件を「1 回」から「2 回連続（`NO_DAMAGE_DEATHS_TO_MULTIPLY = 2`）」へ変更（`CombatConfig.luau`, `CombatServer.server.luau`）
+
+### Removed
+
+- `animations/Mma Kick_R6_Custom.rbxm`（`animations/回転蹴り.rbxm` への改称・置換のため削除）
+
 ## [0.6.0] - 2026-12-19
 
 ### Added
