@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-21
+
+### Changed
+
+- **ジャストガード時の攻撃側弾かれ演出を `10F` 振りかぶりヒットストップ化**
+  - ジャストガードされた側の総硬直（`43F`）は変えず、増加分 `10F` を攻撃モーションの振りかぶりヒットストップ（`4F` 逆再生 `-0.35x` ＋ `6F` 停止 `0x`）に割り当て、その後通常の弾かれモーション `33F`（`HitReact_Small`＋押し戻し）へ遷移するよう変更（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatNpcAI.luau`, `CombatClient.client.luau`）
+  - パリィ等の追撃を受けた際はヒットストップをトークン管理で即時中断し、プレイヤー・NPC 双方へ適用
+
+### Fixed
+
+- **ダッシュ攻撃およびダッシュキャンセル後にジャンプ不能になる不具合を修正**
+  - `executeLocalDashAttack` および剣撃からのダッシュキャンセル時に `stopActiveLunge(true)` を先行呼び出しした際、元のジャンプ有効状態（`Enum.HumanoidStateType.Jumping`）が失われてリスポーンまでジャンプ不可になっていた問題を、`savedJumpEnabledBeforeLunge` による退避・復元処理で修正（`CombatClient.client.luau`）
+
 ## [0.7.1] - 2026-12-20
 
 ### Added

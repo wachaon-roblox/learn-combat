@@ -133,6 +133,7 @@ local isLocalGuarding = false
 local isLocalSprinting = false
 local sprintStaminaTimer = 0.0
 local activeLunge: ActiveLungeState? = nil
+local savedJumpEnabledBeforeLunge: boolean? = nil
 
 local localComboStep = 0
 local localAttackStartTime = 0
@@ -141,6 +142,7 @@ local localCanChainAt = 0
 local localComboResetAt = 0
 local localFinishCooldownUntil = 0
 local localStunnedUntil = 0
+local localHitReactToken = 0
 local isLocalRecoilStunned = false
 local localGuardStunnedUntil = 0
 local localParryWindowUntil = 0
@@ -522,6 +524,7 @@ end)
 
 local function stopActiveLunge(keepMovementLocked: boolean?, wasNaturalCompletion: boolean?)
 	local lunge = activeLunge
+	local restoreJumpEnabled: boolean
 	if not lunge then
 		return
 	end
@@ -544,12 +547,19 @@ local function stopActiveLunge(keepMovementLocked: boolean?, wasNaturalCompletio
 	end
 
 	if keepMovementLocked then
+		-- ダッシュ攻撃やダッシュキャンセル等で直後に次の踏み込みへ切り替える際も、元のジャンプ有効状態を失わないよう退避する
+		if savedJumpEnabledBeforeLunge == nil then
+			savedJumpEnabledBeforeLunge = lunge.jumpWasEnabled
+		end
 		return
 	end
 
+	restoreJumpEnabled = if savedJumpEnabledBeforeLunge ~= nil then savedJumpEnabledBeforeLunge else lunge.jumpWasEnabled
+	savedJumpEnabledBeforeLunge = nil
+
 	if lunge.humanoid.Parent and lunge.humanoid.Health > 0 then
 		if CombatConfig.SLASH_LOCK_JUMP then
-			lunge.humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, lunge.jumpWasEnabled)
+			lunge.humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, restoreJumpEnabled)
 		end
 		local now = os.clock()
 		if now >= localStunnedUntil and now >= localGuardStunnedUntil then
@@ -684,14 +694,22 @@ end
 
 local function startLocalLunge(character: Model, params: LungeParams, startTime: number)
 	local prevJumpEnabled: boolean? = nil
+	local rootPart: Instance?
+	local humanoid: Humanoid?
 	if activeLunge and activeLunge.character == character then
 		prevJumpEnabled = activeLunge.jumpWasEnabled
+	elseif savedJumpEnabledBeforeLunge ~= nil then
+		prevJumpEnabled = savedJumpEnabledBeforeLunge
 	end
 	stopActiveLunge(true)
+	savedJumpEnabledBeforeLunge = nil
 
-	local rootPart = character:FindFirstChild("HumanoidRootPart")
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	rootPart = character:FindFirstChild("HumanoidRootPart")
+	humanoid = character:FindFirstChildOfClass("Humanoid")
 	if not rootPart or not rootPart:IsA("BasePart") or not humanoid or humanoid.Health <= 0 then
+		if humanoid and humanoid.Parent and humanoid.Health > 0 and prevJumpEnabled ~= nil and CombatConfig.SLASH_LOCK_JUMP then
+			humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, prevJumpEnabled)
+		end
 		return
 	end
 
@@ -1563,6 +1581,7 @@ end
 
 local function onLocalCharacterAdded(character: Model)
 	stopActiveLunge(false)
+	savedJumpEnabledBeforeLunge = nil
 	stopLocalSprint(false, true)
 	localPlayer:SetAttribute("IsDashing", false)
 	localBundle = nil
@@ -1575,6 +1594,7 @@ local function onLocalCharacterAdded(character: Model)
 	localComboResetAt = 0
 	localFinishCooldownUntil = 0
 	localStunnedUntil = 0
+	localHitReactToken += 1
 	isLocalRecoilStunned = false
 	localGuardStunnedUntil = 0
 	localParryWindowUntil = 0
@@ -2628,15 +2648,23 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		end
 	elseif action == "HitReact" or action == "AttackRecoil" or action == "JustAttackRecoil" then
 		-- 被弾 または 盾に弾かれたとき: 攻撃・前進・ガードを即座に中断して硬直＋モーション＋押し戻し
-		-- ※ ジャストガードされた場合（"JustAttackRecoil"）は +10F 延長硬直かつダッシュキャンセル不可
+		-- ※ ジャストガードされた場合（"JustAttackRecoil"）は 10F 振りかぶりヒットストップ＋33F 通常弾かれ（計 43F・ダッシュキャンセル不可）
 		local reactionKey = if typeof(arg1) == "string" then arg1 else "Small"
 		local stunDuration = if typeof(arg2) == "number" then arg2 else 15 / FRAME_RATE
 		local pushDir = if typeof(arg3) == "Vector3" then arg3 else Vector3.zero
 		local pushSpeed = if typeof(arg4) == "number" then arg4 else 0
 		local pushDuration = if typeof(arg5) == "number" then arg5 else 0
+		local isJustRecoil = (action == "JustAttackRecoil")
+		local guardCfg = CombatConfig.GUARD_SETTINGS
+		local hitstopSec = if isJustRecoil then (guardCfg.JUST_GUARD_HITSTOP_FRAMES / FRAME_RATE) else 0
+		local recoilAnimDuration = if isJustRecoil
+			then math.max(6 / FRAME_RATE, stunDuration - hitstopSec)
+			else stunDuration
 
 		-- よろけ中 90F 以内に追撃を喰らった場合も、よろけを解除して新しい攻撃の硬直時間で上書きする
 		local now = os.clock()
+		localHitReactToken += 1
+		local myHitReactToken = localHitReactToken
 		localStunnedUntil = now + stunDuration
 		localParryWindowUntil = 0
 		if action == "AttackRecoil" and localSlashDodgeCancelUntil > 0 then
@@ -2671,34 +2699,58 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		end
 
 		local bundle = localBundle
-		if bundle then
-			if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
-				bundle.activeAttackTrack:Stop(3 / FRAME_RATE)
+		local function playRecoilReactionAndPushback()
+			if localHitReactToken ~= myHitReactToken then
+				return
 			end
-			for _, oldTrack in bundle.dodgeTracks do
-				if oldTrack.IsPlaying then
-					oldTrack:Stop(3 / FRAME_RATE)
+			if bundle then
+				if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
+					bundle.activeAttackTrack:Stop(2 / FRAME_RATE)
+				end
+				for _, oldTrack in bundle.dodgeTracks do
+					if oldTrack.IsPlaying then
+						oldTrack:Stop(3 / FRAME_RATE)
+					end
+				end
+				for _, oldTrack in bundle.hitReactTracks do
+					if oldTrack.IsPlaying then
+						oldTrack:Stop(3 / FRAME_RATE)
+					end
+				end
+				local track = bundle.hitReactTracks[reactionKey]
+				if track then
+					local playSpeed = 1
+					if reactionKey ~= "FaceCrumple" and reactionKey ~= "Blowback" then
+						local reactionCfg = CombatConfig.getHitReactionConfig(reactionKey :: CombatConfig.HitReactionKey)
+						playSpeed = math.clamp((reactionCfg.DURATION / FRAME_RATE) / math.max(recoilAnimDuration, 6 / FRAME_RATE), 0.50, 1.25)
+					end
+					track:Play(3 / FRAME_RATE, 1, playSpeed)
+					track:AdjustSpeed(playSpeed)
 				end
 			end
-			for _, oldTrack in bundle.hitReactTracks do
-				if oldTrack.IsPlaying then
-					oldTrack:Stop(3 / FRAME_RATE)
-				end
-			end
-			local track = bundle.hitReactTracks[reactionKey]
-			if track then
-				local playSpeed = 1
-				if reactionKey ~= "FaceCrumple" and reactionKey ~= "Blowback" then
-					local reactionCfg = CombatConfig.getHitReactionConfig(reactionKey :: CombatConfig.HitReactionKey)
-					playSpeed = math.clamp((reactionCfg.DURATION / FRAME_RATE) / math.max(stunDuration, 6 / FRAME_RATE), 0.50, 1.25)
-				end
-				track:Play(3 / FRAME_RATE, 1, playSpeed)
-				track:AdjustSpeed(playSpeed)
+
+			if pushSpeed > 0 and pushDuration > 0 then
+				applyLocalPushback(pushDir, pushSpeed, pushDuration)
 			end
 		end
 
-		if pushSpeed > 0 and pushDuration > 0 then
-			applyLocalPushback(pushDir, pushSpeed, pushDuration)
+		if isJustRecoil and hitstopSec > 0 then
+			-- 10F ヒットストップ風振りかぶり：冒頭 4F はわずかに逆再生（振りかぶり戻し）、残り 6F は完全静止してから通常弾かれへ移行
+			local frozenTrack = if bundle and bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying
+				then bundle.activeAttackTrack
+				else nil
+			if frozenTrack then
+				local pullbackSec = math.min(guardCfg.JUST_GUARD_HITSTOP_PULLBACK_FRAMES, guardCfg.JUST_GUARD_HITSTOP_FRAMES) / FRAME_RATE
+				frozenTrack:AdjustSpeed(guardCfg.JUST_GUARD_HITSTOP_PULLBACK_SPEED)
+				task.delay(pullbackSec, function()
+					if localHitReactToken == myHitReactToken and frozenTrack.IsPlaying then
+						frozenTrack:AdjustSpeed(0)
+					end
+				end)
+			end
+			task.delay(hitstopSec, playRecoilReactionAndPushback)
+		else
+			playRecoilReactionAndPushback()
 		end
 	elseif action == "GuardBlocked" then
 		-- 盾ガード成功: 短いガード硬直＋微量のガードバック（ジャストガード時は 5F のパリィ受付を付与）

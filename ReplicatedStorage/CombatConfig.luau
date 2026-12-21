@@ -247,7 +247,10 @@ local CombatConfig = {
 		ATTACKER_RECOIL_PUSHBACK_DURATION = 6, -- 反動継続時間 [F]
 		-- ジャストガード設定（ガード操作開始から JUST_GUARD_WINDOW 以内にガードすると発動）
 		JUST_GUARD_WINDOW = 5, -- ジャストガード成立ウィンドウ [F]
-		JUST_GUARD_ATTACKER_EXTRA_STUN = 10, -- ジャストガード時に攻撃側へ追加する弾かれ硬直 [F]（計 43F・有利 +33F）
+		JUST_GUARD_HITSTOP_FRAMES = 10, -- ジャストガード時に攻撃側へ設ける振りかぶりヒットストップ時間 [F]（＋通常弾かれ 33F ＝ 全体 43F）
+		JUST_GUARD_HITSTOP_PULLBACK_FRAMES = 4, -- ヒットストップ冒頭で攻撃モーションをわずかに振りかぶり方向へ戻す時間 [F]（残り 6F は完全停止）
+		JUST_GUARD_HITSTOP_PULLBACK_SPEED = -0.35, -- 振りかぶり逆再生の速度倍率
+		JUST_GUARD_ATTACKER_EXTRA_STUN = 10, -- 互換参照用（JUST_GUARD_HITSTOP_FRAMES と同値 [F]）
 		JUST_GUARD_FLASH_DURATION = 18, -- ジャストガード成功時にガード側が軽く光る演出時間 [F]
 	},
 

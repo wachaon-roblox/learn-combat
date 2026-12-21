@@ -107,6 +107,7 @@ local extraCombatNpcCount = 0
 local lastHitDirection: { [Model]: Vector3 } = {}
 local ragdolledModels: { [Model]: boolean } = {}
 local npcKnockbackTokens: { [BasePart]: number } = {}
+local npcJustRecoilTokens: { [Model]: number } = {}
 local heartbreakTokens: { [Model]: number } = {}
 
 local function isProtectedTrainingRig(model: Model): boolean
@@ -1093,7 +1094,7 @@ local function applyHitToTarget(
 	-- =========================================================================
 	-- 剣撃を盾でガードした場合：ダメージ軽減（デフォルト0）、ガード側へ微量ガードバック＆短い硬直、
 	-- 攻撃側へ長い弾かれ硬直（＝ガード側が明確に有利！）
-	-- ガード開始から 5F 以内のガード成功時はジャストガードとなり、攻撃側の硬直を +10F 延長＆ダッシュキャンセル不可にする
+	-- ガード開始から 5F 以内のガード成功時はジャストガードとなり、攻撃側へ 10F 振りかぶりヒットストップ＋通常弾かれ 33F（計 43F・ダッシュキャンセル不可）を適用
 	-- =========================================================================
 	if blocked then
 		local guardStartedAt = targetModel:GetAttribute("GuardStartedAt")
@@ -1103,10 +1104,11 @@ local function applyHitToTarget(
 			and ((os.clock() - guardStartedAt) <= justGuardWindow)
 		local defenderGuardStun = guardCfg.DEFENDER_GUARD_STUN / FRAME_RATE
 		local guardPushbackDuration = guardCfg.GUARD_PUSHBACK_DURATION / FRAME_RATE
-		local extraRecoilStun = if isJustGuard
-			then (guardCfg.JUST_GUARD_ATTACKER_EXTRA_STUN / FRAME_RATE)
+		local hitstopDuration = if isJustGuard
+			then (guardCfg.JUST_GUARD_HITSTOP_FRAMES / FRAME_RATE)
 			else 0
-		local attackerRecoilStun = (guardCfg.ATTACKER_RECOIL_STUN / FRAME_RATE) + extraRecoilStun
+		local baseRecoilStun = guardCfg.ATTACKER_RECOIL_STUN / FRAME_RATE
+		local attackerRecoilStun = baseRecoilStun + hitstopDuration
 		local attackerRecoilPushbackDuration = guardCfg.ATTACKER_RECOIL_PUSHBACK_DURATION / FRAME_RATE
 		local recoilEventName = if isJustGuard then "JustAttackRecoil" else "AttackRecoil"
 		local npcRecoilKey = if isJustGuard then "JustRecoil" else "Recoil"
@@ -1160,7 +1162,7 @@ local function applyHitToTarget(
 			onAutoGuardDummyBlocked(targetModel, defenderGuardStun)
 		end
 
-		-- 2. 攻撃側を弾き、長い弾かれ硬直を適用（攻撃中断＋ガード側有利フレーム発生！ジャストガード時は +10F ＆ダッシュキャンセル不可）
+		-- 2. 攻撃側を弾き、硬直を適用（ジャストガード時は 10F 振りかぶりヒットストップ＋33F 通常弾かれ＝計 43F・ダッシュキャンセル不可）
 		if attackerPlayer then
 			applyStunToPlayer(
 				attackerPlayer,
@@ -1173,18 +1175,33 @@ local function applyHitToTarget(
 				recoilEventName
 			)
 		else
+			local recoilToken = (npcJustRecoilTokens[attackerChar] or 0) + 1
+			npcJustRecoilTokens[attackerChar] = recoilToken
 			CombatNpcAI.onStunned(attackerChar, attackerRecoilStun, npcRecoilKey)
-			if attackerRoot and attackerRoot:IsA("BasePart") then
-				applyServerKnockback(
-					attackerRoot,
-					-pushDir,
-					guardCfg.ATTACKER_RECOIL_PUSHBACK_SPEED,
-					attackerRecoilPushbackDuration
-				)
+
+			local function startNpcRecoilPhase()
+				if npcJustRecoilTokens[attackerChar] ~= recoilToken or not attackerChar.Parent then
+					return
+				end
+				local attackerHum = attackerChar:FindFirstChildOfClass("Humanoid")
+				if not attackerHum or attackerHum.Health <= 0 then
+					return
+				end
+				if attackerRoot and attackerRoot:IsA("BasePart") and attackerRoot.Parent then
+					applyServerKnockback(
+						attackerRoot,
+						-pushDir,
+						guardCfg.ATTACKER_RECOIL_PUSHBACK_SPEED,
+						attackerRecoilPushbackDuration
+					)
+				end
+				playNpcHitReaction(attackerChar, attackerHum, guardCfg.ATTACKER_RECOIL_REACTION, baseRecoilStun)
 			end
-			local attackerHum = attackerChar:FindFirstChildOfClass("Humanoid")
-			if attackerHum and attackerHum.Health > 0 then
-				playNpcHitReaction(attackerChar, attackerHum, guardCfg.ATTACKER_RECOIL_REACTION, attackerRecoilStun)
+
+			if isJustGuard and hitstopDuration > 0 then
+				task.delay(hitstopDuration, startNpcRecoilPhase)
+			else
+				startNpcRecoilPhase()
 			end
 		end
 
@@ -1268,6 +1285,8 @@ local function applyHitToTarget(
 			CombatNpcAI.notifyPlayerHitNpc(targetModel)
 		end
 		if targetAlive then
+			-- 10F ヒットストップ中にパリィ等で割り込まれた場合、遅延予約されていた弾かれモーションを無効化する
+			npcJustRecoilTokens[targetModel] = (npcJustRecoilTokens[targetModel] or 0) + 1
 			CombatNpcAI.onStunned(targetModel, appliedStunDuration, hitKey)
 			onAutoGuardDummyStunned(targetModel, appliedStunDuration)
 			if targetRoot and targetRoot:IsA("BasePart") then

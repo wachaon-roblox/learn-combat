@@ -73,6 +73,7 @@ type NpcAgent = {
 	activeAttackTrack: AnimationTrack?,
 	attackToken: number,
 	dodgeToken: number,
+	stunToken: number,
 	isActivated: boolean,
 	isCounterCombo3Dummy: boolean,
 	pendingCounterCombo3: boolean,
@@ -1366,10 +1367,13 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 
 	local now = os.clock()
 	local aiCfg = CombatConfig.NPC_AI_SETTINGS
+	local guardCfg = CombatConfig.GUARD_SETTINGS
 	local graceSec = CombatConfig.DODGE_SETTINGS.SLASH_CANCEL_GRACE_FRAMES / FRAME_RATE
 	local prevCancelUntil = agent.slashDodgeCancelUntil
 	agent.attackToken += 1 -- 実行中の当たり判定を即座に中断
 	agent.dodgeToken += 1
+	agent.stunToken += 1
+	local myStunToken = agent.stunToken
 	agent.invincibleUntil = 0
 	agent.dodgeEndTime = 0
 	agent.plannedDashAttackAt = 0
@@ -1443,7 +1447,25 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 	agent.humanoid.WalkSpeed = 0
 
 	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
-		agent.activeAttackTrack:Stop(3 / FRAME_RATE)
+		if hitKey == "JustRecoil" and guardCfg.JUST_GUARD_HITSTOP_FRAMES > 0 then
+			-- ジャストガード時は攻撃モーションを即停止せず、10F 間の振りかぶりヒットストップ（4F逆戻し→6F停止）後に停止する
+			local frozenTrack = agent.activeAttackTrack
+			local hitstopSec = guardCfg.JUST_GUARD_HITSTOP_FRAMES / FRAME_RATE
+			local pullbackSec = math.min(guardCfg.JUST_GUARD_HITSTOP_PULLBACK_FRAMES, guardCfg.JUST_GUARD_HITSTOP_FRAMES) / FRAME_RATE
+			frozenTrack:AdjustSpeed(guardCfg.JUST_GUARD_HITSTOP_PULLBACK_SPEED)
+			task.delay(pullbackSec, function()
+				if not agent.dead and agent.stunToken == myStunToken and frozenTrack.IsPlaying then
+					frozenTrack:AdjustSpeed(0)
+				end
+			end)
+			task.delay(hitstopSec, function()
+				if not agent.dead and agent.stunToken == myStunToken and frozenTrack.IsPlaying then
+					frozenTrack:Stop(2 / FRAME_RATE)
+				end
+			end)
+		else
+			agent.activeAttackTrack:Stop(3 / FRAME_RATE)
+		end
 	end
 end
 
@@ -1585,6 +1607,7 @@ function CombatNpcAI.register(model: Model)
 		activeAttackTrack = nil,
 		attackToken = 0,
 		dodgeToken = 0,
+		stunToken = 0,
 		isActivated = startActivated,
 		isCounterCombo3Dummy = isCounterCombo3Dummy,
 		pendingCounterCombo3 = false,
