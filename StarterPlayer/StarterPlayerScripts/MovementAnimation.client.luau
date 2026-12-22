@@ -93,6 +93,7 @@ local function isCombatActionBlockingMovement(character: Model, humanoid: Humano
 	end
 	if
 		character:GetAttribute("IsSlashing") == true
+		or character:GetAttribute("IsJumpSlashing") == true
 		or character:GetAttribute("IsKicking") == true
 		or character:GetAttribute("IsParrying") == true
 		or character:GetAttribute("IsDodging") == true

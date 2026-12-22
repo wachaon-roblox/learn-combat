@@ -49,6 +49,9 @@ type PlayerCombatState = {
 	isGuarding: boolean,
 	holdingGuard: boolean,
 	isSlashing: boolean,
+	isJumpSlashing: boolean,
+	jumpSlashLanded: boolean,
+	jumpSlashLandedAt: number,
 	isKicking: boolean,
 	isParrying: boolean,
 	isDodging: boolean,
@@ -66,6 +69,7 @@ type PlayerCombatState = {
 	slashDodgeCancelStartAt: number,
 	slashDodgeCancelUntil: number,
 	parryWindowUntil: number,
+	justGuardForceSlashUntil: number,
 	dodgeEndAt: number,
 	invincibleUntil: number,
 	dodgeCooldownUntil: number,
@@ -109,6 +113,8 @@ local ragdolledModels: { [Model]: boolean } = {}
 local npcKnockbackTokens: { [BasePart]: number } = {}
 local npcJustRecoilTokens: { [Model]: number } = {}
 local heartbreakTokens: { [Model]: number } = {}
+local playerBackFollowupTokens: { [Player]: number } = {}
+local startActiveHitbox: (attackerPlayer: Player, attackerChar: Model, hitKey: string, attackToken: number, timeScale: number?) -> ()
 
 local function isProtectedTrainingRig(model: Model): boolean
 	return model.Name == PROTECTED_TRAINING_RIG_NAME or model:GetAttribute("IsTrainingDummy") == true
@@ -163,6 +169,7 @@ local function canEnterGuard(state: PlayerCombatState): boolean
 	return not state.isStunned
 		and not state.isGuardStunned
 		and not state.isSlashing
+		and not state.isJumpSlashing
 		and not state.isKicking
 		and not state.isParrying
 		and not state.isDodging
@@ -234,14 +241,14 @@ end
 
 -- 硬直時間（通常 or カウンター延長）に合わせて喰らいモーションの再生速度を算出する
 local function computeHitReactPlaybackSpeed(reactionKey: CombatConfig.HitReactionKey, appliedStunDuration: number): number
-	if reactionKey == "FaceCrumple" or reactionKey == "Blowback" then
+	if reactionKey == "FaceCrumple" or reactionKey == "Stagger" or reactionKey == "Blowback" or reactionKey == "BlowbackProne" then
 		return 1
 	end
 	local reactionCfg = CombatConfig.getHitReactionConfig(reactionKey)
 	return math.clamp((reactionCfg.DURATION / FRAME_RATE) / math.max(appliedStunDuration, 6 / FRAME_RATE), 0.50, 1.25)
 end
 
--- ハートブレイク状態（蹴りによるよろけ中 90F）をサーバー権威で管理する
+-- ハートブレイク状態（蹴り・パリィによるひるみ中 90F）をサーバー権威で管理する
 local function setHeartbreakState(targetModel: Model, active: boolean, duration: number?)
 	local token = (heartbreakTokens[targetModel] or 0) + 1
 	heartbreakTokens[targetModel] = token
@@ -258,7 +265,7 @@ local function setHeartbreakState(targetModel: Model, active: boolean, duration:
 	end
 end
 
--- NPC 上で再生中のやられ・よろけアニメーションを停止する（よろけ解除後のガード・行動復帰用）
+-- NPC 上で再生中のやられ・ひるみ・よろけアニメーションを停止する（硬直解除後のガード・行動復帰用）
 local function stopNpcHitReaction(targetModel: Model, fadeTime: number?)
 	local cache = npcTrackCache[targetModel]
 	if not cache then
@@ -801,7 +808,7 @@ local function setupAutoGuardDummy(model: Model)
 			return
 		end
 
-		-- 硬直していない間は常にガードを試みる（よろけ 90F 経過や追撃硬直解除の瞬間にやられモーションを停止して即ガード復帰）
+		-- 硬直していない間は常にガードを試みる（ひるみ 90F 経過や追撃硬直解除の瞬間にやられモーションを停止して即ガード復帰）
 		if model:GetAttribute("IsGuarding") ~= true then
 			stopNpcHitReaction(model, 6 / FRAME_RATE)
 			model:SetAttribute("IsGuarding", true)
@@ -848,7 +855,7 @@ local function onAutoGuardDummyBlocked(model: Model, guardStun: number)
 end
 
 -- AutoGuardDummy が被弾・ガード崩しされた際、最新の攻撃の硬直時間で上書きする
--- （よろけ中 90F 以内に追撃を喰らった場合、よろけを解除してノーマルヒット硬直へ上書きされる）
+-- （ひるみ中 90F 以内に追撃を喰らった場合、ひるみを解除してノーマルヒット硬直へ上書きされる）
 local function onAutoGuardDummyStunned(model: Model, stunDuration: number)
 	local dummy = autoGuardDummies[model]
 	if not dummy then
@@ -924,6 +931,110 @@ local function applyServerKnockback(targetRoot: BasePart, directionXZ: Vector3, 
 	end)
 end
 
+-- NPC（サーバー所有オブジェクト）向けの背後「よろけ」2歩千鳥足ふらつき移動
+local function applyServerStaggerWalk(targetRoot: BasePart, directionXZ: Vector3)
+	local backCfg = CombatConfig.BACK_ATTACK_SETTINGS
+	local duration = backCfg.MOVE_DURATION / FRAME_RATE
+	local flat: Vector3
+	local forwardDir: Vector3
+	local rightDir: Vector3
+	local token: number
+	local oldVel: Instance?
+	local oldAtt: Instance?
+	local att: Attachment
+	local lv: LinearVelocity
+	local startTime: number
+	local avgForwardSpeed: number
+	local stepCount: number
+	local lateralPeak: number
+	local conn: RBXScriptConnection?
+
+	if targetRoot.Anchored or duration <= 0 then
+		return
+	end
+
+	flat = Vector3.new(directionXZ.X, 0, directionXZ.Z)
+	if flat.Magnitude <= 1e-4 then
+		return
+	end
+	forwardDir = flat.Unit
+	rightDir = Vector3.new(-forwardDir.Z, 0, forwardDir.X)
+
+	token = (npcKnockbackTokens[targetRoot] or 0) + 1
+	npcKnockbackTokens[targetRoot] = token
+
+	oldVel = targetRoot:FindFirstChild("HitKnockbackVelocity")
+	if oldVel then
+		oldVel:Destroy()
+	end
+	oldAtt = targetRoot:FindFirstChild("HitKnockbackAttachment")
+	if oldAtt then
+		oldAtt:Destroy()
+	end
+
+	att = Instance.new("Attachment")
+	att.Name = "HitKnockbackAttachment"
+	att.Parent = targetRoot
+
+	lv = Instance.new("LinearVelocity")
+	lv.Name = "HitKnockbackVelocity"
+	lv.Attachment0 = att
+	lv.RelativeTo = Enum.ActuatorRelativeTo.World
+	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+	lv.PrimaryTangentAxis = Vector3.new(1, 0, 0)
+	lv.SecondaryTangentAxis = Vector3.new(0, 0, 1)
+	lv.MaxForce = math.huge
+	lv.PlaneVelocity = Vector2.zero
+	lv.Parent = targetRoot
+
+	startTime = os.clock()
+	avgForwardSpeed = backCfg.FORWARD_DISTANCE / duration
+	stepCount = math.max(2, backCfg.STEP_COUNT)
+	lateralPeak = backCfg.LATERAL_SWAY_SPEED
+
+	conn = RunService.Heartbeat:Connect(function()
+		local elapsed = os.clock() - startTime
+		local t: number
+		local forwardSpeed: number
+		local lateralSpeed: number
+		local vel: Vector3
+		local endVel: Vector3
+
+		if
+			npcKnockbackTokens[targetRoot] ~= token
+			or not targetRoot.Parent
+			or not lv.Parent
+			or elapsed >= duration
+		then
+			if conn then
+				conn:Disconnect()
+				conn = nil
+			end
+			if lv.Parent then
+				lv:Destroy()
+			end
+			if att.Parent then
+				att:Destroy()
+			end
+			if npcKnockbackTokens[targetRoot] == token then
+				npcKnockbackTokens[targetRoot] = nil
+				if targetRoot.Parent then
+					endVel = targetRoot.AssemblyLinearVelocity
+					targetRoot.AssemblyLinearVelocity = Vector3.new(0, endVel.Y, 0)
+				end
+			end
+			return
+		end
+
+		t = math.clamp(elapsed / duration, 0, 1)
+		-- 衝撃直後は勢いよく前へ出て、2歩目で踏みとどまる減速＋左→右の千鳥足蛇行
+		forwardSpeed = avgForwardSpeed * (1.35 - 0.70 * t)
+		lateralSpeed = -math.sin(t * stepCount * math.pi) * lateralPeak * (1.0 - 0.35 * t)
+		vel = forwardDir * forwardSpeed + rightDir * lateralSpeed
+		lv.PlaneVelocity = Vector2.new(vel.X, vel.Z)
+	end)
+end
+
 local function spawnDebugHitboxVisual(boxCF: CFrame, boxSize: Vector3)
 	if not CombatConfig.SHOW_HITBOX_DEBUG then
 		return
@@ -941,6 +1052,146 @@ local function spawnDebugHitboxVisual(boxCF: CFrame, boxSize: Vector3)
 	p.CFrame = boxCF
 	p.Parent = workspace
 	Debris:AddItem(p, 7 / FRAME_RATE)
+end
+
+-- 背面ヒット（よろけ発生）後にプレイヤーが自動で素早く追撃（バックダッシュ攻撃モーション：回転斬り上げ・吹っ飛び属性）を行う
+local function schedulePlayerBackFollowup(player: Player, character: Model, targetModel: Model)
+	local state = combatStates[player]
+	local followupCfg = CombatConfig.BACK_FOLLOWUP
+	local triggerDelay = followupCfg.TRIGGER_DELAY / FRAME_RATE
+	local expectedStunToken: number
+	local expectedGuardStunToken: number
+	local myFollowupToken: number
+
+	if not state then
+		return
+	end
+
+	expectedStunToken = state.stunToken
+	expectedGuardStunToken = state.guardStunToken
+	myFollowupToken = (playerBackFollowupTokens[player] or 0) + 1
+	playerBackFollowupTokens[player] = myFollowupToken
+
+	task.delay(triggerDelay, function()
+		local latest = combatStates[player]
+		local attackerHum: Humanoid?
+		local attackerRoot: Instance?
+		local targetHum: Humanoid?
+		local targetRoot: Instance?
+		local diff: Vector3
+		local flatDist: number
+		local lungeDistance: number
+		local speed: number
+		local hitCfg: CombatConfig.AttackHitboxConfig
+		local moveLockDuration: number
+		local now: number
+		local currentToken: number
+
+		if playerBackFollowupTokens[player] ~= myFollowupToken then
+			return
+		end
+		if not latest or not player.Parent or player.Character ~= character or not character.Parent then
+			return
+		end
+		if
+			latest.stunToken ~= expectedStunToken
+			or latest.guardStunToken ~= expectedGuardStunToken
+			or latest.isStunned
+			or latest.isGuardStunned
+		then
+			return
+		end
+		attackerHum = character:FindFirstChildOfClass("Humanoid")
+		attackerRoot = character:FindFirstChild("HumanoidRootPart")
+		if not attackerHum or attackerHum.Health <= 0 or not attackerRoot or not attackerRoot:IsA("BasePart") then
+			return
+		end
+		if not targetModel.Parent then
+			return
+		end
+		targetHum = targetModel:FindFirstChildOfClass("Humanoid")
+		targetRoot = targetModel:FindFirstChild("HumanoidRootPart") or targetModel.PrimaryPart
+		if not targetHum or targetHum.Health <= 0 or not targetRoot or not targetRoot:IsA("BasePart") then
+			return
+		end
+
+		diff = Vector3.new(
+			targetRoot.Position.X - attackerRoot.Position.X,
+			0,
+			targetRoot.Position.Z - attackerRoot.Position.Z
+		)
+		flatDist = diff.Magnitude
+		lungeDistance = math.clamp(
+			flatDist - followupCfg.LUNGE_STOP_DISTANCE,
+			followupCfg.LUNGE_MIN_DISTANCE,
+			followupCfg.LUNGE_MAX_DISTANCE
+		)
+		speed = if followupCfg.PLAYBACK_SPEED > 0 then followupCfg.PLAYBACK_SPEED else 1
+		hitCfg = CombatConfig.getHitboxConfig(followupCfg.HIT_KEY)
+		moveLockDuration = CombatConfig.getBackFollowupMoveLockDuration(lungeDistance)
+		now = os.clock()
+
+		latest.dodgeToken += 1
+		latest.isDodging = false
+		latest.dodgeEndAt = 0
+		latest.invincibleUntil = 0
+
+		latest.attackToken += 1
+		currentToken = latest.attackToken
+		latest.isGuarding = false
+		latest.isSprinting = false
+		latest.isSlashing = true
+		latest.isJumpSlashing = false
+		latest.jumpSlashLanded = false
+		latest.jumpSlashLandedAt = 0
+		latest.isKicking = false
+		latest.isParrying = false
+		latest.lastAttackStartTime = now
+		latest.slashWindowEndAt = now + hitCfg.ACTIVE_END / (FRAME_RATE * speed)
+		latest.slashDodgeCancelStartAt = 0
+		latest.slashDodgeCancelUntil = 0
+		latest.comboStep = 0
+		latest.comboResetAt = 0
+		latest.canChainAt = now + moveLockDuration
+		latest.finishCooldownUntil = now + moveLockDuration + followupCfg.COOLDOWN / FRAME_RATE
+
+		character:SetAttribute("IsGuarding", false)
+		character:SetAttribute("IsSprinting", false)
+		character:SetAttribute("IsDodging", false)
+		character:SetAttribute("IsInvincible", false)
+		character:SetAttribute("IsSlashing", true)
+		character:SetAttribute("IsJumpSlashing", false)
+		character:SetAttribute("IsKicking", false)
+		character:SetAttribute("IsParrying", false)
+		character:SetAttribute("ComboStep", 0)
+		updateMovementStats(player)
+
+		startActiveHitbox(player, character, followupCfg.HIT_KEY, currentToken, speed)
+		CombatNpcAI.onPlayerAttackStarted(character, "BackFollowup")
+
+		combatActionEvent:FireClient(player, "AutoBackFollowup", targetModel, lungeDistance)
+		for _, otherPlayer in Players:GetPlayers() do
+			if otherPlayer ~= player then
+				combatActionEvent:FireClient(otherPlayer, "BackFollowup", player)
+			end
+		end
+
+		task.delay(moveLockDuration, function()
+			local afterState = combatStates[player]
+			if afterState and afterState.attackToken == currentToken then
+				afterState.isSlashing = false
+				afterState.isJumpSlashing = false
+				afterState.jumpSlashLanded = false
+				afterState.jumpSlashLandedAt = 0
+				afterState.slashWindowEndAt = 0
+				if character.Parent then
+					character:SetAttribute("IsSlashing", false)
+					character:SetAttribute("IsJumpSlashing", false)
+				end
+				tryResumeHeldGuard(player)
+			end
+		end)
+	end)
 end
 
 -- プレイヤーへ硬直＋やられ/弾かれモーション＋クライアント側ノックバックを適用する
@@ -966,6 +1217,9 @@ local function applyStunToPlayer(
 	myStunToken = state.stunToken
 	state.attackToken += 1 -- 実行中の攻撃・判定・連撃を即座に中断
 	state.isSlashing = false
+	state.isJumpSlashing = false
+	state.jumpSlashLanded = false
+	state.jumpSlashLandedAt = 0
 	state.isKicking = false
 	state.isParrying = false
 	state.isGuarding = false
@@ -975,6 +1229,7 @@ local function applyStunToPlayer(
 	state.isRecoilStunned = isRecoil
 	state.slashWindowEndAt = 0
 	state.parryWindowUntil = 0
+	state.justGuardForceSlashUntil = 0
 	-- 3連撃をガードされて弾かれた場合のみ、元のダッシュキャンセル受付時間（最低でもガード直後 5F）を引き継ぐ
 	if isRecoil and state.slashDodgeCancelUntil > 0 then
 		local graceSec = CombatConfig.DODGE_SETTINGS.SLASH_CANCEL_GRACE_FRAMES / FRAME_RATE
@@ -991,6 +1246,7 @@ local function applyStunToPlayer(
 	character:SetAttribute("GuardStartedAt", 0)
 	character:SetAttribute("IsSprinting", false)
 	character:SetAttribute("IsSlashing", false)
+	character:SetAttribute("IsJumpSlashing", false)
 	character:SetAttribute("IsKicking", false)
 	character:SetAttribute("IsParrying", false)
 	character:SetAttribute("IsGuardStunned", false)
@@ -1102,12 +1358,18 @@ local function applyHitToTarget(
 		local isJustGuard = (typeof(guardStartedAt) == "number")
 			and (guardStartedAt > 0)
 			and ((os.clock() - guardStartedAt) <= justGuardWindow)
-		local defenderGuardStun = guardCfg.DEFENDER_GUARD_STUN / FRAME_RATE
+		local defenderGuardStun = (
+			guardCfg.DEFENDER_GUARD_STUN
+			+ (if isJustGuard then guardCfg.JUST_GUARD_DEFENDER_EXTRA_STUN else 0)
+		) / FRAME_RATE
 		local guardPushbackDuration = guardCfg.GUARD_PUSHBACK_DURATION / FRAME_RATE
 		local hitstopDuration = if isJustGuard
 			then (guardCfg.JUST_GUARD_HITSTOP_FRAMES / FRAME_RATE)
 			else 0
-		local baseRecoilStun = guardCfg.ATTACKER_RECOIL_STUN / FRAME_RATE
+		local baseRecoilStun = (
+			guardCfg.ATTACKER_RECOIL_STUN
+			+ (if isJustGuard then guardCfg.JUST_GUARD_ATTACKER_EXTRA_STUN else 0)
+		) / FRAME_RATE
 		local attackerRecoilStun = baseRecoilStun + hitstopDuration
 		local attackerRecoilPushbackDuration = guardCfg.ATTACKER_RECOIL_PUSHBACK_DURATION / FRAME_RATE
 		local recoilEventName = if isJustGuard then "JustAttackRecoil" else "AttackRecoil"
@@ -1131,6 +1393,9 @@ local function applyHitToTarget(
 				targetState.isGuardStunned = true
 				targetState.parryWindowUntil = if isJustGuard
 					then (os.clock() + CombatConfig.PARRY_ATTACK.INPUT_WINDOW / FRAME_RATE)
+					else 0
+				targetState.justGuardForceSlashUntil = if isJustGuard
+					then (os.clock() + defenderGuardStun + guardCfg.JUST_GUARD_FORCE_SLASH_WINDOW / FRAME_RATE)
 					else 0
 				targetModel:SetAttribute("IsGuardStunned", true)
 				updateMovementStats(targetPlayer)
@@ -1211,16 +1476,28 @@ local function applyHitToTarget(
 	end
 
 	-- =========================================================================
-	-- 通常ヒット / カウンターヒット / ガード崩し（蹴り）ヒット
+	-- 通常ヒット / カウンターヒット / ガード崩し（蹴り）ヒット / 背後攻撃（よろけ）
 	-- =========================================================================
+	local backCfg = CombatConfig.BACK_ATTACK_SETTINGS
+	local isBackAttack = false
+	if backCfg.ENABLED and targetRoot and targetRoot:IsA("BasePart") then
+		local targetLook = Vector3.new(targetRoot.CFrame.LookVector.X, 0, targetRoot.CFrame.LookVector.Z)
+		if targetLook.Magnitude > 1e-4 and targetLook.Unit:Dot(-pushDir) <= -backCfg.BACK_ANGLE_DOT then
+			isBackAttack = true
+		end
+	end
+
 	local isCounterHit = (attackKind == "Slash") and isTargetInSlashWindow(targetModel)
-	local wasStaggered = targetModel:GetAttribute("IsHeartbreak") == true
+	local wasFlinched = targetModel:GetAttribute("IsHeartbreak") == true
 	local finalDamage = hitCfg.DAMAGE
-	-- よろけ（ハートブレイク）中の相手への蹴りは再度よろけにならず、斬りと同じノーマルヒット扱い（Small）にしてよろけを解除する
+	-- ひるみ（ハートブレイク）中の相手への蹴りは再度ひるみにならず、斬りと同じノーマルヒット扱い（Small）にしてひるみを解除する
+	-- 吹っ飛び属性（Blowback）は正面（背面以外）で喰らうと仰向け吹っ飛び（Blowback）、背面で喰らうとうつ伏せ吹っ飛び（BlowbackProne）になる
+	-- 背後から通常剣撃・ダッシュ攻撃（attackKind == "Slash"）を受けた場合は「よろけ（2歩の千鳥足）」へ変化させる
 	local reactionKey: CombatConfig.HitReactionKey = if hitCfg.REACTION == "Blowback"
-		then "Blowback"
-		elseif hitCfg.REACTION == "FaceCrumple" and not wasStaggered then "FaceCrumple"
-		elseif hitCfg.REACTION == "FaceCrumple" and wasStaggered then "Small"
+		then (if isBackAttack then "BlowbackProne" else "Blowback")
+		elseif hitCfg.REACTION == "FaceCrumple" and not wasFlinched then "FaceCrumple"
+		elseif hitCfg.REACTION == "FaceCrumple" and wasFlinched then "Small"
+		elseif isBackAttack and attackKind == "Slash" then "Stagger"
 		elseif guardBroken then "Large"
 		else hitCfg.REACTION
 	local reactionCfg = CombatConfig.getHitReactionConfig(reactionKey)
@@ -1228,13 +1505,15 @@ local function applyHitToTarget(
 		then reactionCfg.COUNTER_STUN_DURATION
 		else reactionCfg.STUN_DURATION) / FRAME_RATE
 	-- 3連撃2発目（Slash2）の通常ヒット時は持続後半で当たっても硬直解除を 37F 基準へ揃え、
-	-- 最速3撃目（40F）に対して硬直明けガードが確実に 5F 以内（ジャストガード）になるよう補正する
-	if hitKey == "Slash2" and not isCounterHit and hitActiveOffset and hitActiveOffset > 0 then
+	-- 最速3撃目（40F）に対して硬直明けガードが確実に 5F 以内（ジャストガード）になるよう補正する（背後よろけ時は適用しない）
+	if hitKey == "Slash2" and not isCounterHit and reactionKey ~= "Stagger" and hitActiveOffset and hitActiveOffset > 0 then
 		appliedStunDuration = math.max(12 / FRAME_RATE, appliedStunDuration - hitActiveOffset)
 	end
 	local knockbackDuration = reactionCfg.KNOCKBACK_DURATION / FRAME_RATE
-	-- ふっとび（Blowback）は攻撃側HRP→被弾側HRPの直線方向（pushDir）へ12スタッド吹き飛ばす
-	local appliedPushDir = if reactionKey == "Blowback" then pushDir else hitPushDir
+	-- ふっとび（仰向け／うつ伏せ）・背後よろけ（Stagger）は攻撃側HRP→被弾側HRPの直線方向（pushDir）を基準に押し出す
+	local appliedPushDir = if reactionKey == "Blowback" or reactionKey == "BlowbackProne" or reactionKey == "Stagger"
+		then pushDir
+		else hitPushDir
 
 	if finalDamage > 0 then
 		lastHitDirection[targetModel] = appliedPushDir
@@ -1246,16 +1525,22 @@ local function applyHitToTarget(
 
 	local targetAlive = targetHumanoid.Health > 0
 	if targetAlive and reactionKey == "FaceCrumple" then
-		-- 蹴りによるよろけ発生時：90F のハートブレイク状態を付与
+		-- 蹴り・パリィによるひるみ発生時：90F のハートブレイク状態を付与
 		setHeartbreakState(targetModel, true, appliedStunDuration)
 	else
-		-- よろけ中の追撃・ブレイクショット・死亡時はハートブレイク状態を即時解除
+		-- ひるみ中の追撃・ブレイクショット・死亡時はハートブレイク状態を即時解除
 		setHeartbreakState(targetModel, false)
 	end
 
-	-- ふっとび時は被弾側を攻撃側方向へ向け、確実に「あおむけ」姿勢で後方12スタッド吹き飛ばす
-	if targetAlive and reactionKey == "Blowback" and targetRoot and targetRoot:IsA("BasePart") and pushDir.Magnitude > 1e-4 then
-		targetRoot.CFrame = CFrame.lookAt(targetRoot.Position, targetRoot.Position - pushDir)
+	-- 吹っ飛び姿勢の向き合わせ：
+	-- ・正面被弾（Blowback）：攻撃側方向へ向け、確実に「仰向け」姿勢で後方12スタッド吹き飛ばす
+	-- ・背面被弾（BlowbackProne）：吹き飛び方向（背中が攻撃側）へ向け、確実に「うつ伏せ」姿勢で前方12スタッド吹き飛ばす
+	if targetAlive and targetRoot and targetRoot:IsA("BasePart") and pushDir.Magnitude > 1e-4 then
+		if reactionKey == "Blowback" then
+			targetRoot.CFrame = CFrame.lookAt(targetRoot.Position, targetRoot.Position - pushDir)
+		elseif reactionKey == "BlowbackProne" then
+			targetRoot.CFrame = CFrame.lookAt(targetRoot.Position, targetRoot.Position + pushDir)
+		end
 	end
 
 	if targetPlayer then
@@ -1270,7 +1555,7 @@ local function applyHitToTarget(
 				knockbackDuration,
 				"HitReact"
 			)
-			-- NPC の攻撃ヒットを NPC AI 側へ通知する（蹴り・パリィでよろけさせた→ブレイクショット/3連撃追撃、剣撃→ヒット確認分岐）
+			-- NPC の攻撃ヒットを NPC AI 側へ通知する（蹴り・パリィでひるみさせた→ブレイクショット/3連撃追撃、剣撃→ヒット確認分岐）
 			if not attackerPlayer then
 				if (attackKind == "Kick" or attackKind == "Parry") and reactionKey == "FaceCrumple" then
 					CombatNpcAI.onNpcKickLanded(attackerChar)
@@ -1290,21 +1575,37 @@ local function applyHitToTarget(
 			CombatNpcAI.onStunned(targetModel, appliedStunDuration, hitKey)
 			onAutoGuardDummyStunned(targetModel, appliedStunDuration)
 			if targetRoot and targetRoot:IsA("BasePart") then
-				applyServerKnockback(targetRoot, appliedPushDir, reactionCfg.KNOCKBACK_SPEED, knockbackDuration)
+				if reactionKey == "Stagger" then
+					applyServerStaggerWalk(targetRoot, appliedPushDir)
+				else
+					applyServerKnockback(targetRoot, appliedPushDir, reactionCfg.KNOCKBACK_SPEED, knockbackDuration)
+				end
 			end
 			playNpcHitReaction(targetModel, targetHumanoid, reactionKey, appliedStunDuration)
 		end
 	end
 
+	-- 背面ヒットで「よろけ」を発生させた場合、永久よろけコンボ防止のため攻撃側が自動で素早く吹っ飛び追撃（回転斬り上げ）を行う
+	if targetAlive and reactionKey == "Stagger" then
+		if attackerPlayer then
+			schedulePlayerBackFollowup(attackerPlayer, attackerChar, targetModel)
+		else
+			CombatNpcAI.onNpcBackStaggerLanded(attackerChar, targetModel)
+		end
+	end
+
 	local hitKind = if hitKey == "BreakShot"
 		then "BreakShot"
+		elseif hitKey == "Parry" then "Parry"
+		elseif hitKey == "BackFollowup" then "BackFollowup"
+		elseif reactionKey == "Stagger" then "BackStagger"
 		elseif guardBroken then "GuardBreak"
 		elseif isCounterHit then "CounterHit"
 		else "Hit"
 	combatActionEvent:FireAllClients("HitEffect", targetModel, finalDamage, reactionKey, hitKind, attackKind)
 end
 
-local function startActiveHitbox(attackerPlayer: Player, attackerChar: Model, hitKey: string, attackToken: number, timeScale: number?)
+startActiveHitbox = function(attackerPlayer: Player, attackerChar: Model, hitKey: string, attackToken: number, timeScale: number?)
 	local hitCfg = CombatConfig.getHitboxConfig(hitKey)
 	local isKickAttack = (hitKey == "Kick" or hitKey == "MmaKick" or hitKey == "SpinKick")
 	local scale = if timeScale and timeScale > 0 then timeScale else 1
@@ -1371,6 +1672,102 @@ local function startActiveHitbox(attackerPlayer: Player, attackerChar: Model, hi
 				applyHitToTarget(attackerPlayer, attackerChar, model, targetHum, hitCfg, hitKey, elapsed - activeStart)
 				-- 攻撃が弾かれて中断されたら即座に判定ループを終える
 				local latest = combatStates[attackerPlayer]
+				if not latest or latest.attackToken ~= attackToken then
+					if conn then
+						conn:Disconnect()
+					end
+					return
+				end
+			end
+		end
+	end)
+end
+
+-- ジャンプ斬り専用ヒット判定（攻撃側 HRP が相手頭部高さ付近に来る 50F/3.6≒14F で発生し、未着地ホールド落下中〜着地後 LAND_ACTIVE_FRAMES まで継続）
+local function startJumpSlashHitbox(attackerPlayer: Player, attackerChar: Model, attackToken: number)
+	local jumpCfg = CombatConfig.JUMP_SLASH_ATTACK
+	local hitCfg = CombatConfig.getHitboxConfig(jumpCfg.HIT_KEY)
+	local airSpeed = if jumpCfg.AIR_PLAYBACK_SPEED > 0 then jumpCfg.AIR_PLAYBACK_SPEED else 1
+	local activeStartSec = hitCfg.ACTIVE_START / (FRAME_RATE * airSpeed)
+	local landActiveSec = jumpCfg.LAND_ACTIVE_FRAMES / FRAME_RATE
+	local maxAirSec = jumpCfg.MAX_AIR_DURATION / FRAME_RATE
+	local startTime = os.clock()
+	local hitTargets: { [Model]: boolean } = {}
+	local debugShown = false
+	local overlapParams = OverlapParams.new()
+	local conn: RBXScriptConnection? = nil
+
+	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+	overlapParams.FilterDescendantsInstances = { attackerChar }
+
+	conn = RunService.Heartbeat:Connect(function()
+		local state = combatStates[attackerPlayer]
+		local now = os.clock()
+		local elapsed = now - startTime
+		local attackerHum: Humanoid?
+		local attackerRoot: Instance?
+		local isActive: boolean
+		local boxCF: CFrame
+		local parts: { BasePart }
+
+		if not state or state.attackToken ~= attackToken or not state.isJumpSlashing or not attackerChar.Parent then
+			if conn then
+				conn:Disconnect()
+			end
+			return
+		end
+
+		attackerHum = attackerChar:FindFirstChildOfClass("Humanoid")
+		attackerRoot = attackerChar:FindFirstChild("HumanoidRootPart")
+		if not attackerHum or attackerHum.Health <= 0 or not attackerRoot or not attackerRoot:IsA("BasePart") then
+			if conn then
+				conn:Disconnect()
+			end
+			return
+		end
+
+		if state.jumpSlashLanded then
+			if (now - state.jumpSlashLandedAt) > landActiveSec then
+				if conn then
+					conn:Disconnect()
+				end
+				return
+			end
+			isActive = true
+		else
+			if elapsed > maxAirSec then
+				if conn then
+					conn:Disconnect()
+				end
+				return
+			end
+			isActive = (elapsed >= activeStartSec)
+		end
+
+		if not isActive then
+			return
+		end
+
+		boxCF = attackerRoot.CFrame * hitCfg.HITBOX_OFFSET
+		if not debugShown then
+			debugShown = true
+			spawnDebugHitboxVisual(boxCF, hitCfg.HITBOX_SIZE)
+		end
+
+		parts = workspace:GetPartBoundsInBox(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
+		for _, part in parts do
+			local model = part:FindFirstAncestorOfClass("Model")
+			local targetHum: Humanoid?
+			local latest: PlayerCombatState?
+			if not model or model == attackerChar or hitTargets[model] then
+				continue
+			end
+
+			targetHum = model:FindFirstChildOfClass("Humanoid")
+			if targetHum and targetHum.Health > 0 then
+				hitTargets[model] = true
+				applyHitToTarget(attackerPlayer, attackerChar, model, targetHum, hitCfg, jumpCfg.HIT_KEY)
+				latest = combatStates[attackerPlayer]
 				if not latest or latest.attackToken ~= attackToken then
 					if conn then
 						conn:Disconnect()
@@ -1669,6 +2066,9 @@ local function setupPlayer(player: Player)
 		isGuarding = false,
 		holdingGuard = false,
 		isSlashing = false,
+		isJumpSlashing = false,
+		jumpSlashLanded = false,
+		jumpSlashLandedAt = 0,
 		isKicking = false,
 		isParrying = false,
 		isDodging = false,
@@ -1686,6 +2086,7 @@ local function setupPlayer(player: Player)
 		slashDodgeCancelStartAt = 0,
 		slashDodgeCancelUntil = 0,
 		parryWindowUntil = 0,
+		justGuardForceSlashUntil = 0,
 		dodgeEndAt = 0,
 		invincibleUntil = 0,
 		dodgeCooldownUntil = 0,
@@ -1703,6 +2104,9 @@ local function setupPlayer(player: Player)
 			state.isGuarding = false
 			state.holdingGuard = false
 			state.isSlashing = false
+			state.isJumpSlashing = false
+			state.jumpSlashLanded = false
+			state.jumpSlashLandedAt = 0
 			state.isKicking = false
 			state.isParrying = false
 			state.isDodging = false
@@ -1720,6 +2124,7 @@ local function setupPlayer(player: Player)
 			state.slashDodgeCancelStartAt = 0
 			state.slashDodgeCancelUntil = 0
 			state.parryWindowUntil = 0
+			state.justGuardForceSlashUntil = 0
 			state.dodgeEndAt = 0
 			state.invincibleUntil = 0
 			state.dodgeCooldownUntil = 0
@@ -1730,6 +2135,7 @@ local function setupPlayer(player: Player)
 		character:SetAttribute("IsGuarding", false)
 		character:SetAttribute("GuardStartedAt", 0)
 		character:SetAttribute("IsSlashing", false)
+		character:SetAttribute("IsJumpSlashing", false)
 		character:SetAttribute("IsKicking", false)
 		character:SetAttribute("IsParrying", false)
 		character:SetAttribute("IsDodging", false)
@@ -1756,6 +2162,9 @@ local function setupPlayer(player: Player)
 				if state then
 					state.holdingGuard = false
 					state.isSlashing = false
+					state.isJumpSlashing = false
+					state.jumpSlashLanded = false
+					state.jumpSlashLandedAt = 0
 					state.isKicking = false
 					state.isParrying = false
 					state.isDodging = false
@@ -1767,6 +2176,7 @@ local function setupPlayer(player: Player)
 					state.slashDodgeCancelStartAt = 0
 					state.slashDodgeCancelUntil = 0
 					state.parryWindowUntil = 0
+					state.justGuardForceSlashUntil = 0
 					state.dodgeEndAt = 0
 					state.invincibleUntil = 0
 					state.dodgeCooldownUntil = 0
@@ -1777,6 +2187,7 @@ local function setupPlayer(player: Player)
 					state.dodgeToken += 1
 				end
 				character:SetAttribute("IsDodging", false)
+				character:SetAttribute("IsJumpSlashing", false)
 				character:SetAttribute("IsSprinting", false)
 				character:SetAttribute("IsInvincible", false)
 				setHeartbreakState(character, false)
@@ -1883,7 +2294,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 			and now + latencyMargin >= state.slashDodgeCancelStartAt
 			and now <= state.slashDodgeCancelUntil + latencyMargin
 
-		if state.isDodging or state.isSprinting or state.isKicking or state.isParrying or state.isGuardStunned then
+		if state.isDodging or state.isSprinting or state.isJumpSlashing or state.isKicking or state.isParrying or state.isGuardStunned then
 			return
 		end
 		if state.isSlashing and not canCancelSlash then
@@ -2028,7 +2439,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 	end
 
 	if action == "Parry" then
-		-- ジャストガード成功後 5F 以内の左クリックで発動（ガード硬直・ガード状態を即キャンセルし、ガード不能＋よろけ＋剣撃中にもヒット可能）
+		-- ジャストガード成功後 5F 以内の左クリックで発動（ガード硬直・ガード状態を即キャンセルし、ガード不能＋ひるみ＋剣撃中にもヒット可能）
 		local parryLatencyMargin = 6 / FRAME_RATE
 		local parryCfg: CombatConfig.ParryAttackConfig
 		local moveLockDuration: number
@@ -2048,6 +2459,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.guardStunToken += 1
 		state.isGuardStunned = false
 		state.parryWindowUntil = 0
+		state.justGuardForceSlashUntil = 0
 
 		state.attackToken += 1
 		currentToken = state.attackToken
@@ -2070,6 +2482,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		character:SetAttribute("IsGuardStunned", false)
 		character:SetAttribute("IsSprinting", false)
 		character:SetAttribute("IsSlashing", false)
+		character:SetAttribute("IsJumpSlashing", false)
 		character:SetAttribute("IsKicking", false)
 		character:SetAttribute("IsParrying", true)
 		character:SetAttribute("ComboStep", 0)
@@ -2096,8 +2509,175 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		return
 	end
 
+	if action == "JumpSlashStart" then
+		-- ジャンプ上昇中の左クリック予約後、最高高度（頂点）到達で発動するジャンプ斬り（通常ジャンプ軌道を維持）
+		local jumpCfg = CombatConfig.JUMP_SLASH_ATTACK
+		local maxAirSec = jumpCfg.MAX_AIR_DURATION / FRAME_RATE
+		local currentToken: number
+
+		if state.isGuarding or state.isSlashing or state.isJumpSlashing or state.isKicking or state.isParrying or state.isDodging or state.isGuardStunned then
+			return
+		end
+		if now + latencyMargin < state.finishCooldownUntil then
+			return
+		end
+
+		state.attackToken += 1
+		currentToken = state.attackToken
+		state.isSprinting = false
+		state.isJumpSlashing = true
+		state.jumpSlashLanded = false
+		state.jumpSlashLandedAt = 0
+		state.comboStep = 0
+		state.comboResetAt = 0
+		state.lastAttackStartTime = now
+		state.slashWindowEndAt = now + maxAirSec
+		state.slashDodgeCancelStartAt = 0
+		state.slashDodgeCancelUntil = 0
+
+		character:SetAttribute("IsSprinting", false)
+		character:SetAttribute("IsJumpSlashing", true)
+		character:SetAttribute("ComboStep", 0)
+
+		startJumpSlashHitbox(player, character, currentToken)
+		CombatNpcAI.onPlayerAttackStarted(character, "JumpSlash")
+
+		for _, otherPlayer in Players:GetPlayers() do
+			if otherPlayer ~= player then
+				combatActionEvent:FireClient(otherPlayer, "JumpSlashStart", player)
+			end
+		end
+
+		-- 高所落下や地形引っかかり等で着地イベントが来ない場合の安全解除
+		task.delay(maxAirSec, function()
+			local latest = combatStates[player]
+			if latest and latest.attackToken == currentToken and latest.isJumpSlashing and not latest.jumpSlashLanded then
+				latest.isJumpSlashing = false
+				latest.slashWindowEndAt = 0
+				if character.Parent then
+					character:SetAttribute("IsJumpSlashing", false)
+				end
+				tryResumeHeldGuard(player)
+			end
+		end)
+		return
+	end
+
+	if action == "JumpSlashLand" then
+		-- ジャンプ斬り着地：着地攻撃判定を継続しつつ、58F→110F の着地フォロースルー（約 16F）を硬直として処理
+		local jumpCfg = CombatConfig.JUMP_SLASH_ATTACK
+		local landRecovery = CombatConfig.getJumpSlashLandRecoveryDuration()
+		local currentToken: number
+
+		if not state.isJumpSlashing or state.jumpSlashLanded then
+			return
+		end
+
+		currentToken = state.attackToken
+		state.jumpSlashLanded = true
+		state.jumpSlashLandedAt = now
+		state.isSlashing = true
+		state.slashWindowEndAt = now + jumpCfg.LAND_ACTIVE_FRAMES / FRAME_RATE
+		state.canChainAt = now + landRecovery
+		state.finishCooldownUntil = now + landRecovery + jumpCfg.COOLDOWN / FRAME_RATE
+
+		character:SetAttribute("IsSlashing", true)
+		updateMovementStats(player)
+
+		for _, otherPlayer in Players:GetPlayers() do
+			if otherPlayer ~= player then
+				combatActionEvent:FireClient(otherPlayer, "JumpSlashLand", player)
+			end
+		end
+
+		task.delay(landRecovery, function()
+			local latest = combatStates[player]
+			if latest and latest.attackToken == currentToken then
+				latest.isJumpSlashing = false
+				latest.jumpSlashLanded = false
+				latest.jumpSlashLandedAt = 0
+				latest.isSlashing = false
+				latest.slashWindowEndAt = 0
+				if character.Parent then
+					character:SetAttribute("IsJumpSlashing", false)
+					character:SetAttribute("IsSlashing", false)
+				end
+				tryResumeHeldGuard(player)
+			end
+		end)
+		return
+	end
+
+	if action == "LandingSlash3" then
+		-- ジャンプ下降中に左クリックされた場合、着地直後に 3 連斬りの 3 発目（回転水平斬り）を発動する
+		local attackConfig: CombatConfig.ComboAttackConfig
+		local hitConfig: CombatConfig.AttackHitboxConfig
+		local moveLockDuration: number
+		local currentToken: number
+
+		if state.isGuarding or state.isSlashing or state.isJumpSlashing or state.isKicking or state.isParrying or state.isDodging or state.isGuardStunned then
+			return
+		end
+		if now + latencyMargin < state.finishCooldownUntil then
+			return
+		end
+
+		attackConfig = CombatConfig.getAttackConfig(3)
+		hitConfig = CombatConfig.getHitboxConfig(attackConfig.HIT_KEY)
+		moveLockDuration = CombatConfig.getMoveLockDuration(3)
+
+		state.attackToken += 1
+		currentToken = state.attackToken
+		state.isSprinting = false
+		state.comboStep = 3
+		state.isSlashing = true
+		state.isKicking = false
+		state.lastAttackStartTime = now
+		state.slashWindowEndAt = now + hitConfig.ACTIVE_END / FRAME_RATE
+		state.slashDodgeCancelStartAt = now + hitConfig.ACTIVE_START / FRAME_RATE
+		state.slashDodgeCancelUntil = now + (hitConfig.ACTIVE_END + CombatConfig.DODGE_SETTINGS.SLASH_CANCEL_GRACE_FRAMES) / FRAME_RATE
+		state.canChainAt = now + attackConfig.CANCEL_TIME / FRAME_RATE
+		state.comboResetAt = state.canChainAt
+		state.finishCooldownUntil = now + moveLockDuration + CombatConfig.COMBO_FINISH_COOLDOWN / FRAME_RATE
+
+		character:SetAttribute("IsSprinting", false)
+		character:SetAttribute("IsSlashing", true)
+		character:SetAttribute("IsKicking", false)
+		character:SetAttribute("ComboStep", 3)
+		updateMovementStats(player)
+
+		startActiveHitbox(player, character, attackConfig.HIT_KEY, currentToken)
+		CombatNpcAI.notifyPlayerSlash3(character)
+
+		for _, otherPlayer in Players:GetPlayers() do
+			if otherPlayer ~= player then
+				combatActionEvent:FireClient(otherPlayer, "Slash", player, 3)
+			end
+		end
+
+		task.delay(moveLockDuration, function()
+			local currentState = combatStates[player]
+			if currentState and currentState.attackToken == currentToken then
+				currentState.isSlashing = false
+				currentState.slashWindowEndAt = 0
+				currentState.slashDodgeCancelStartAt = 0
+				currentState.slashDodgeCancelUntil = 0
+				currentState.comboStep = 0
+				currentState.comboResetAt = 0
+				if character.Parent then
+					character:SetAttribute("IsSlashing", false)
+					character:SetAttribute("ComboStep", 0)
+				end
+				tryResumeHeldGuard(player)
+			end
+		end)
+		return
+	end
+
 	if action == "Slash" then
-		if state.isGuarding or state.isKicking or state.isParrying or state.isDodging or state.isGuardStunned then
+		local isForceSlashWindow = state.justGuardForceSlashUntil > 0
+			and now <= state.justGuardForceSlashUntil + latencyMargin
+		if (state.isGuarding and not isForceSlashWindow) or state.isJumpSlashing or state.isKicking or state.isParrying or state.isDodging or state.isGuardStunned then
 			return
 		end
 		if now + latencyMargin < state.finishCooldownUntil then
@@ -2105,6 +2685,12 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		end
 		if state.isSlashing and now + latencyMargin < state.canChainAt then
 			return
+		end
+
+		if state.isGuarding then
+			state.isGuarding = false
+			character:SetAttribute("IsGuarding", false)
+			character:SetAttribute("GuardStartedAt", 0)
 		end
 
 		local nextStep = 1

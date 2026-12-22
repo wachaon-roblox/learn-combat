@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
+### Added
+
+- **背後攻撃による「よろけ（2 歩千鳥足）」＆自動追撃（永久コンボ防止）**
+  - 背後左右 `60°` 以内（後方 `120°`）から通常剣撃・ダッシュ攻撃を受けたときに発生する新規やられ状態 **「よろけ（`Stagger`）」**（`50F`・硬直 `46F`・左→右へ 2 歩蛇行しながら `4.5` スタッドふらつく千鳥足移動・`STAGGER!` 表示）を実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+  - 背面ヒットで相手を「よろけ」にした際、永久よろけコンボを防ぐため攻撃側（プレイヤー・敵 NPC 双方）が `6F` 後に自動で素早くバックダッシュ攻撃モーション（`回転斬り上げ`・`1.45x` 速・ダメージ `30`・吹っ飛び属性）で追尾追撃し相手を吹き飛ばす `BACK_FOLLOWUP` を実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatNpcAI.luau`, `CombatClient.client.luau`）
+- **吹っ飛び属性の正面（仰向け）／背面（うつ伏せ）分岐**
+  - 吹っ飛び属性（`REACTION = "Blowback"`：ブレイクショット・背面自動追撃）を正面（背面以外）で受けると仰向け吹っ飛び（`HitReact_Blowback`）、背面で受けるとうつ伏せ吹っ飛び（`HitReact_BlowbackProne`・`93F`・硬直 `87F`・`12` スタッド直線吹き飛び）へ自動分岐するよう統一（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+- **ジャンプ斬り＆ジャンプ下降中の着地 3 連斬り 3 発目**
+  - ジャンプ上昇中の左クリックで通常ジャンプ軌道のまま最高高度（頂点）から **`ジャンプ斬り`**（`90F`・`AIR_PLAYBACK_SPEED = 3.0`・ホールド位置 `48F`）を発動し、攻撃側 HRP が相手頭部高さ付近（`14F`）に来たタイミングから着地後 `6F` まで判定を継続する空中攻撃を実装（未着地時は `48F` ポーズ固定で落下＆判定継続・ダメージ `30`・ガード可・着地硬直 `16F` でヒット時攻撃側有利）（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`, `MovementAnimation.client.luau`）
+  - ジャンプ下降中の左クリックで着地直後に 3 連斬りの 3 発目（`Slash3`：`回転水平斬り`）を発動する `LandingSlash3` を実装
+- **ジャストガード未パリィ後の `20F` 斬り固定ウィンドウ**
+  - ジャストガード成功後にパリィへ派生しなかった場合、防御側硬直（`20F`）終了後から `20F` 間（成立から `40F` まで）は右クリック押下状態に関わらず左クリックでガードを自動解除して斬り（`Slash`）が発動する `JUST_GUARD_FORCE_SLASH_WINDOW = 20` を実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+- **アニメーションアセット追加**
+  - `animations/よろけ.rbxm`（`rbxassetid://138082713723379`）、`animations/HitReact_BlowbackProne.rbxm`（`rbxassetid://73660772197365`）、`animations/ジャンプ斬り.rbxm`（`rbxassetid://87204580852517`）を追加
+
+### Changed
+
+- **従来のブレイクショット対象「よろけ」を「ひるみ」へ名称変更**
+  - 蹴り・パリィヒットで発生するブレイクショット可能状態（`FaceCrumple` / `90F` ハートブレイク）の名称・コメント・関連関数名を「ひるみ」へ統一（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatNpcAI.luau`, `CombatClient.client.luau`）
+- **ジャストガード双方硬直 `+10F` 延長＆パリィ命中表示追加**
+  - ジャストガード成立時のみ防御側硬直を `10F → 20F`（`JUST_GUARD_DEFENDER_EXTRA_STUN = 10`）、攻撃側硬直を `43F → 53F`（ヒットストップ `10F`＋弾かれ `43F`）へ延長（通常ガードは変更なし）（`CombatConfig.luau`, `CombatServer.server.luau`）
+  - パリィ命中時に専用の `PARRY! -10` ポップアップおよび金白色ハイライトを表示するよう追加（`CombatServer.server.luau`, `CombatClient.client.luau`）
+- **通常蹴り（`FrontKick`）の発生 `25F` 化および後隙 `+10F` 延長**
+  - `FrontKick` アニメーションの溜めを延長（全長 `34F → 51F`・`rbxassetid://118714307877423`・`animations/FrontKick.rbxm` 更新）し、当たり判定を `ACTIVE_START = 25`・`ACTIVE_END = 37`、`LUNGE_START_DELAY = 20`、追加後隙を `EXTRA_RECOVERY = 17`（全体硬直 `68F`）へ調整（`CombatConfig.luau`）
+
+### Fixed
+
+- **ジャンプ斬り背面自動追撃後に攻撃判定が消失する不具合を修正**
+  - `schedulePlayerBackFollowup` で `isJumpSlashing` / `IsJumpSlashing` が解除されないまま `attackToken` が更新され、以降の全攻撃がサーバー側で拒否されていた不具合を修正（`CombatServer.server.luau`, `CombatClient.client.luau`）
+- **ジャストガード直後に直前被弾硬直の同期遅延でパリィが誤拒否される不具合を修正**
+  - `GuardBlocked` 受信時に `localStunnedUntil = 0` を即時クリアし、`canExecuteLocalParry` が遅延した `IsStunned` 属性でパリィを弾かないように修正（`CombatClient.client.luau`）
+
 ## [0.7.2] - 2026-12-21
 
 ### Changed

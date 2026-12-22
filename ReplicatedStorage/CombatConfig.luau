@@ -10,7 +10,7 @@ export type SoundEffectConfig = {
 	PITCH_VARIATION: number,
 }
 
-export type HitReactionKey = "Small" | "Medium" | "Large" | "FaceCrumple" | "Blowback"
+export type HitReactionKey = "Small" | "Medium" | "Large" | "FaceCrumple" | "Stagger" | "Blowback" | "BlowbackProne"
 
 export type HitReactionConfig = {
 	NAME: string,
@@ -166,6 +166,42 @@ export type DashAttackConfig = {
 	LUNGE_EASING_DIRECTION: Enum.EasingDirection,
 }
 
+export type BackFollowupAttackConfig = {
+	NAME: string,
+	HIT_KEY: string,
+	ANIMATION_ID: string,
+	TRIGGER_DELAY: number,
+	DURATION: number,
+	PLAYBACK_SPEED: number,
+	COOLDOWN: number,
+	FADE_TIME: number,
+	TRAIL_START_RATIO: number,
+	TRAIL_END_RATIO: number,
+	LUNGE_STOP_DISTANCE: number,
+	LUNGE_MIN_DISTANCE: number,
+	LUNGE_MAX_DISTANCE: number,
+	LUNGE_SPEED: number,
+	LUNGE_START_DELAY: number,
+	LUNGE_EASING_STYLE: Enum.EasingStyle,
+	LUNGE_EASING_DIRECTION: Enum.EasingDirection,
+}
+
+export type JumpSlashAttackConfig = {
+	NAME: string,
+	HIT_KEY: string,
+	ANIMATION_ID: string,
+	DURATION: number,
+	HOLD_FRAME: number,
+	AIR_PLAYBACK_SPEED: number,
+	LAND_PLAYBACK_SPEED: number,
+	LAND_ACTIVE_FRAMES: number,
+	MAX_AIR_DURATION: number,
+	COOLDOWN: number,
+	FADE_TIME: number,
+	TRAIL_START_FRAME: number,
+	TRAIL_END_FRAME: number,
+}
+
 local CombatConfig = {
 	-- ========================================
 	-- 基準フレームレート設定（60F = 1秒・技やアクションの時間はすべて整数フレームで格納）
@@ -218,7 +254,7 @@ local CombatConfig = {
 		ENABLED = true,
 		SIZE_STUDS = 0.975, -- ハートの大きさ（ワールド空間のスタッド単位・初期0.65の縦横1.5倍）
 		TORSO_OFFSET = Vector3.new(-0.30, 0.28, -0.10), -- キャラ左胸（心臓位置）の Torso ローカルオフセット
-		HOLD_DURATION = 78, -- ハートブレイク表示維持時間 [F]（フェードアウト 12F 込みでよろけ 90F と一致）
+		HOLD_DURATION = 78, -- ハートブレイク表示維持時間 [F]（フェードアウト 12F 込みでひるみ 90F と一致）
 		FADE_OUT_DURATION = 12, -- フェードアウト時間 [F]
 		FILL_COLOR = Color3.fromRGB(255, 255, 255), -- ブレイクショット条件未達成時の中身色（白）
 		OUTLINE_COLOR = Color3.fromRGB(45, 45, 55), -- 条件未達成時の枠色（白ハートが視認しやすい暗色）
@@ -247,11 +283,25 @@ local CombatConfig = {
 		ATTACKER_RECOIL_PUSHBACK_DURATION = 6, -- 反動継続時間 [F]
 		-- ジャストガード設定（ガード操作開始から JUST_GUARD_WINDOW 以内にガードすると発動）
 		JUST_GUARD_WINDOW = 5, -- ジャストガード成立ウィンドウ [F]
-		JUST_GUARD_HITSTOP_FRAMES = 10, -- ジャストガード時に攻撃側へ設ける振りかぶりヒットストップ時間 [F]（＋通常弾かれ 33F ＝ 全体 43F）
+		JUST_GUARD_DEFENDER_EXTRA_STUN = 10, -- ジャストガード時の防御側（ガード側）追加硬直 [F]（通常 10F ＋ 10F ＝ 計 20F）
+		JUST_GUARD_HITSTOP_FRAMES = 10, -- ジャストガード時に攻撃側へ設ける振りかぶりヒットストップ時間 [F]
 		JUST_GUARD_HITSTOP_PULLBACK_FRAMES = 4, -- ヒットストップ冒頭で攻撃モーションをわずかに振りかぶり方向へ戻す時間 [F]（残り 6F は完全停止）
 		JUST_GUARD_HITSTOP_PULLBACK_SPEED = -0.35, -- 振りかぶり逆再生の速度倍率
-		JUST_GUARD_ATTACKER_EXTRA_STUN = 10, -- 互換参照用（JUST_GUARD_HITSTOP_FRAMES と同値 [F]）
+		JUST_GUARD_ATTACKER_EXTRA_STUN = 10, -- ジャストガード時の攻撃側追加硬直 [F]（ヒットストップ 10F ＋ 通常弾かれ 33F ＋ 追加 10F ＝ 計 53F）
+		JUST_GUARD_FORCE_SLASH_WINDOW = 20, -- ジャストガード後にパリィ未派生の場合、防御側硬直(20F)終了後から右クリック押下に関わらず斬りになる猶予 [F]
 		JUST_GUARD_FLASH_DURATION = 18, -- ジャストガード成功時にガード側が軽く光る演出時間 [F]
+	},
+
+	-- ========================================
+	-- 背後攻撃（よろけ：2歩の千鳥足ふらつき）設定テーブル [単位: F]
+	-- ========================================
+	BACK_ATTACK_SETTINGS = {
+		ENABLED = true, -- 背後から通常剣撃・ダッシュ攻撃を受けたときに「よろけ」を発生させる
+		BACK_ANGLE_DOT = 0.50, -- 背後判定しきい値（targetLook:Dot(toAttacker) <= -0.50 ＝ 背後左右60度・後方120度）
+		STEP_COUNT = 2, -- 千鳥足の歩数（2歩：左→右へ蛇行しながらふらつく）
+		FORWARD_DISTANCE = 4.5, -- 千鳥足全体での前方ふらつき移動距離 [studs]
+		LATERAL_SWAY_SPEED = 5.5, -- 左右の千鳥足ふらつき横速度ピーク [studs/sec]
+		MOVE_DURATION = 41, -- 千鳥足の移動継続時間 [F]（硬直 46F のうち 2歩目踏みとどまりの 41F までフラつく）
 	},
 
 	-- ========================================
@@ -263,7 +313,7 @@ local CombatConfig = {
 		-- 1撃目（右上→左下振り下ろし）
 		Slash1 = {
 			DAMAGE = 10, -- 与えるダメージ
-			REACTION = "Small", -- やられモーション: "Small" / "Medium" / "Large" / "FaceCrumple"
+			REACTION = "Small", -- やられモーション: "Small" / "Medium" / "Large" / "FaceCrumple" / "Stagger" / "Blowback"
 			HITBOX_SIZE = Vector3.new(4.8, 4.5, 5.2), -- 当たり判定ボックスの大きさ [studs]
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2), -- キャラ正面基準のオフセット
 			ACTIVE_START = 7, -- 当たり判定の開始フレーム [F]
@@ -293,17 +343,17 @@ local CombatConfig = {
 		-- 前蹴り（右クリック押下中 + 左クリック）
 		Kick = {
 			DAMAGE = 10,
-			REACTION = "FaceCrumple", -- 蹴りヒット時は「よろけ」
+			REACTION = "FaceCrumple", -- 蹴りヒット時は「ひるみ」
 			HITBOX_SIZE = Vector3.new(3.8, 4.2, 4.6),
 			HITBOX_OFFSET = CFrame.new(0, -0.2, -2.8),
-			ACTIVE_START = 8, -- 当たり判定の開始フレーム [F]
-			ACTIVE_END = 20, -- 当たり判定の終了フレーム [F]
+			ACTIVE_START = 25, -- 当たり判定の開始フレーム [F]
+			ACTIVE_END = 37, -- 当たり判定の終了フレーム [F]（持続 12F）
 			GUARD_BREAK = true, -- 前蹴りは盾ガードを崩す
 		},
 		-- コンボ2発目派生：回転蹴り（1撃目後、右クリック押下中 + 左クリックで派生・2連撃で終了）
 		MmaKick = {
 			DAMAGE = 10,
-			REACTION = "FaceCrumple", -- 蹴りヒット時は「よろけ」
+			REACTION = "FaceCrumple", -- 蹴りヒット時は「ひるみ」
 			HITBOX_SIZE = Vector3.new(5.2, 4.6, 5.6),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2),
 			ACTIVE_START = 17, -- 元アニメ基準の開始フレーム [F]（1.5x再生時 約 11F）
@@ -313,7 +363,7 @@ local CombatConfig = {
 		-- コンボ3発目派生：飛び回し蹴り（剣2連撃後、右クリック押下中 + 左クリックで派生・3連撃で終了）
 		SpinKick = {
 			DAMAGE = 10,
-			REACTION = "FaceCrumple", -- 他の蹴りと同じくヒット時は「よろけ」
+			REACTION = "FaceCrumple", -- 他の蹴りと同じくヒット時は「ひるみ」
 			HITBOX_SIZE = Vector3.new(5.6, 5.0, 5.8),
 			HITBOX_OFFSET = CFrame.new(0, 0.2, -3.4),
 			ACTIVE_START = 78, -- 元アニメ基準の開始フレーム [F]（地上溜め +15F 込み、2.5x再生時 約 31F）
@@ -362,10 +412,30 @@ local CombatConfig = {
 			ACTIVE_END = 33, -- 当たり判定の終了フレーム [F]
 			GUARD_BREAK = false, -- 盾ガードで防げる剣撃
 		},
-		-- パリィ（ジャストガード成功後 5F 以内に攻撃ボタンで発動・ガード不能・よろけ付与・剣撃モーション中にもヒット可能）
+		-- 背面ヒット自動追撃：回転斬り上げ（バックダッシュ攻撃モーション・吹っ飛び属性）
+		BackFollowup = {
+			DAMAGE = 30,
+			REACTION = "Blowback", -- 吹っ飛び属性（正面なら仰向け吹っ飛び、背面ならうつ伏せ吹っ飛び）
+			HITBOX_SIZE = Vector3.new(6.0, 5.6, 6.2),
+			HITBOX_OFFSET = CFrame.new(0, 0.4, -3.5),
+			ACTIVE_START = 22, -- 元アニメ基準の開始フレーム [F]（1.45x再生時 約 15F）
+			ACTIVE_END = 34, -- 元アニメ基準の終了フレーム [F]（1.45x再生時 約 23F）
+			GUARD_BREAK = true,
+		},
+		-- ジャンプ斬り（ジャンプ上昇中に左クリック→頂点から再生・頭高さ付近で判定発生し着地まで継続・ヒット後攻撃側有利・ガード可）
+		JumpSlash = {
+			DAMAGE = 30,
+			REACTION = "Large", -- 硬直 35F（着地硬直 16F に対して攻撃側 +17F〜+19F 有利）
+			HITBOX_SIZE = Vector3.new(5.6, 6.2, 5.8),
+			HITBOX_OFFSET = CFrame.new(0, -0.6, -3.2),
+			ACTIVE_START = 42, -- 元アニメ基準の開始フレーム [F]（3.0x 再生時 14F＝攻撃側 HRP が相手頭部高さ付近で発生）
+			ACTIVE_END = 48, -- 元アニメ基準のホールド位置 [F]（未着地時はこのまま落下・判定継続）
+			GUARD_BREAK = false, -- 盾ガード可能
+		},
+		-- パリィ（ジャストガード成功後 5F 以内に攻撃ボタンで発動・ガード不能・ひるみ付与・剣撃モーション中にもヒット可能）
 		Parry = {
 			DAMAGE = 10,
-			REACTION = "FaceCrumple", -- 蹴りと同様にヒット時は「よろけ（90F ハートブレイク）」
+			REACTION = "FaceCrumple", -- 蹴りと同様にヒット時は「ひるみ（90F ハートブレイク）」
 			HITBOX_SIZE = Vector3.new(5.4, 4.6, 5.6),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2),
 			ACTIVE_START = 16, -- 元アニメ基準の開始フレーム [F]（1.5x再生時 約 11F）
@@ -388,7 +458,7 @@ local CombatConfig = {
 	},
 
 	-- ========================================
-	-- やられモーション（小・中・大・よろけ・ふっとび）設定テーブル [単位: F]
+	-- やられモーション（小・中・大・ひるみ・よろけ・ふっとび）設定テーブル [単位: F]
 	-- ※ 1発目(Small) STUN 24F > 1→2間隔 20F（最速2発目が連続ヒット）
 	-- ※ 2発目(Medium) 通常 STUN 31F（持続後半ヒット時も37F基準に揃え、最速3発目40Fに対してガード開始約3Fでジャストガード成立）
 	-- ※ 2発目(Medium) カウンター STUN 41F > 2→3間隔 34F（最速2発目カウンターから3発目が連続ヒット）
@@ -421,19 +491,29 @@ local CombatConfig = {
 			KNOCKBACK_SPEED = 22, -- 3撃目前進5.5の80% = 4.4スタッド
 			KNOCKBACK_DURATION = 12, -- 押し戻し時間 [F]
 		},
-		--  よろけ（旧：崩れダウン（顔））：蹴りヒット時の専用やられモーション
-		-- 90F 以内は完全硬直（この間に追撃を喰らうとよろけ解除＆ノーマルヒット扱い）
+		-- ひるみ（ブレイクショット発動可能）：蹴り・パリィヒット時の専用やられモーション
+		-- 90F 以内は完全硬直（この間に追撃を喰らうとひるみ解除＆ノーマルヒット扱い）
 		-- 90F 経過後は操作がなければそのまま倒れ、移動やガード入力があれば即座に行動へ移行可能
 		FaceCrumple = {
 			NAME = "HitReact_FaceCrumple",
 			ANIMATION_ID = "rbxassetid://120874821664777",
-			DURATION = 165, -- 全モーション長さ [F]（よろけ→倒れ→起き上がり）
-			STUN_DURATION = 90, -- よろけ完全硬直時間 [F]（90F 経過後は移動・ガード等でキャンセル可）
+			DURATION = 165, -- 全モーション長さ [F]（ひるみ→倒れ→起き上がり）
+			STUN_DURATION = 90, -- ひるみ完全硬直時間 [F]（90F 経過後は移動・ガード等でキャンセル可）
 			COUNTER_STUN_DURATION = 90,
 			KNOCKBACK_SPEED = 6, -- 追撃しやすいよう、その場付近で崩れる軽めの押し戻し [studs/sec]
 			KNOCKBACK_DURATION = 7, -- 押し戻し時間 [F]
 		},
-		-- ふっとび：ブレイクショット被弾時の専用やられモーション（攻撃側→被弾側HRP線状に12スタッド仰向け吹き飛び）
+		-- よろけ：背後から攻撃を受けたときの専用やられモーション（2歩千鳥足でふらつく）
+		Stagger = {
+			NAME = "よろけ",
+			ANIMATION_ID = "rbxassetid://138082713723379",
+			DURATION = 50, -- 全モーション長さ [F]（背中被弾→2歩千鳥足→体勢立て直し）
+			STUN_DURATION = 46, -- よろけ硬直時間 [F]（千鳥足でふらついている間は操作・ガード不可）
+			COUNTER_STUN_DURATION = 46,
+			KNOCKBACK_SPEED = 6.6, -- 千鳥足移動の基本前方速度（蛇行詳細は BACK_ATTACK_SETTINGS を参照）
+			KNOCKBACK_DURATION = 41, -- 押し出し時間 [F]
+		},
+		-- ふっとび（仰向け）：吹っ飛び属性攻撃を正面から被弾したときの専用やられモーション（12スタッド仰向け吹き飛び）
 		Blowback = {
 			NAME = "HitReact_Blowback",
 			ANIMATION_ID = "rbxassetid://75380648565057",
@@ -442,6 +522,16 @@ local CombatConfig = {
 			COUNTER_STUN_DURATION = 87,
 			KNOCKBACK_SPEED = 30, -- 30 studs/sec × 24F = 12.0 スタッド（攻撃側→被弾側HRP線状）
 			KNOCKBACK_DURATION = 24, -- 押し戻し時間 [F]
+		},
+		-- ふっとび（うつ伏せ）：吹っ飛び属性攻撃を背面から被弾したときの専用やられモーション（12スタッドうつ伏せ吹き飛び）
+		BlowbackProne = {
+			NAME = "HitReact_BlowbackProne",
+			ANIMATION_ID = "rbxassetid://73660772197365",
+			DURATION = 93, -- 全モーション長さ [F]（うつ伏せ吹き飛び→腹着地→手をついて起き上がり）
+			STUN_DURATION = 87, -- ふっとび硬直時間 [F]
+			COUNTER_STUN_DURATION = 87,
+			KNOCKBACK_SPEED = 30, -- 30 studs/sec × 24F = 12.0 スタッド（攻撃側→被弾側HRP線状）
+			KNOCKBACK_DURATION = 24, -- 押し出し時間 [F]
 		},
 	} :: { [HitReactionKey]: HitReactionConfig },
 
@@ -602,14 +692,14 @@ local CombatConfig = {
 	KICK_ATTACK = {
 		NAME = "FrontKick",
 		HIT_KEY = "Kick",
-		ANIMATION_ID = "rbxassetid://103069933952935",
-		DURATION = 34, -- [F]
-		EXTRA_RECOVERY = 7, -- 蹴り後の追加後隙 [F]
+		ANIMATION_ID = "rbxassetid://118714307877423",
+		DURATION = 51, -- [F]（発生 25F に合わせた溜め延長版）
+		EXTRA_RECOVERY = 17, -- 蹴り後の追加後隙 [F]（+10F延長：全体硬直 68F）
 		COOLDOWN = 9, -- [F]
 		FADE_TIME = 4, -- [F]
 		LUNGE_DISTANCE = 3.5,
 		LUNGE_SPEED = 16.0,
-		LUNGE_START_DELAY = 5, -- [F]
+		LUNGE_START_DELAY = 20, -- [F]（蹴り出し直前から踏み込み開始）
 		LUNGE_EASING_STYLE = Enum.EasingStyle.Quad,
 		LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
 	} :: KickAttackConfig,
@@ -653,7 +743,7 @@ local CombatConfig = {
 	} :: MmaKickAttackConfig,
 
 	-- ========================================
-	-- ブレイクショット（よろけ暗転中の10度傾きラインがハートをかすめた後に左クリックで発動・回転袈裟斬り）設定 [時間単位: F]
+	-- ブレイクショット（ひるみ暗転中の10度傾きラインがハートをかすめた後に左クリックで発動・回転袈裟斬り）設定 [時間単位: F]
 	-- ========================================
 	BREAK_SHOT = {
 		NAME = "回転袈裟斬り",
@@ -752,6 +842,48 @@ local CombatConfig = {
 			LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
 		},
 	} :: { [string]: DashAttackConfig },
+
+	-- ========================================
+	-- 背面ヒット（よろけ発生）時の自動素早い追撃（バックダッシュ攻撃モーション：回転斬り上げ）[時間単位: F]
+	-- ========================================
+	BACK_FOLLOWUP = {
+		NAME = "回転斬り上げ",
+		HIT_KEY = "BackFollowup",
+		ANIMATION_ID = "rbxassetid://96581418252142",
+		TRIGGER_DELAY = 6, -- 背面ヒット確認から自動追撃へ移行する短い繋ぎ間 [F]
+		DURATION = 46, -- 元アニメ基準 [F]（1.45x再生時 約 32F）
+		PLAYBACK_SPEED = 1.45, -- 素早く追撃する再生速度倍率
+		COOLDOWN = 12, -- 追撃後のクールダウン [F]
+		FADE_TIME = 3, -- [F]
+		TRAIL_START_RATIO = 0.40,
+		TRAIL_END_RATIO = 0.76,
+		LUNGE_STOP_DISTANCE = 2.8, -- 千鳥足中の相手の手前 2.8 スタッドまで自動追尾踏み込み
+		LUNGE_MIN_DISTANCE = 2.0, -- 最低踏み込み距離 [studs]
+		LUNGE_MAX_DISTANCE = 10.0, -- 最大踏み込み距離 [studs]
+		LUNGE_SPEED = 26.0, -- 素早く距離を詰める踏み込み速度 [studs/sec]
+		LUNGE_START_DELAY = 3, -- 元アニメ基準 [F]
+		LUNGE_EASING_STYLE = Enum.EasingStyle.Cubic,
+		LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
+	} :: BackFollowupAttackConfig,
+
+	-- ========================================
+	-- ジャンプ斬り（ジャンプ上昇中に左クリック→頂点から再生・48Fホールド落下・着地攻撃）[時間単位: F]
+	-- ========================================
+	JUMP_SLASH_ATTACK = {
+		NAME = "ジャンプ斬り",
+		HIT_KEY = "JumpSlash",
+		ANIMATION_ID = "rbxassetid://87204580852517",
+		DURATION = 90, -- 元アニメ全長 [F]
+		HOLD_FRAME = 48, -- 落下継続時にポーズ固定＆判定継続するキーフレーム [F]（11番目・0.800s）
+		AIR_PLAYBACK_SPEED = 3.0, -- 頂点→平地着地（約 16F）に合わせて 0F→48F を再生する速度倍率
+		LAND_PLAYBACK_SPEED = 2.625, -- 着地後の 48F→90F（42F）を約 16F で再生（Large 35F 硬直に対して攻撃側有利）
+		LAND_ACTIVE_FRAMES = 6, -- 着地瞬間に攻撃判定を維持・発生させる時間 [F]
+		MAX_AIR_DURATION = 300, -- 高所落下時の安全上限時間 [F]（5秒）
+		COOLDOWN = 0, -- 着地硬直明けにすぐ有利フレームから追撃可能 [F]
+		FADE_TIME = 3, -- [F]
+		TRAIL_START_FRAME = 36, -- 剣閃トレイル開始フレーム [F]
+		TRAIL_END_FRAME = 60, -- 着地後の剣閃トレイル終了フレーム [F]
+	} :: JumpSlashAttackConfig,
 
 	-- ========================================
 	-- パリィ（ジャストガード成功後 5F 以内に左クリックで発動）[時間単位: F]
@@ -967,6 +1099,29 @@ function CombatConfig.getParryMoveLockDuration(): number
 	local speed = if cfg.PLAYBACK_SPEED > 0 then cfg.PLAYBACK_SPEED else 1
 	local lungeEnd = (cfg.LUNGE_START_DELAY / (frameRate * speed)) + CombatConfig.getParryLungeDuration()
 	return math.max(CombatConfig.getParryDuration(), lungeEnd)
+end
+
+function CombatConfig.getBackFollowupDuration(): number
+	local cfg = CombatConfig.BACK_FOLLOWUP
+	local speed = if cfg.PLAYBACK_SPEED > 0 then cfg.PLAYBACK_SPEED else 1
+	return cfg.DURATION / (CombatConfig.FRAME_RATE * speed)
+end
+
+function CombatConfig.getBackFollowupMoveLockDuration(lungeDistance: number?): number
+	local frameRate = CombatConfig.FRAME_RATE
+	local cfg = CombatConfig.BACK_FOLLOWUP
+	local speed = if cfg.PLAYBACK_SPEED > 0 then cfg.PLAYBACK_SPEED else 1
+	local dist = if lungeDistance and lungeDistance > 0 then lungeDistance else cfg.LUNGE_MIN_DISTANCE
+	local lungeDur = if cfg.LUNGE_SPEED > 0 then (dist / cfg.LUNGE_SPEED) else 0
+	local lungeEnd = (cfg.LUNGE_START_DELAY / (frameRate * speed)) + lungeDur
+	return math.max(CombatConfig.getBackFollowupDuration(), lungeEnd)
+end
+
+function CombatConfig.getJumpSlashLandRecoveryDuration(): number
+	local cfg = CombatConfig.JUMP_SLASH_ATTACK
+	local remainFrames = math.max(0, cfg.DURATION - cfg.HOLD_FRAME)
+	local speed = if cfg.LAND_PLAYBACK_SPEED > 0 then cfg.LAND_PLAYBACK_SPEED else 1
+	return remainFrames / (CombatConfig.FRAME_RATE * speed)
 end
 
 return CombatConfig
