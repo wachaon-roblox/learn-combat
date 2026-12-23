@@ -44,6 +44,7 @@ type CharacterTrackBundle = {
 	parryTrack: AnimationTrack?,
 	breakShotTrack: AnimationTrack?,
 	guardTrack: AnimationTrack?,
+	gunShieldStanceTrack: AnimationTrack?,
 	dodgeTracks: { [string]: AnimationTrack },
 	dashAttackTracks: { [string]: AnimationTrack },
 	jumpSlashTrack: AnimationTrack?,
@@ -135,14 +136,31 @@ type LocalJumpSlashState = {
 	trailEnabled: boolean,
 }
 
+type PitchRigEntry = {
+	rootJoint: Motor6D,
+	baseRootC0: CFrame,
+	neck: Motor6D?,
+	baseNeckC0: CFrame?,
+	leftHip: Motor6D?,
+	baseLeftHipC0: CFrame?,
+	rightHip: Motor6D?,
+	baseRightHipC0: CFrame?,
+	currentPitch: number,
+}
+
 -- ファイル内の変数
 local localBundle: CharacterTrackBundle? = nil
 local activeTrails: { [Model]: TrailWindow } = {}
 local activeHearts: { [Model]: HeartEffectEntry } = {}
+local characterPitchRigs: { [Model]: PitchRigEntry } = {}
 local breakShotOverlay: BreakShotOverlayRefs? = nil
 
 local isRightMouseDown = false
 local isLocalGuarding = false
+local isLocalGunShieldStance = false
+local isLocalSniperAiming = false
+local lastSentGunShieldPitch = 0
+local lastGunShieldPitchSyncAt = 0
 local isLocalSprinting = false
 local sprintStaminaTimer = 0.0
 local activeLunge: ActiveLungeState? = nil
@@ -185,6 +203,27 @@ end
 local function isMeleeCameraMode(): boolean
 	local mode = localPlayer:GetAttribute("CameraMode")
 	return mode == nil or mode == "melee"
+end
+
+-- 腰撃ち（range）／狙撃（sniper）カメラモード中はガンシールド構え対象とする
+local function isGunShieldCameraMode(): boolean
+	local mode = localPlayer:GetAttribute("CameraMode")
+	return mode == "range" or mode == "sniper"
+end
+
+-- スナイパー（狙撃ズーム）モード中か判定する
+local function isSniperCameraMode(): boolean
+	return localPlayer:GetAttribute("CameraMode") == "sniper"
+end
+
+-- 現在の状態に応じた目標歩行速度（盾ガード中・スナイパーモード中は通常の GUARD_SPEED_MULTIPLIER 倍）
+local function getDesiredLocalWalkSpeed(): number
+	if isLocalGuarding or isSniperCameraMode() then
+		return CombatConfig.DEFAULT_WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
+	elseif isLocalSprinting then
+		return CombatConfig.SPRINT_SPEED
+	end
+	return CombatConfig.DEFAULT_WALK_SPEED
 end
 
 local function isDodgeKeyCode(keyCode: Enum.KeyCode): boolean
@@ -267,6 +306,7 @@ local function loadLocalCharacterTracks(character: Model)
 	local parryTrack = loadTrack(animator, CombatConfig.PARRY_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local breakShotTrack = loadTrack(animator, CombatConfig.BREAK_SHOT.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local guardTrack = loadTrack(animator, CombatConfig.GUARD_ANIMATION_ID, Enum.AnimationPriority.Action2, true)
+	local gunShieldStanceTrack = loadTrack(animator, CombatConfig.GUN_SHIELD_STANCE.ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 
 	local dodgeTracks: { [string]: AnimationTrack } = {}
 	for dirKey, animId in CombatConfig.DODGE_SETTINGS.ANIMATION_IDS do
@@ -310,6 +350,7 @@ local function loadLocalCharacterTracks(character: Model)
 		parryTrack = parryTrack,
 		breakShotTrack = breakShotTrack,
 		guardTrack = guardTrack,
+		gunShieldStanceTrack = gunShieldStanceTrack,
 		dodgeTracks = dodgeTracks,
 		dashAttackTracks = dashAttackTracks,
 		jumpSlashTrack = jumpSlashTrack,
@@ -402,11 +443,329 @@ local function setLocalGuardState(wantGuard: boolean, suppressServerNotify: bool
 		local character = localPlayer.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		if humanoid and humanoid.Health > 0 then
-			humanoid.WalkSpeed = if wantGuard
-				then CombatConfig.DEFAULT_WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
-				else CombatConfig.DEFAULT_WALK_SPEED
+			humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
 		end
 	end
+end
+
+-- スナイパーモード（sniper）の歩行速度（盾ガードと同速）をクライアント・サーバー間で同期する
+local function syncLocalSniperAimState(suppressServerNotify: boolean?)
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local wantSniper = isSniperCameraMode()
+		and localPlayer:GetAttribute("IsLoggedIn") == true
+		and not GuiService.MenuIsOpen
+		and character ~= nil
+		and humanoid ~= nil
+		and humanoid.Health > 0
+	local now = os.clock()
+
+	if isLocalSniperAiming ~= wantSniper then
+		isLocalSniperAiming = wantSniper
+		if not suppressServerNotify then
+			combatActionEvent:FireServer(if wantSniper then "SniperAimStart" else "SniperAimEnd")
+		end
+	end
+
+	if humanoid and humanoid.Health > 0 and not activeLunge and not activeJumpSlash and now >= localAttackEndTime and now >= localDodgeEndTime and now >= localStunnedUntil and now >= localGuardStunnedUntil then
+		local desiredSpeed = getDesiredLocalWalkSpeed()
+		if math.abs(humanoid.WalkSpeed - desiredSpeed) > 1e-3 then
+			humanoid.WalkSpeed = desiredSpeed
+		end
+	end
+end
+
+-- ガンシールド構えアニメーション（左腕前・盾表面上向き・右手中間支え・脚ウェイト0で歩行合成対応）の再生／停止を同期する
+local function syncGunShieldStanceAnimation(active: boolean)
+	local bundle = localBundle
+	local stanceCfg = CombatConfig.GUN_SHIELD_STANCE
+	if not bundle or not bundle.gunShieldStanceTrack then
+		return
+	end
+
+	if active then
+		if not bundle.gunShieldStanceTrack.IsPlaying then
+			bundle.gunShieldStanceTrack:Play(stanceCfg.FADE_IN_TIME / FRAME_RATE)
+		end
+	else
+		if bundle.gunShieldStanceTrack.IsPlaying then
+			bundle.gunShieldStanceTrack:Stop(stanceCfg.FADE_OUT_TIME / FRAME_RATE)
+		end
+	end
+end
+
+-- クライアント側でも即時（遅延ゼロ）で右手の剣の表示／非表示を切り替える（サーバー側と同期）
+local function setLocalSwordVisible(visible: boolean)
+	local character = localPlayer.Character
+	local sword = character and character:FindFirstChild("EquippedMedievalSword")
+	local parts: { BasePart } = {}
+
+	if not sword then
+		return
+	end
+
+	if sword:IsA("BasePart") then
+		table.insert(parts, sword)
+	else
+		for _, descendant in sword:GetDescendants() do
+			if descendant:IsA("BasePart") then
+				table.insert(parts, descendant)
+			elseif not visible and descendant:IsA("Trail") then
+				descendant.Enabled = false
+			end
+		end
+	end
+
+	for _, part in parts do
+		if not visible then
+			if part:GetAttribute("OriginalTransparency") == nil then
+				part:SetAttribute("OriginalTransparency", part.Transparency)
+			end
+			part.Transparency = 1
+		else
+			local orig = part:GetAttribute("OriginalTransparency")
+			if typeof(orig) == "number" then
+				part.Transparency = orig
+			else
+				part.Transparency = 0
+			end
+		end
+	end
+end
+
+local function setLocalGunShieldStance(wantStance: boolean, suppressServerNotify: boolean?)
+	if isLocalGunShieldStance == wantStance then
+		syncGunShieldStanceAnimation(wantStance)
+		return
+	end
+
+	isLocalGunShieldStance = wantStance
+	if wantStance then
+		stopLocalFlinchAnimation(5 / FRAME_RATE)
+		if isLocalGuarding then
+			setLocalGuardState(false, true)
+		end
+	end
+
+	syncGunShieldStanceAnimation(wantStance)
+	setLocalSwordVisible(not wantStance)
+	if not wantStance then
+		lastSentGunShieldPitch = 0
+		lastGunShieldPitchSyncAt = 0
+	end
+	if not suppressServerNotify then
+		combatActionEvent:FireServer(if wantStance then "GunShieldStanceStart" else "GunShieldStanceEnd")
+	end
+end
+
+-- カメラ上下角（Pitch）に合わせて上半身（RootJoint・Neck）を傾け、両脚（Left Hip / Right Hip）で打ち消すためのリグ情報を取得する
+local function getOrCreatePitchRig(character: Model): PitchRigEntry?
+	local existing = characterPitchRigs[character]
+	local hrp: Instance?
+	local torso: Instance?
+	local rootJoint: Instance?
+	local neck: Instance?
+	local leftHip: Instance?
+	local rightHip: Instance?
+	local entry: PitchRigEntry
+
+	if existing then
+		if existing.rootJoint.Parent ~= nil then
+			return existing
+		end
+		characterPitchRigs[character] = nil
+	end
+
+	hrp = character:FindFirstChild("HumanoidRootPart")
+	torso = character:FindFirstChild("Torso")
+	if not hrp or not torso then
+		return nil
+	end
+	rootJoint = hrp:FindFirstChild("RootJoint")
+	if not rootJoint or not rootJoint:IsA("Motor6D") then
+		return nil
+	end
+
+	neck = torso:FindFirstChild("Neck")
+	leftHip = torso:FindFirstChild("Left Hip")
+	rightHip = torso:FindFirstChild("Right Hip")
+
+	entry = {
+		rootJoint = rootJoint,
+		baseRootC0 = rootJoint.C0,
+		neck = if neck and neck:IsA("Motor6D") then neck else nil,
+		baseNeckC0 = if neck and neck:IsA("Motor6D") then neck.C0 else nil,
+		leftHip = if leftHip and leftHip:IsA("Motor6D") then leftHip else nil,
+		baseLeftHipC0 = if leftHip and leftHip:IsA("Motor6D") then leftHip.C0 else nil,
+		rightHip = if rightHip and rightHip:IsA("Motor6D") then rightHip else nil,
+		baseRightHipC0 = if rightHip and rightHip:IsA("Motor6D") then rightHip.C0 else nil,
+		currentPitch = 0,
+	}
+	characterPitchRigs[character] = entry
+
+	character.AncestryChanged:Connect(function(_, parent)
+		if not parent then
+			characterPitchRigs[character] = nil
+		end
+	end)
+
+	return entry
+end
+
+-- 上半身ピッチ回転を R6 Motor6D.C0 へ適用する（腰支点回転＋両脚打ち消し＋首の自然な追従）
+local function applyCharacterAimPitch(entry: PitchRigEntry, pitch: number)
+	local stanceCfg = CombatConfig.GUN_SHIELD_STANCE
+	local pivot: Vector3
+	local torsoPitchCF: CFrame
+	local hipCancelRot: CFrame
+	local neckExtraRot: CFrame
+
+	if math.abs(pitch) < 1e-4 then
+		entry.rootJoint.C0 = entry.baseRootC0
+		if entry.leftHip and entry.baseLeftHipC0 and entry.leftHip.Parent then
+			entry.leftHip.C0 = entry.baseLeftHipC0
+		end
+		if entry.rightHip and entry.baseRightHipC0 and entry.rightHip.Parent then
+			entry.rightHip.C0 = entry.baseRightHipC0
+		end
+		if entry.neck and entry.baseNeckC0 and entry.neck.Parent then
+			entry.neck.C0 = entry.baseNeckC0
+		end
+		return
+	end
+
+	pivot = Vector3.new(0, stanceCfg.WAIST_PIVOT_Y, 0)
+	torsoPitchCF = CFrame.new(pivot) * CFrame.Angles(pitch, 0, 0) * CFrame.new(-pivot)
+	hipCancelRot = CFrame.Angles(-pitch, 0, 0)
+	neckExtraRot = CFrame.Angles(pitch * stanceCfg.NECK_EXTRA_PITCH_RATIO, 0, 0)
+
+	entry.rootJoint.C0 = torsoPitchCF * entry.baseRootC0
+	if entry.leftHip and entry.baseLeftHipC0 and entry.leftHip.Parent then
+		entry.leftHip.C0 = CFrame.new(entry.baseLeftHipC0.Position) * hipCancelRot * entry.baseLeftHipC0.Rotation
+	end
+	if entry.rightHip and entry.baseRightHipC0 and entry.rightHip.Parent then
+		entry.rightHip.C0 = CFrame.new(entry.baseRightHipC0.Position) * hipCancelRot * entry.baseRightHipC0.Rotation
+	end
+	if entry.neck and entry.baseNeckC0 and entry.neck.Parent then
+		entry.neck.C0 = CFrame.new(entry.baseNeckC0.Position) * neckExtraRot * entry.baseNeckC0.Rotation
+	end
+end
+
+-- 自分および他プレイヤーのガンシールド構え時上下傾きを毎フレーム滑らかに更新する
+local function updateAllGunShieldAimPitches(dt: number)
+	local stanceCfg = CombatConfig.GUN_SHIELD_STANCE
+	local now = os.clock()
+	local alpha: number
+	local maxUp: number
+	local maxDown: number
+	local syncIntervalSec: number
+
+	if not stanceCfg.AIM_PITCH_ENABLED then
+		return
+	end
+
+	alpha = math.clamp(dt * stanceCfg.PITCH_LERP_SPEED, 0, 1)
+	maxUp = math.rad(stanceCfg.MAX_PITCH_UP_DEG)
+	maxDown = math.rad(stanceCfg.MAX_PITCH_DOWN_DEG)
+	syncIntervalSec = stanceCfg.PITCH_SYNC_INTERVAL_FRAMES / FRAME_RATE
+
+	-- 1. ローカルプレイヤーの上下傾き更新＋軽量同期送信
+	do
+		local character = localPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if character and humanoid and humanoid.Health > 0 then
+			local targetPitch = 0
+			if isLocalGunShieldStance then
+				local camera = workspace.CurrentCamera
+				if camera then
+					local camPitch = math.asin(math.clamp(camera.CFrame.LookVector.Y, -1, 1))
+					targetPitch = math.clamp(camPitch * stanceCfg.PITCH_FOLLOW_MULTIPLIER, -maxDown, maxUp)
+				end
+				if (now - lastGunShieldPitchSyncAt) >= syncIntervalSec and math.abs(targetPitch - lastSentGunShieldPitch) >= 0.015 then
+					lastSentGunShieldPitch = targetPitch
+					lastGunShieldPitchSyncAt = now
+					combatActionEvent:FireServer("GunShieldPitch", targetPitch)
+				end
+			end
+
+			local existing = characterPitchRigs[character]
+			if targetPitch ~= 0 or (existing and math.abs(existing.currentPitch) > 1e-4) then
+				local entry = existing or getOrCreatePitchRig(character)
+				if entry then
+					local nextPitch = entry.currentPitch + (targetPitch - entry.currentPitch) * alpha
+					if math.abs(nextPitch) < 1e-3 and targetPitch == 0 then
+						nextPitch = 0
+					end
+					entry.currentPitch = nextPitch
+					applyCharacterAimPitch(entry, nextPitch)
+				end
+			end
+		elseif character then
+			characterPitchRigs[character] = nil
+		end
+	end
+
+	-- 2. 他プレイヤーの上下傾き反映（属性 IsGunShieldStance / GunShieldAimPitch を参照）
+	for _, otherPlayer in Players:GetPlayers() do
+		if otherPlayer == localPlayer then
+			continue
+		end
+		local otherChar = otherPlayer.Character
+		if not otherChar then
+			continue
+		end
+		local otherHum = otherChar:FindFirstChildOfClass("Humanoid")
+		if not otherHum or otherHum.Health <= 0 then
+			characterPitchRigs[otherChar] = nil
+			continue
+		end
+
+		local isOtherAiming = otherChar:GetAttribute("IsGunShieldStance") == true
+		local rawAttr = otherChar:GetAttribute("GunShieldAimPitch")
+		local targetPitch = if isOtherAiming and typeof(rawAttr) == "number"
+			then math.clamp(rawAttr, -maxDown, maxUp)
+			else 0
+		local existing = characterPitchRigs[otherChar]
+		if targetPitch ~= 0 or (existing and math.abs(existing.currentPitch) > 1e-4) then
+			local entry = existing or getOrCreatePitchRig(otherChar)
+			if entry then
+				local nextPitch = entry.currentPitch + (targetPitch - entry.currentPitch) * alpha
+				if math.abs(nextPitch) < 1e-3 and targetPitch == 0 then
+					nextPitch = 0
+				end
+				entry.currentPitch = nextPitch
+				applyCharacterAimPitch(entry, nextPitch)
+			end
+		end
+	end
+end
+
+-- 現在の状態がガンシールド構え（腰撃ち／狙撃モード）を維持できるか判定する
+local function canPlayLocalGunShieldStance(now: number): boolean
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not isGunShieldCameraMode() then
+		return false
+	end
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
+		return false
+	end
+	if not character or not humanoid or humanoid.Health <= 0 then
+		return false
+	end
+	if
+		isLocalGuarding
+		or isLocalSprinting
+		or activeLunge ~= nil
+		or activeJumpSlash ~= nil
+		or now < localAttackEndTime
+		or now < localDodgeEndTime
+		or now < localStunnedUntil
+		or now < localGuardStunnedUntil
+	then
+		return false
+	end
+	return true
 end
 
 -- クライアント側（ネットワークオーナー）での即時水平押し戻し（ガードバック／ノックバック）
@@ -603,16 +962,14 @@ local function stopLocalSprint(applyCooldown: boolean?, suppressServerNotify: bo
 		local character = localPlayer.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		if humanoid and humanoid.Health > 0 then
-			humanoid.WalkSpeed = if isLocalGuarding
-				then CombatConfig.DEFAULT_WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
-				else CombatConfig.DEFAULT_WALK_SPEED
+			humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
 		end
 	end
 end
 
 local function startLocalSprint(): boolean
 	local staminaCfg = CombatConfig.STAMINA_SETTINGS
-	if isLocalSprinting or isLocalGuarding or not canUseCombatInput() then
+	if isLocalSprinting or isLocalGuarding or isSniperCameraMode() or not canUseCombatInput() then
 		return false
 	end
 	if StaminaManager.IsBurnout() or not StaminaManager.CanConsume(staminaCfg.SPRINT_STAMINA_COST) then
@@ -644,7 +1001,7 @@ local function tryTransitionToSprint(dodgeDirKey: string?, wasdHeldContinuously:
 	if not isDodgeKeyDown() then
 		return false
 	end
-	if isLocalGuarding or not canUseCombatInput() then
+	if isLocalGuarding or isSniperCameraMode() or not canUseCombatInput() then
 		return false
 	end
 	if StaminaManager.IsBurnout() or not StaminaManager.CanConsume(staminaCfg.SPRINT_STAMINA_COST) then
@@ -708,10 +1065,7 @@ local function stopActiveLunge(keepMovementLocked: boolean?, wasNaturalCompletio
 			if isRightClickHeld() and isMeleeCameraMode() and canUseCombatInput() then
 				setLocalGuardState(true)
 			end
-			lunge.humanoid.WalkSpeed = if isLocalGuarding
-				then CombatConfig.DEFAULT_WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
-				elseif isLocalSprinting then CombatConfig.SPRINT_SPEED
-				else CombatConfig.DEFAULT_WALK_SPEED
+			lunge.humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
 		end
 	end
 end
@@ -1738,6 +2092,10 @@ local function onLocalCharacterAdded(character: Model)
 	localPlayer:SetAttribute("IsDashing", false)
 	localBundle = nil
 	isLocalGuarding = false
+	isLocalGunShieldStance = false
+	isLocalSniperAiming = false
+	lastSentGunShieldPitch = 0
+	lastGunShieldPitchSyncAt = 0
 	isLocalKicking = false
 	localComboStep = 0
 	localAttackStartTime = 0
@@ -2920,6 +3278,10 @@ UserInputService.InputEnded:Connect(function(input: InputObject)
 end)
 
 localPlayer:GetAttributeChangedSignal("CameraMode"):Connect(function()
+	local now = os.clock()
+	if isSniperCameraMode() and isLocalSprinting then
+		stopLocalSprint(false)
+	end
 	if not isMeleeCameraMode() then
 		local wasDown = isRightMouseDown
 		isRightMouseDown = false
@@ -2930,7 +3292,15 @@ localPlayer:GetAttributeChangedSignal("CameraMode"):Connect(function()
 		elseif wasDown then
 			combatActionEvent:FireServer("GuardEnd")
 		end
+		if canPlayLocalGunShieldStance(now) then
+			setLocalGunShieldStance(true)
+		end
+	else
+		if isLocalGunShieldStance then
+			setLocalGunShieldStance(false)
+		end
 	end
+	syncLocalSniperAimState()
 end)
 
 GuiService.MenuOpened:Connect(function()
@@ -2940,6 +3310,10 @@ GuiService.MenuOpened:Connect(function()
 	cancelLocalJumpSlash(true)
 	stopLocalSprint(false)
 	setLocalGuardState(false)
+	if isLocalGunShieldStance then
+		setLocalGunShieldStance(false)
+	end
+	syncLocalSniperAimState()
 end)
 
 combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown, arg2: unknown, arg3: unknown, arg4: unknown, arg5: unknown)
@@ -3163,6 +3537,9 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		if isLocalGuarding then
 			setLocalGuardState(false, true)
 		end
+		if isLocalGunShieldStance then
+			setLocalGunShieldStance(false)
+		end
 
 		local character = localPlayer.Character
 		if character then
@@ -3175,22 +3552,35 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		end
 
 		local bundle = localBundle
+		local isBlowback = (reactionKey == "Blowback" or reactionKey == "BlowbackProne")
+		local animFadeTime = if isBlowback then 0 else (3 / FRAME_RATE)
 		local function playRecoilReactionAndPushback()
 			if localHitReactToken ~= myHitReactToken then
 				return
 			end
 			if bundle then
+				-- 吹っ飛び（仰向け／うつ伏せ）はひるみ後半の倒れモーションや他アクションより最優先でゼロ遅延割り込みさせる
+				if isBlowback then
+					local curChar = localPlayer.Character
+					local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
+					local curAnimator = curHum and curHum:FindFirstChildOfClass("Animator")
+					if curAnimator then
+						for _, playingTrack in curAnimator:GetPlayingAnimationTracks() do
+							playingTrack:Stop(0)
+						end
+					end
+				end
 				if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
-					bundle.activeAttackTrack:Stop(2 / FRAME_RATE)
+					bundle.activeAttackTrack:Stop(if isBlowback then 0 else (2 / FRAME_RATE))
 				end
 				for _, oldTrack in bundle.dodgeTracks do
 					if oldTrack.IsPlaying then
-						oldTrack:Stop(3 / FRAME_RATE)
+						oldTrack:Stop(animFadeTime)
 					end
 				end
 				for _, oldTrack in bundle.hitReactTracks do
 					if oldTrack.IsPlaying then
-						oldTrack:Stop(3 / FRAME_RATE)
+						oldTrack:Stop(animFadeTime)
 					end
 				end
 				local track = bundle.hitReactTracks[reactionKey]
@@ -3200,7 +3590,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 						local reactionCfg = CombatConfig.getHitReactionConfig(reactionKey :: CombatConfig.HitReactionKey)
 						playSpeed = math.clamp((reactionCfg.DURATION / FRAME_RATE) / math.max(recoilAnimDuration, 6 / FRAME_RATE), 0.50, 1.25)
 					end
-					track:Play(3 / FRAME_RATE, 1, playSpeed)
+					track:Play(animFadeTime, 1, playSpeed)
 					track:AdjustSpeed(playSpeed)
 				end
 			end
@@ -3229,6 +3619,29 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			task.delay(hitstopSec, playRecoilReactionAndPushback)
 		else
 			playRecoilReactionAndPushback()
+		end
+	elseif action == "HoldStunForBreakShot" then
+		-- 相手のブレイクショットが確定した瞬間、ひるみ後半の起き上がり割り込みを防ぐため命中まで硬直を延長保持する
+		local holdDuration = if typeof(arg1) == "number" then arg1 else 0
+		if holdDuration > 0 then
+			local now = os.clock()
+			localStunnedUntil = math.max(localStunnedUntil, now + holdDuration)
+			isLocalRecoilStunned = false
+			localSlashDodgeCancelStartAt = 0
+			localSlashDodgeCancelUntil = 0
+			localParryWindowUntil = 0
+			localJustGuardForceSlashUntil = 0
+			stopActiveLunge(false)
+			cancelLocalJumpSlash(true)
+			stopLocalSprint(false, true)
+			isLocalKicking = false
+			localComboStep = 0
+			localAttackEndTime = 0
+			queuedNextAttack = nil
+			queuedBreakShotTarget = nil
+			if isLocalGuarding then
+				setLocalGuardState(false, true)
+			end
 		end
 	elseif action == "GuardBlocked" then
 		-- 盾ガード成功: 短いガード硬直＋微量のガードバック（ジャストガード時は 5F のパリィ受付を付与）
@@ -3332,10 +3745,7 @@ RunService.Stepped:Connect(function(_, dt: number)
 		local character = localPlayer.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		if humanoid and humanoid.Health > 0 and not activeLunge and now >= localStunnedUntil then
-			humanoid.WalkSpeed = if isLocalGuarding
-				then CombatConfig.DEFAULT_WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
-				elseif isLocalSprinting then CombatConfig.SPRINT_SPEED
-				else CombatConfig.DEFAULT_WALK_SPEED
+			humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
 		end
 	end
 	-- いずれかの硬直が解除された時点で右クリックが継続入力中なら即座にガードへ移行する
@@ -3353,6 +3763,16 @@ RunService.Stepped:Connect(function(_, dt: number)
 	then
 		setLocalGuardState(true)
 	end
+	-- 腰撃ち（range）／狙撃（sniper）カメラモード中はガンシールド構えアニメーションを自動維持する（歩きながら構え可能）
+	do
+		local wantGunStance = canPlayLocalGunShieldStance(now)
+		if wantGunStance ~= isLocalGunShieldStance then
+			setLocalGunShieldStance(wantGunStance)
+		elseif isLocalGunShieldStance then
+			syncGunShieldStanceAnimation(true)
+		end
+	end
+	syncLocalSniperAimState()
 	-- ひるみ硬直（90F）解除後：何も入力がなければそのまま倒れ、移動・ガード・攻撃・ドッジ入力があれば即キャンセル
 	if localStunnedUntil == 0 and localBundle then
 		local flinchTrack = localBundle.hitReactTracks.FaceCrumple
@@ -3380,6 +3800,7 @@ RunService.Stepped:Connect(function(_, dt: number)
 			or humanoid.Health <= 0
 			or not canUseCombatInput()
 			or isLocalGuarding
+			or isSniperCameraMode()
 			or activeLunge ~= nil
 			or not isDodgeKeyDown()
 			or StaminaManager.IsBurnout()
@@ -3571,10 +3992,7 @@ RunService.Stepped:Connect(function(_, dt: number)
 						if isRightClickHeld() and isMeleeCameraMode() and canUseCombatInput() then
 							setLocalGuardState(true)
 						end
-						finishedHum.WalkSpeed = if isLocalGuarding
-							then CombatConfig.DEFAULT_WALK_SPEED * CombatConfig.GUARD_SPEED_MULTIPLIER
-							elseif isLocalSprinting then CombatConfig.SPRINT_SPEED
-							else CombatConfig.DEFAULT_WALK_SPEED
+						finishedHum.WalkSpeed = getDesiredLocalWalkSpeed()
 					end
 				end
 			end
@@ -3604,3 +4022,6 @@ RunService.Stepped:Connect(function(_, dt: number)
 		end
 	end
 end)
+
+-- カメラ更新直後・描画直前にカメラ上下角（Pitch）へ連動した上半身ののけぞり・下向きを 1フレーム遅延なく更新する
+RunService:BindToRenderStep("GunShieldAimPitch", Enum.RenderPriority.Camera.Value + 5, updateAllGunShieldAimPitches)

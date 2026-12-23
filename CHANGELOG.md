@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-23
+
+### Added
+
+- **ガンシールド構えアニメーション（`GunShieldStance`）＆腰撃ち／狙撃カメラモード連動**
+  - 左手を前に出して盾の表面を上向き・2 連銃口を正面水平に構え、右手で盾の中間あたりを支えるループアニメーション **`GunShieldStance`**（`rbxassetid://113345081295614`・`animations/GunShieldStance.rbxm`・`Priority = Action2`・両脚ウェイト `0` で 8 方向歩行と合成可能）を作成・追加（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+  - マウスホイールを手前に回して格闘モード（`melee`）から腰撃ちモード（`range`・右クリックズーム `sniper` 含む）へ切り替えたときに自動で構えアニメーションを再生し、構え中は盾との干渉を防ぐため右手の剣（`EquippedMedievalSword`）を一時的に非表示（解除・死亡時に再表示）とする同期処理を実装
+- **ガンシールド構え時のカメラ上下角（Pitch）連動上半身傾き＆マルチプレイ同期**
+  - 腰撃ち／狙撃のガンシールド構え中、カメラの上下角に合わせて股関節支点（`WAIST_PIVOT_Y = -1.0`）で `RootJoint`・`Neck` を滑らかに傾け（上向き最大 `50°`・下向き最大 `55°`）、`Left Hip` / `Right Hip` へ逆回転を掛けて両脚を地面に真っ直ぐ保ったまま上半身とガンシールドを一体でのけぞらせ／下向きにできる処理を実装（`CombatConfig.luau`, `CombatClient.client.luau`）
+  - `4F` 間隔の軽量属性同期（`IsGunShieldStance` / `GunShieldAimPitch`）により、他プレイヤー視点からも上下の傾きが見えるよう実装（`CombatServer.server.luau`, `CombatClient.client.luau`）
+
+### Changed
+
+- **スナイパーモード（`sniper`）時の歩行スピードおよび歩行モーション速度を盾ガード時と同速へ変更**
+  - スナイパーモード中の移動速度を盾ガード時と同じ `GUARD_SPEED_MULTIPLIER`（`0.5` 倍・`6.4 studs/sec`）へ変更し、スプリント開始抑止・自動解除およびサーバー側速度管理（`SniperAimStart` / `SniperAimEnd`）を統一（`CombatServer.server.luau`, `CombatClient.client.luau`）
+  - スナイパーモード歩行中の 8 方向歩行アニメーション再生速度も `GUARD_SPEED_MULTIPLIER`（`0.5` 倍）へ補正し、移動速度と足運びが一致するよう調整（`MovementAnimation.client.luau`）
+
+### Fixed
+
+- **ブレイクショットをひるみ後半（`55F〜90F`）に当てても吹っ飛びが発生しない不具合を修正**
+  - ひるみ終了直後の通信遅延猶予 `6F`（`BREAK_SHOT_HEARTBREAK_GRACE_FRAMES`）を追加し、終了間際のブレイクショット入力がサーバー側でサイレント棄却されないよう修正（`CombatServer.server.luau`）
+  - ブレイクショット成立直後に対象（プレイヤー／`CombatNpcAI`／`AutoGuardDummy`）の硬直を `ACTIVE_END`（`44F`）まで延長保持（`extendTargetStunForBreakShot` / `HoldStunForBreakShot`）し、発動側へ吹っ飛び以外で中断されないスーパーアーマーを付与（`CombatServer.server.luau`, `CombatNpcAI.luau`, `CombatClient.client.luau`）
+  - 吹っ飛び（`Blowback` / `BlowbackProne`）発生時は再生中の全トラックを `Stop(0)`・`fadeTime = 0` で最優先割り込み再生し、NPC 被弾時は `AlignOrientation` を吹っ飛び姿勢へ同期するよう修正（`CombatServer.server.luau`, `CombatNpcAI.luau`, `CombatClient.client.luau`）
+
 ## [0.8.0] - 2026-12-22
 
 ### Added

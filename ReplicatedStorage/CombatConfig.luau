@@ -202,6 +202,21 @@ export type JumpSlashAttackConfig = {
 	TRAIL_END_FRAME: number,
 }
 
+export type GunShieldStanceConfig = {
+	NAME: string,
+	ANIMATION_ID: string,
+	FADE_IN_TIME: number,
+	FADE_OUT_TIME: number,
+	AIM_PITCH_ENABLED: boolean,
+	MAX_PITCH_UP_DEG: number,
+	MAX_PITCH_DOWN_DEG: number,
+	PITCH_FOLLOW_MULTIPLIER: number,
+	NECK_EXTRA_PITCH_RATIO: number,
+	WAIST_PIVOT_Y: number,
+	PITCH_LERP_SPEED: number,
+	PITCH_SYNC_INTERVAL_FRAMES: number,
+}
+
 local CombatConfig = {
 	-- ========================================
 	-- 基準フレームレート設定（60F = 1秒・技やアクションの時間はすべて整数フレームで格納）
@@ -664,6 +679,24 @@ local CombatConfig = {
 	GUARD_ANIMATION_ID = "rbxassetid://89016941449322", -- ShieldGuard
 	GUARD_FADE_IN_TIME = 7, -- [F]
 	GUARD_FADE_OUT_TIME = 8, -- [F]
+
+	-- ========================================
+	-- ガンシールド構えアニメーション設定（腰撃ち range / 狙撃 sniper カメラモード連動）[時間単位: F]
+	-- ========================================
+	GUN_SHIELD_STANCE = {
+		NAME = "GunShieldStance",
+		ANIMATION_ID = "rbxassetid://113345081295614", -- 左手前・盾表面上向き・右手中間支え（脚ウェイト0・歩行合成対応）
+		FADE_IN_TIME = 8, -- [F]
+		FADE_OUT_TIME = 8, -- [F]
+		AIM_PITCH_ENABLED = true, -- ガンシールド構え中にカメラ上下角に合わせて上半身をのけぞらせ／下向きにする
+		MAX_PITCH_UP_DEG = 50, -- 上向き（のけぞり）の最大角度 [度]
+		MAX_PITCH_DOWN_DEG = 55, -- 下向き（前屈み）の最大角度 [度]
+		PITCH_FOLLOW_MULTIPLIER = 1.0, -- カメラ上下角に対する上半身追従倍率（1.0 = 銃口と照準上下が一致）
+		NECK_EXTRA_PITCH_RATIO = 0.15, -- 首への追加ピッチ比率（視線をより自然に照準方向へ向ける）
+		WAIST_PIVOT_Y = -1.0, -- 上半身を傾ける支点の Y オフセット [studs]（股関節中心と一致させ脚のズレを防止）
+		PITCH_LERP_SPEED = 16, -- 上下傾き・直立復帰の補間スピード
+		PITCH_SYNC_INTERVAL_FRAMES = 4, -- 他プレイヤーへ上下角度を同期する最小送信間隔 [F]
+	} :: GunShieldStanceConfig,
 
 	-- ========================================
 	-- ドッジ（シフト＋WASD 滑走ステップ回避）設定 [時間単位: F]

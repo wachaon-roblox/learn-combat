@@ -28,6 +28,7 @@ export type NpcCombatHooks = {
 	startNpcHitbox: (npcModel: Model, hitKey: string, attackToken: number, timeScale: number?) -> (),
 	startNpcBreakShotHitbox: ((npcModel: Model, targetChar: Model, attackToken: number) -> ())?,
 	consumeHeartbreak: ((targetModel: Model) -> ())?,
+	holdTargetForBreakShot: ((targetModel: Model, holdDuration: number) -> ())?,
 	broadcastNpcSlash: (npcModel: Model, step: number) -> (),
 	broadcastNpcDashAttack: ((npcModel: Model, dirKey: string) -> ())?,
 	broadcastNpcBreakShot: ((npcModel: Model) -> ())?,
@@ -833,6 +834,9 @@ local function startNpcBreakShot(agent: NpcAgent, targetChar: Model, targetRoot:
 	if hooks and hooks.consumeHeartbreak then
 		hooks.consumeHeartbreak(targetChar)
 	end
+	if hooks and hooks.holdTargetForBreakShot then
+		hooks.holdTargetForBreakShot(targetChar, hitCfg.ACTIVE_END / FRAME_RATE)
+	end
 
 	agent.attackToken += 1
 	token = agent.attackToken
@@ -1495,6 +1499,10 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 	if not agent or agent.dead then
 		return
 	end
+	-- ブレイクショット発動中は吹っ飛び以外の通常反撃で中断させない（スーパーアーマー）
+	if agent.state == "BreakShotting" and hitKey ~= "BreakShot" and hitKey ~= "BackFollowup" then
+		return
+	end
 
 	local now = os.clock()
 	local aiCfg = CombatConfig.NPC_AI_SETTINGS
@@ -1505,6 +1513,10 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 	agent.dodgeToken += 1
 	agent.stunToken += 1
 	local myStunToken = agent.stunToken
+	-- 被弾側で設定された吹っ飛び向き（仰向け／うつ伏せ）を AlignOrientation が元の向きへ引き戻さないよう同期する
+	if agent.rootPart.Parent then
+		agent.alignOrientation.CFrame = agent.rootPart.CFrame.Rotation
+	end
 	agent.invincibleUntil = 0
 	agent.dodgeEndTime = 0
 	agent.plannedDashAttackAt = 0
@@ -1633,6 +1645,60 @@ function CombatNpcAI.onGuardBlocked(model: Model, guardStun: number, isJustGuard
 	if math.random() < aiCfg.COUNTER_SLASH_CHANCE then
 		agent.pendingCounterSlash = true
 	end
+end
+
+-- ブレイクショットが成立した瞬間、対象 NPC の硬直を命中終了（ACTIVE_END）まで延長保持し、ひるみ後半の起き上がり割り込みを防ぐ
+function CombatNpcAI.extendStunForBreakShot(model: Model, holdDuration: number)
+	local agent = agents[model]
+	if not agent or agent.dead or holdDuration <= 0 then
+		return
+	end
+
+	local now = os.clock()
+	agent.attackToken += 1
+	agent.dodgeToken += 1
+	agent.invincibleUntil = 0
+	agent.dodgeEndTime = 0
+	agent.plannedDashAttackAt = 0
+	agent.plannedParryAt = 0
+	agent.slashWindowEndAt = 0
+	agent.slashDodgeCancelStartAt = 0
+	agent.slashDodgeCancelUntil = 0
+	agent.plannedSlashCancelAt = 0
+	agent.isRecoilStunned = false
+	agent.plannedRecoilCancelAt = 0
+	agent.pendingCounterSlash = false
+	agent.pendingFollowupCombo3 = false
+	agent.pendingCounterCombo3 = false
+	agent.pendingCounterCombo3Guard = false
+	agent.pendingAfterSlash2 = false
+	agent.pendingSlash3Guard = nil
+	agent.forcedGuardUntil = 0
+	agent.forcedNoGuardUntil = 0
+	agent.comboStep = 0
+	agent.isSuddenMidCombo = false
+	agent.comboLandedHit = false
+	agent.state = "Stunned"
+	agent.stunEndTime = math.max(agent.stunEndTime, now + holdDuration)
+
+	stopNpcLunge(agent)
+	setNpcGuard(agent, false)
+	stopNpcLocomotion(agent, 0)
+	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+		agent.activeAttackTrack:Stop(0)
+	end
+	agent.model:SetAttribute("IsSlashing", false)
+	agent.model:SetAttribute("IsKicking", false)
+	agent.model:SetAttribute("IsParrying", false)
+	agent.model:SetAttribute("IsDodging", false)
+	agent.model:SetAttribute("IsInvincible", false)
+	agent.model:SetAttribute("IsRetreating", false)
+	agent.model:SetAttribute("ComboStep", 0)
+	if hooks and hooks.broadcastNpcDodgeEnd then
+		hooks.broadcastNpcDodgeEnd(agent.model)
+	end
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
 end
 
 function CombatNpcAI.register(model: Model)

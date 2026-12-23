@@ -32,6 +32,7 @@ end
 
 -- 定数
 local FRAME_RATE = CombatConfig.FRAME_RATE
+local BREAK_SHOT_HEARTBREAK_GRACE_FRAMES = 6 -- [F]（ひるみ後半〜終了直後の通信遅延猶予）
 local PROTECTED_TRAINING_RIG_NAME = "アニメーション再生"
 local AUTO_GUARD_DUMMY_TURN_RANGE = 45
 local AUTO_GUARD_DUMMY_TURN_RESPONSIVENESS = 16
@@ -48,8 +49,11 @@ local RAGDOLL_JOINT_LIMITS: { [string]: { upper: number, twistMin: number, twist
 type PlayerCombatState = {
 	isGuarding: boolean,
 	holdingGuard: boolean,
+	isGunShieldStance: boolean,
+	isSniperAiming: boolean,
 	isSlashing: boolean,
 	isJumpSlashing: boolean,
+	isBreakShotting: boolean,
 	jumpSlashLanded: boolean,
 	jumpSlashLandedAt: number,
 	isKicking: boolean,
@@ -113,6 +117,7 @@ local ragdolledModels: { [Model]: boolean } = {}
 local npcKnockbackTokens: { [BasePart]: number } = {}
 local npcJustRecoilTokens: { [Model]: number } = {}
 local heartbreakTokens: { [Model]: number } = {}
+local heartbreakEndedAt: { [Model]: number } = {}
 local playerBackFollowupTokens: { [Player]: number } = {}
 local startActiveHitbox: (attackerPlayer: Player, attackerChar: Model, hitKey: string, attackToken: number, timeScale: number?) -> ()
 
@@ -150,7 +155,7 @@ local function updateMovementStats(player: Player)
 			humanoid.JumpPower = 0
 			humanoid.JumpHeight = 0
 		end
-	elseif state.isGuarding then
+	elseif state.isGuarding or state.isSniperAiming then
 		humanoid.WalkSpeed = state.baseWalkSpeed * CombatConfig.GUARD_SPEED_MULTIPLIER
 		humanoid.JumpPower = state.baseJumpPower
 		humanoid.JumpHeight = state.baseJumpHeight
@@ -226,6 +231,98 @@ local function tryResumeHeldGuard(player: Player)
 	end
 end
 
+-- ガンシールド構え中（腰撃ち／狙撃モード）は右手の剣を一時的に非表示にし、解除時に元の透明度へ戻す
+local function setCharacterSwordVisible(character: Model, visible: boolean)
+	local sword = character:FindFirstChild("EquippedMedievalSword")
+	local parts: { BasePart } = {}
+
+	if not sword then
+		return
+	end
+
+	if sword:IsA("BasePart") then
+		table.insert(parts, sword)
+	else
+		for _, descendant in sword:GetDescendants() do
+			if descendant:IsA("BasePart") then
+				table.insert(parts, descendant)
+			elseif not visible and descendant:IsA("Trail") then
+				descendant.Enabled = false
+			end
+		end
+	end
+
+	for _, part in parts do
+		if not visible then
+			if part:GetAttribute("OriginalTransparency") == nil then
+				part:SetAttribute("OriginalTransparency", part.Transparency)
+			end
+			part.Transparency = 1
+		else
+			local orig = part:GetAttribute("OriginalTransparency")
+			if typeof(orig) == "number" then
+				part.Transparency = orig
+			else
+				part.Transparency = 0
+			end
+		end
+	end
+end
+
+-- ガンシールド構え状態（腰撃ち／狙撃カメラモード連動）のサーバー側同期
+local function setGunShieldStance(player: Player, active: boolean)
+	local state = combatStates[player]
+	local character = player.Character
+	local humanoid = getHumanoid(player)
+	if not state then
+		return
+	end
+	if active and (not character or not humanoid or humanoid.Health <= 0) then
+		active = false
+	end
+
+	state.isGunShieldStance = active
+	if active and state.isGuarding then
+		setGuarding(player, false)
+	end
+	if character then
+		character:SetAttribute("IsGunShieldStance", active)
+		if not active then
+			character:SetAttribute("GunShieldAimPitch", 0)
+		end
+		setCharacterSwordVisible(character, not active)
+	end
+end
+
+-- スナイパーモード（狙撃ズーム中）の歩行速度を盾ガード時と同じにするためのサーバー側状態同期
+local function setSniperAiming(player: Player, active: boolean)
+	local state = combatStates[player]
+	local character = player.Character
+	local humanoid = getHumanoid(player)
+	if not state then
+		return
+	end
+	if active and (not character or not humanoid or humanoid.Health <= 0) then
+		active = false
+	end
+
+	if state.isSniperAiming == active then
+		return
+	end
+
+	state.isSniperAiming = active
+	if active and state.isSprinting then
+		state.isSprinting = false
+		if character then
+			character:SetAttribute("IsSprinting", false)
+		end
+	end
+	if character then
+		character:SetAttribute("IsSniperAiming", active)
+	end
+	updateMovementStats(player)
+end
+
 -- 対象キャラクターが「剣撃モーション開始〜攻撃判定終了（ACTIVE_END）」ウィンドウ内にいるか判定する
 local function isTargetInSlashWindow(targetModel: Model): boolean
 	local targetPlayer = Players:GetPlayerFromCharacter(targetModel)
@@ -249,20 +346,44 @@ local function computeHitReactPlaybackSpeed(reactionKey: CombatConfig.HitReactio
 end
 
 -- ハートブレイク状態（蹴り・パリィによるひるみ中 90F）をサーバー権威で管理する
-local function setHeartbreakState(targetModel: Model, active: boolean, duration: number?)
+local function setHeartbreakState(targetModel: Model, active: boolean, duration: number?, recordGrace: boolean?)
 	local token = (heartbreakTokens[targetModel] or 0) + 1
 	heartbreakTokens[targetModel] = token
+	if active then
+		heartbreakEndedAt[targetModel] = nil
+	elseif recordGrace then
+		heartbreakEndedAt[targetModel] = os.clock()
+	else
+		heartbreakEndedAt[targetModel] = nil
+	end
 	if targetModel.Parent then
 		targetModel:SetAttribute("IsHeartbreak", active)
 	end
 
 	if active and duration and duration > 0 then
 		task.delay(duration, function()
-			if heartbreakTokens[targetModel] == token and targetModel.Parent then
-				targetModel:SetAttribute("IsHeartbreak", false)
+			if heartbreakTokens[targetModel] == token then
+				if targetModel.Parent then
+					targetModel:SetAttribute("IsHeartbreak", false)
+					heartbreakEndedAt[targetModel] = os.clock()
+				else
+					heartbreakEndedAt[targetModel] = nil
+				end
 			end
 		end)
 	end
+end
+
+-- ブレイクショット受付用にハートブレイク状態が有効か判定する（ひるみ終了直後の通信遅延猶予 6F を含む）
+local function isHeartbreakValidForBreakShot(targetModel: Model): boolean
+	if targetModel:GetAttribute("IsHeartbreak") == true then
+		return true
+	end
+	local endedAt = heartbreakEndedAt[targetModel]
+	if endedAt and (os.clock() - endedAt) <= (BREAK_SHOT_HEARTBREAK_GRACE_FRAMES / FRAME_RATE) then
+		return true
+	end
+	return false
 end
 
 -- NPC 上で再生中のやられ・ひるみ・よろけアニメーションを停止する（硬直解除後のガード・行動復帰用）
@@ -302,13 +423,24 @@ local function playNpcHitReaction(
 		end)
 	end
 
+	local isBlowback = (reactionKey == "Blowback" or reactionKey == "BlowbackProne")
+	local fadeTime = if isBlowback then 0 else (3 / FRAME_RATE)
+	local track: AnimationTrack?
+	local playSpeed: number
+
+	-- 吹っ飛び（仰向け／うつ伏せ）はひるみ後半の倒れ・起き上がりや他アクションより最優先でゼロ遅延割り込みさせる
+	if isBlowback then
+		for _, playingTrack in animator:GetPlayingAnimationTracks() do
+			playingTrack:Stop(0)
+		end
+	end
 	for _, oldTrack in cache do
 		if oldTrack.IsPlaying then
-			oldTrack:Stop(3 / FRAME_RATE)
+			oldTrack:Stop(fadeTime)
 		end
 	end
 
-	local track = cache[reactionKey]
+	track = cache[reactionKey]
 	if not track then
 		local anim = Instance.new("Animation")
 		anim.AnimationId = reactionCfg.ANIMATION_ID
@@ -325,10 +457,10 @@ local function playNpcHitReaction(
 	end
 
 	if track then
-		local playSpeed = if appliedStunDuration
+		playSpeed = if appliedStunDuration
 			then computeHitReactPlaybackSpeed(reactionKey, appliedStunDuration)
 			else 1
-		track:Play(3 / FRAME_RATE, 1, playSpeed)
+		track:Play(fadeTime, 1, playSpeed)
 		track:AdjustSpeed(playSpeed)
 	end
 end
@@ -343,6 +475,7 @@ local function applyRagdollDeath(model: Model, isNpc: boolean)
 		if not parent then
 			ragdolledModels[model] = nil
 			lastHitDirection[model] = nil
+			heartbreakEndedAt[model] = nil
 		end
 	end)
 
@@ -1212,12 +1345,17 @@ local function applyStunToPlayer(
 	if not state then
 		return
 	end
+	-- ブレイクショット発動中は吹っ飛び以外の通常反撃で中断させない（スーパーアーマー）
+	if state.isBreakShotting and reactionKey ~= "Blowback" and reactionKey ~= "BlowbackProne" then
+		return
+	end
 
 	state.stunToken += 1
 	myStunToken = state.stunToken
 	state.attackToken += 1 -- 実行中の攻撃・判定・連撃を即座に中断
 	state.isSlashing = false
 	state.isJumpSlashing = false
+	state.isBreakShotting = false
 	state.jumpSlashLanded = false
 	state.jumpSlashLandedAt = 0
 	state.isKicking = false
@@ -1270,6 +1408,92 @@ local function applyStunToPlayer(
 			tryResumeHeldGuard(player)
 		end
 	end)
+end
+
+-- ブレイクショット成立時、ひるみ後半でも命中（ACTIVE_END）まで対象の硬直を維持して起き上がり反撃や回避を防ぐ
+local function extendTargetStunForBreakShot(targetModel: Model, holdDuration: number)
+	local targetPlayer: Player?
+	local targetState: PlayerCombatState?
+	local myStunToken: number
+	local dummy: AutoGuardDummyState?
+
+	if holdDuration <= 0 or not targetModel.Parent then
+		return
+	end
+
+	targetPlayer = Players:GetPlayerFromCharacter(targetModel)
+	if targetPlayer then
+		targetState = combatStates[targetPlayer]
+		if not targetState then
+			return
+		end
+		targetState.stunToken += 1
+		myStunToken = targetState.stunToken
+		targetState.attackToken += 1
+		targetState.dodgeToken += 1
+		targetState.isSlashing = false
+		targetState.isJumpSlashing = false
+		targetState.isBreakShotting = false
+		targetState.jumpSlashLanded = false
+		targetState.jumpSlashLandedAt = 0
+		targetState.isKicking = false
+		targetState.isParrying = false
+		targetState.isGuarding = false
+		targetState.isSprinting = false
+		targetState.isDodging = false
+		targetState.isGuardStunned = false
+		targetState.isStunned = true
+		targetState.isRecoilStunned = false
+		targetState.invincibleUntil = 0
+		targetState.slashWindowEndAt = 0
+		targetState.slashDodgeCancelStartAt = 0
+		targetState.slashDodgeCancelUntil = 0
+		targetState.parryWindowUntil = 0
+		targetState.justGuardForceSlashUntil = 0
+		targetState.comboStep = 0
+		targetState.comboResetAt = 0
+
+		targetModel:SetAttribute("IsGuarding", false)
+		targetModel:SetAttribute("GuardStartedAt", 0)
+		targetModel:SetAttribute("IsSprinting", false)
+		targetModel:SetAttribute("IsSlashing", false)
+		targetModel:SetAttribute("IsJumpSlashing", false)
+		targetModel:SetAttribute("IsKicking", false)
+		targetModel:SetAttribute("IsParrying", false)
+		targetModel:SetAttribute("IsDodging", false)
+		targetModel:SetAttribute("IsInvincible", false)
+		targetModel:SetAttribute("IsGuardStunned", false)
+		targetModel:SetAttribute("IsStunned", true)
+		targetModel:SetAttribute("ComboStep", 0)
+		updateMovementStats(targetPlayer)
+
+		combatActionEvent:FireClient(targetPlayer, "HoldStunForBreakShot", holdDuration)
+
+		task.delay(holdDuration, function()
+			local latest = combatStates[targetPlayer]
+			if latest and latest.stunToken == myStunToken then
+				latest.isStunned = false
+				latest.isRecoilStunned = false
+				if targetModel.Parent then
+					targetModel:SetAttribute("IsStunned", false)
+				end
+				tryResumeHeldGuard(targetPlayer)
+			end
+		end)
+		return
+	end
+
+	CombatNpcAI.extendStunForBreakShot(targetModel, holdDuration)
+	dummy = autoGuardDummies[targetModel]
+	if dummy then
+		dummy.stunEndTime = math.max(dummy.stunEndTime, os.clock() + holdDuration)
+		targetModel:SetAttribute("IsGuarding", false)
+		targetModel:SetAttribute("GuardStartedAt", 0)
+		if dummy.guardTrack.IsPlaying then
+			dummy.guardTrack:Stop(0)
+		end
+		dummy.alignOrientation.Enabled = false
+	end
 end
 
 local function isTargetInvincible(targetModel: Model): boolean
@@ -2043,6 +2267,7 @@ CombatNpcAI.init({
 	consumeHeartbreak = function(targetModel: Model)
 		setHeartbreakState(targetModel, false)
 	end,
+	holdTargetForBreakShot = extendTargetStunForBreakShot,
 	broadcastNpcSlash = function(npcModel: Model, step: number)
 		combatActionEvent:FireAllClients("NpcSlash", npcModel, step)
 	end,
@@ -2065,8 +2290,11 @@ local function setupPlayer(player: Player)
 	combatStates[player] = {
 		isGuarding = false,
 		holdingGuard = false,
+		isGunShieldStance = false,
+		isSniperAiming = false,
 		isSlashing = false,
 		isJumpSlashing = false,
+		isBreakShotting = false,
 		jumpSlashLanded = false,
 		jumpSlashLandedAt = 0,
 		isKicking = false,
@@ -2103,8 +2331,11 @@ local function setupPlayer(player: Player)
 		if state then
 			state.isGuarding = false
 			state.holdingGuard = false
+			state.isGunShieldStance = false
+			state.isSniperAiming = false
 			state.isSlashing = false
 			state.isJumpSlashing = false
+			state.isBreakShotting = false
 			state.jumpSlashLanded = false
 			state.jumpSlashLandedAt = 0
 			state.isKicking = false
@@ -2134,6 +2365,9 @@ local function setupPlayer(player: Player)
 		end
 		character:SetAttribute("IsGuarding", false)
 		character:SetAttribute("GuardStartedAt", 0)
+		character:SetAttribute("IsGunShieldStance", false)
+		character:SetAttribute("IsSniperAiming", false)
+		character:SetAttribute("GunShieldAimPitch", 0)
 		character:SetAttribute("IsSlashing", false)
 		character:SetAttribute("IsJumpSlashing", false)
 		character:SetAttribute("IsKicking", false)
@@ -2145,6 +2379,15 @@ local function setupPlayer(player: Player)
 		character:SetAttribute("IsGuardStunned", false)
 		character:SetAttribute("IsHeartbreak", false)
 		character:SetAttribute("ComboStep", 0)
+
+		character.ChildAdded:Connect(function(child: Instance)
+			if child.Name == "EquippedMedievalSword" then
+				local latestState = combatStates[player]
+				if latestState and latestState.isGunShieldStance then
+					setCharacterSwordVisible(character, false)
+				end
+			end
+		end)
 
 		local humanoid = character:WaitForChild("Humanoid", 10)
 		if humanoid and humanoid:IsA("Humanoid") then
@@ -2161,8 +2404,11 @@ local function setupPlayer(player: Player)
 			humanoid.Died:Connect(function()
 				if state then
 					state.holdingGuard = false
+					state.isGunShieldStance = false
+					state.isSniperAiming = false
 					state.isSlashing = false
 					state.isJumpSlashing = false
+					state.isBreakShotting = false
 					state.jumpSlashLanded = false
 					state.jumpSlashLandedAt = 0
 					state.isKicking = false
@@ -2188,8 +2434,12 @@ local function setupPlayer(player: Player)
 				end
 				character:SetAttribute("IsDodging", false)
 				character:SetAttribute("IsJumpSlashing", false)
+				character:SetAttribute("IsGunShieldStance", false)
+				character:SetAttribute("IsSniperAiming", false)
+				character:SetAttribute("GunShieldAimPitch", 0)
 				character:SetAttribute("IsSprinting", false)
 				character:SetAttribute("IsInvincible", false)
+				setCharacterSwordVisible(character, true)
 				setHeartbreakState(character, false)
 				setGuarding(player, false)
 				applyRagdollDeath(character, false)
@@ -2250,6 +2500,27 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.holdingGuard = false
 		setGuarding(player, false)
 		return
+	elseif action == "GunShieldStanceStart" then
+		setGunShieldStance(player, true)
+		return
+	elseif action == "GunShieldStanceEnd" then
+		setGunShieldStance(player, false)
+		return
+	elseif action == "SniperAimStart" then
+		setSniperAiming(player, true)
+		return
+	elseif action == "SniperAimEnd" then
+		setSniperAiming(player, false)
+		return
+	elseif action == "GunShieldPitch" then
+		if typeof(requestedStep) == "number" and state.isGunShieldStance then
+			local stanceCfg = CombatConfig.GUN_SHIELD_STANCE
+			local maxUp = math.rad(stanceCfg.MAX_PITCH_UP_DEG)
+			local maxDown = math.rad(stanceCfg.MAX_PITCH_DOWN_DEG)
+			local clamped = math.clamp(requestedStep, -maxDown, maxUp)
+			character:SetAttribute("GunShieldAimPitch", clamped)
+		end
+		return
 	elseif action == "SprintStart" then
 		if
 			state.isStunned
@@ -2259,6 +2530,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 			or state.isParrying
 			or state.isDodging
 			or state.isGuarding
+			or state.isSniperAiming
 			or player:GetAttribute("IsBurnout") == true
 		then
 			return
@@ -2932,7 +3204,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		end
 
 		local targetModel = requestedStep
-		if targetModel:GetAttribute("IsHeartbreak") ~= true then
+		if not isHeartbreakValidForBreakShot(targetModel) then
 			return
 		end
 		local targetHum = targetModel:FindFirstChildOfClass("Humanoid")
@@ -2955,14 +3227,19 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		local hitCfg = CombatConfig.getHitboxConfig(breakCfg.HIT_KEY)
 		local moveLockDuration = breakCfg.DURATION / FRAME_RATE
 
-		-- ハートブレイクを消費してブレイクショットを発動
+		-- ハートブレイクを消費し、ひるみ後半でも吹っ飛びが確実に成立するよう対象硬直を ACTIVE_END（44F）まで延長保持する
 		setHeartbreakState(targetModel, false)
+		extendTargetStunForBreakShot(targetModel, hitCfg.ACTIVE_END / FRAME_RATE)
 
 		state.attackToken += 1
 		local currentToken = state.attackToken
 		state.isGuarding = false
 		state.isSprinting = false
 		state.isSlashing = true
+		state.isJumpSlashing = false
+		state.isBreakShotting = true
+		state.jumpSlashLanded = false
+		state.jumpSlashLandedAt = 0
 		state.isKicking = false
 		state.lastAttackStartTime = now
 		state.slashWindowEndAt = now + hitCfg.ACTIVE_END / FRAME_RATE
@@ -2976,6 +3253,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		character:SetAttribute("IsGuarding", false)
 		character:SetAttribute("IsSprinting", false)
 		character:SetAttribute("IsSlashing", true)
+		character:SetAttribute("IsJumpSlashing", false)
 		character:SetAttribute("IsKicking", false)
 		character:SetAttribute("ComboStep", 0)
 		updateMovementStats(player)
@@ -2992,6 +3270,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 			local currentState = combatStates[player]
 			if currentState and currentState.attackToken == currentToken then
 				currentState.isSlashing = false
+				currentState.isBreakShotting = false
 				currentState.slashWindowEndAt = 0
 				if character.Parent then
 					character:SetAttribute("IsSlashing", false)

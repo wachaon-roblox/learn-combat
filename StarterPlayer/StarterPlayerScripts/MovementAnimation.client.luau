@@ -117,6 +117,11 @@ local function isPlayerGuarding(character: Model): boolean
 	return character:GetAttribute("IsGuarding") == true
 end
 
+local function isPlayerSlowAiming(character: Model): boolean
+	return localPlayer:GetAttribute("CameraMode") == "sniper"
+		or character:GetAttribute("IsSniperAiming") == true
+end
+
 local function stopCurrentMovementAnim(fadeTime: number?)
 	local bundle = activeBundle
 	if currentAnimName and bundle then
@@ -353,13 +358,14 @@ RunService.RenderStepped:Connect(function()
 		local shiftLocked = isShiftLocked()
 		local isRunning = isPlayerSprinting(character)
 		local isGuarding = isPlayerGuarding(character)
+		local isSlowAiming = isPlayerSlowAiming(character)
 		local animName = resolveDirectionalAnimName(moveDir, camera, shiftLocked, isRunning)
 
-		-- 走行（Run*）は専用速度倍率（90%）、ガード歩行中は移動速度倍率（0.5倍）に合わせて補正
+		-- 走行（Run*）は専用速度倍率（90%）、ガード歩行・スナイパー歩行中は移動速度倍率（0.5倍）に合わせて補正
 		local targetSpeed = if string.sub(animName, 1, 3) == "Run"
 			then MOVEMENT_CFG.RUN_SPEED_COEFFICIENT
 			else MOVEMENT_CFG.BASE_SPEED_COEFFICIENT
-		if isGuarding and not isRunning then
+		if (isGuarding or isSlowAiming) and not isRunning then
 			targetSpeed *= CombatConfig.GUARD_SPEED_MULTIPLIER
 		end
 
