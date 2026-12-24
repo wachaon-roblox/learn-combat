@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-25
+
+### Added
+
+- **射撃戦闘モード（フルオート・拡散・反動・残弾自動回復・実体弾）＆残弾 HUD**
+  - 腰撃ち（`range`）／狙撃（`sniper`）モード時のフルオート連射（`6F` 間隔・600 RPM・最大残弾 `100` 発・未射撃 `120F` 後から `3F`/発で全回復 `300F`＝5 秒、`melee` 滞在中は自動回復停止）およびスイープ Raycast 実体弾（`360 studs/sec`・ダメージ `7〜9`・ヘッドショット `1.5` 倍・`80〜180` スタッド距離減衰・正面盾ガード完全防御・ドッジ無敵有効）を実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+  - 射撃・狙撃モード用の 2 層 9 パーツ動的拡散クロスヘア（`Crosshair.client.luau`）、自動復帰なしのカメラ反動（`CameraConfig.luau`, `CameraController.client.luau`）、および 100 発対応のプログレスバー付き残弾 HUD（`AmmoBar.client.luau`）を追加
+- **格闘専用スキル「スラッシュ（`E` キー）」＆スキルクールタイム HUD**
+  - `melee` モード限定で発動する高速突進斬り（`20F` 溜め `0.40x` → `24` スタッド高速突進 `120 studs/sec`・`1.0x`・ダメージ `40`・`FaceCrumple` ひるみ付与・CT `900F`＝15 秒・ヒット／ガード接触時の突進即時停止・対象剣撃のヒット後および通常ガード弾かれ後のスキルキャンセル対応）を実装し、`animations/スラッシュ.rbxm`（`rbxassetid://81515148249618`）およびスキルバー HUD（`SkillBar.client.luau`）を追加（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`, `SkillBar.client.luau`）
+- **練習用 NPC「喰らいガード」の追加**
+  - 通常時は待機し、近接被弾または銃弾被弾を受けると最短で盾ガードを試み、`120F`（2 秒）後にガードを解除する練習用ダミー「喰らいガード」（`HitGuardDummy = true`）を追加（`CombatServer.server.luau`）
+- **「敵（`IsCombatNPC`）」へのプレイヤー同等アクション追加・対射撃 5 戦術・紫 Torso 遠距離型個体**
+  - 敵 AI に「スラッシュ（CT `900F`・ヒット／弾かれキャンセル含む）」「ジャンプ斬り」「ガンシールド構え＆連射（命中率約 `30%`・上半身ピッチ追従）」を追加（`CombatConfig.luau`, `CombatNpcAI.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+  - プレイヤーが射撃モードになった際、「ガード接近」「被弾覚悟スプリント→スラッシュ」「被弾覚悟スプリント→ダッシュ攻撃」「ガンシールド構え射撃」「従来行動」の 5 戦術を `180F〜300F` ごとにランダム切替する対射撃アルゴリズムを実装
+  - フィールド上に「敵」が 2 体以上いる状態で倒れて復活する毎に `1/5`（20%）の確率で出現する紫 Torso の遠距離型「敵」（`20〜30` スタッド維持＋射撃／盾ガード使い分け・`9` スタッド以内へ接近されたら格闘モードへ切替、`14` スタッド以遠で遠距離型へ復帰）を実装
+- **吹っ飛びダウン〜立ち上がり完了までの完全無敵化**
+  - ブレイクショットや背面自動追撃による吹っ飛びダウン（`Blowback` / `BlowbackProne`）発生から行動可能になる硬直終了（`87F`）まで、スラッシュ・ブレイクショット・銃撃を含む全攻撃を無効化する立ち上がり無敵と淡い白ハイライト表示を実装（`CombatServer.server.luau`, `CombatClient.client.luau`）
+- **地形追従 範囲攻撃（AoE）予兆エフェクト共通モジュール（円・扇型・矩形）**
+  - ローポリ地形の傾斜・起伏に吸着するハイブリッド AoE 予兆モジュール `GroundAoeTelegraph.luau`（円・扇型 4 方向塗り・矩形 3 方向塗り・`forCaster`・出現時 1 回 Raycast・形状別オブジェクトプール・単一 `RenderStepped` 更新）、サーバー一斉配信モジュール `GroundAoeServer.luau`、およびクライアント受信連携を追加（`GroundAoeTelegraph.luau`, `GroundAoeServer.luau`, `CombatClient.client.luau`）
+
+### Changed
+
+- **スラッシュのヒットキャンセル解禁タイミング調整＆先行入力予約**
+  - 対象剣撃の通常ヒットからスラッシュが確定連続ヒットしないよう、キャンセル解禁を `Slash1`/`Slash2` は `CANCEL_TIME`（`21F` / `20F`）、`DashThrust` は `+14F`、`Large` 剣撃は `+18F` へ遅延させ、2 段目通常ヒット→スラッシュを最速ガードでジャストガード可能（`+3F`）に調整（通常ガード弾かれ時は `0F` 即時維持・解禁待ち中の `E` 先行入力予約対応）（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+- **ガード後の双方硬直 `+15F` 延長＆敵の弾かれ後 50% 非ガード分岐**
+  - ガード後の反撃反応猶予を広げるため、通常ガード（防御 `25F`／攻撃 `48F`）、ジャストガード（防御 `35F`／攻撃 `68F`）、スラッシュ通常ガード（攻撃 `30F`）の硬直を双方 `+15F` 延長（有利フレーム差は維持）（`CombatConfig.luau`）
+  - 「敵」の剣撃がプレイヤーにガードされた硬直明けに、`50%` の確率でガードを `45F` 封印してノーガード様子見（`25%`）または剣撃暴れ（1〜2 連撃、`25%`）を行うよう調整（`CombatConfig.luau`, `CombatNpcAI.luau`）
+- **「敵」増殖条件を 1 回無傷撃破へ復元**
+  - `NO_DAMAGE_DEATHS_TO_MULTIPLY` を `2 → 1` へ変更し、1 回のノーダメージ撃破で増員するよう復元（`CombatConfig.luau`, `CombatServer.server.luau`）
+
 ## [0.9.0] - 2026-12-23
 
 ### Added

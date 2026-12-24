@@ -26,6 +26,11 @@ local CONFIG = {
 		CameraRadius = 0.5, -- 壁とのマージン
 	},
 
+	-- 射撃時のカメラ反動（自動復帰なし・短いキック補間時間 [F]）
+	Recoil = {
+		KickFrames = 3, -- [F]（60F = 1秒）
+	},
+
 	-- カメラモード定義（melee, range, sniper）
 	-- Offset: Vector3.new(X, Y, Z)
 	--   X > 0: カメラが右へズレる ＝ プレイヤーは画面の「左側」に見える

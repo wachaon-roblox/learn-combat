@@ -202,6 +202,33 @@ export type JumpSlashAttackConfig = {
 	TRAIL_END_FRAME: number,
 }
 
+export type SlashSkillConfig = {
+	NAME: string,
+	HIT_KEY: string,
+	ANIMATION_ID: string,
+	DURATION: number,
+	WINDUP_FRAMES: number,
+	WINDUP_PLAYBACK_SPEED: number,
+	SLASH_PLAYBACK_SPEED: number,
+	COOLDOWN: number,
+	FINISH_COOLDOWN: number,
+	FADE_TIME: number,
+	TRAIL_START_RATIO: number,
+	TRAIL_END_RATIO: number,
+	LUNGE_DISTANCE: number,
+	LUNGE_SPEED: number,
+	LUNGE_START_DELAY: number,
+	LUNGE_EASING_STYLE: Enum.EasingStyle,
+	LUNGE_EASING_DIRECTION: Enum.EasingDirection,
+	GUARD_RECOIL_STUN: number,
+	GUARD_RECOIL_PUSHBACK_SPEED: number,
+	GUARD_RECOIL_PUSHBACK_DURATION: number,
+	SKILL_CANCEL_HIT_GRACE: number,
+	SKILL_CANCEL_GUARD_WINDOW: number,
+	SKILL_CANCEL_MEDIUM_HIT_DELAY: number,
+	SKILL_CANCEL_LARGE_HIT_DELAY: number,
+}
+
 export type GunShieldStanceConfig = {
 	NAME: string,
 	ANIMATION_ID: string,
@@ -215,6 +242,56 @@ export type GunShieldStanceConfig = {
 	WAIST_PIVOT_Y: number,
 	PITCH_LERP_SPEED: number,
 	PITCH_SYNC_INTERVAL_FRAMES: number,
+}
+
+export type RangedSpreadModeConfig = {
+	MIN_HALF_PX: number,
+	MAX_HALF_PX: number,
+	SHOT_ADD_PX: number,
+	SHRINK_PX_PER_SEC: number,
+	CORNER_LENGTH_MIN_PX: number,
+	CORNER_LENGTH_MAX_PX: number,
+	BAR_LENGTH_MIN_PX: number,
+	BAR_LENGTH_MAX_PX: number,
+	BAR_GAP_PX: number,
+}
+
+export type RangedRecoilConfig = {
+	KICK_FRAMES: number,
+	PITCH_MIN_DEG: number,
+	PITCH_MAX_DEG: number,
+	YAW_MAX_DEG: number,
+	SNIPER_MULTIPLIER: number,
+}
+
+export type RangedCombatConfig = {
+	MAX_AMMO: number,
+	FIRE_INTERVAL: number,
+	AMMO_REGEN_DELAY: number,
+	AMMO_REGEN_INTERVAL: number,
+	MIN_DAMAGE: number,
+	MAX_DAMAGE: number,
+	HEADSHOT_MULTIPLIER: number,
+	FALLOFF_START_DISTANCE: number,
+	MAX_RANGE: number,
+	MIN_DAMAGE_MULTIPLIER: number,
+	SHIELD_BLOCK_DAMAGE_MULTIPLIER: number,
+	BULLET_SPEED: number,
+	BULLET_GRAVITY: number,
+	MUZZLE_FLASH_DURATION: number,
+	IMPACT_FX_DURATION: number,
+	MAX_MUZZLE_ORIGIN_OFFSET: number,
+	BARREL_LOCAL_OFFSETS: { Vector3 },
+	FALLBACK_MUZZLE_OFFSET: Vector3,
+	DOT_SIZE_PX: number,
+	LINE_THICKNESS_PX: number,
+	OUTLINE_THICKNESS_PX: number,
+	MODE_LERP_FRAMES: number,
+	SPREAD: {
+		range: RangedSpreadModeConfig,
+		sniper: RangedSpreadModeConfig,
+	},
+	RECOIL: RangedRecoilConfig,
 }
 
 local CombatConfig = {
@@ -255,6 +332,34 @@ local CombatConfig = {
 			PLAYBACK_SPEED = 1.0,
 			PITCH_VARIATION = 0.05,
 		},
+		-- ガンシールド射撃音（アサルトライフル発射音）
+		GunShot = {
+			SOUND_ID = "rbxassetid://96359585058783",
+			VOLUME = 0.65,
+			PLAYBACK_SPEED = 2.05,
+			PITCH_VARIATION = 0.06,
+		},
+		-- 銃弾が壁・地形に着弾したときの音
+		BulletImpact = {
+			SOUND_ID = "rbxassetid://9119072660",
+			VOLUME = 0.45,
+			PLAYBACK_SPEED = 1.65,
+			PITCH_VARIATION = 0.10,
+		},
+		-- 銃弾が敵キャラクターへ通常命中したときの音
+		BulletHit = {
+			SOUND_ID = "rbxassetid://138293953015099",
+			VOLUME = 0.65,
+			PLAYBACK_SPEED = 1.35,
+			PITCH_VARIATION = 0.06,
+		},
+		-- 銃弾が敵キャラクターへヘッドショット命中したときの強調音
+		BulletHeadshot = {
+			SOUND_ID = "rbxassetid://9119072660",
+			VOLUME = 0.90,
+			PLAYBACK_SPEED = 1.95,
+			PITCH_VARIATION = 0.04,
+		},
 	} :: { [string]: SoundEffectConfig },
 
 	-- ========================================
@@ -290,20 +395,20 @@ local CombatConfig = {
 		-- ガード側（防御成功した側）への微量ガードバック＆短い硬直
 		GUARD_PUSHBACK_SPEED = 10, -- ガードした瞬間の微量ガードバック速度 [studs/sec]
 		GUARD_PUSHBACK_DURATION = 5, -- ガードバック継続時間 [F]（約 0.83 スタッド後退）
-		DEFENDER_GUARD_STUN = 10, -- ガード側の硬直時間 [F]（短め）
+		DEFENDER_GUARD_STUN = 25, -- ガード側の硬直時間 [F]（反撃の反応がしやすいよう +15F 延長）
 		-- 攻撃側（剣撃をガードされた側）への弾かれ硬直＆軽い反動（ATTACKER > DEFENDER でガード側有利！）
-		ATTACKER_RECOIL_STUN = 33, -- 攻撃側の弾かれ硬直時間 [F]（ガード側より 23F 長く不利になる）
+		ATTACKER_RECOIL_STUN = 48, -- 攻撃側の弾かれ硬直時間 [F]（ガード側より 23F 長く不利になる）
 		ATTACKER_RECOIL_REACTION = "Small" :: HitReactionKey, -- 弾かれた側のモーション
 		ATTACKER_RECOIL_PUSHBACK_SPEED = 8, -- 弾かれた側の軽い反動速度 [studs/sec]
 		ATTACKER_RECOIL_PUSHBACK_DURATION = 6, -- 反動継続時間 [F]
 		-- ジャストガード設定（ガード操作開始から JUST_GUARD_WINDOW 以内にガードすると発動）
 		JUST_GUARD_WINDOW = 5, -- ジャストガード成立ウィンドウ [F]
-		JUST_GUARD_DEFENDER_EXTRA_STUN = 10, -- ジャストガード時の防御側（ガード側）追加硬直 [F]（通常 10F ＋ 10F ＝ 計 20F）
+		JUST_GUARD_DEFENDER_EXTRA_STUN = 10, -- ジャストガード時の防御側（ガード側）追加硬直 [F]（通常 25F ＋ 10F ＝ 計 35F）
 		JUST_GUARD_HITSTOP_FRAMES = 10, -- ジャストガード時に攻撃側へ設ける振りかぶりヒットストップ時間 [F]
 		JUST_GUARD_HITSTOP_PULLBACK_FRAMES = 4, -- ヒットストップ冒頭で攻撃モーションをわずかに振りかぶり方向へ戻す時間 [F]（残り 6F は完全停止）
 		JUST_GUARD_HITSTOP_PULLBACK_SPEED = -0.35, -- 振りかぶり逆再生の速度倍率
-		JUST_GUARD_ATTACKER_EXTRA_STUN = 10, -- ジャストガード時の攻撃側追加硬直 [F]（ヒットストップ 10F ＋ 通常弾かれ 33F ＋ 追加 10F ＝ 計 53F）
-		JUST_GUARD_FORCE_SLASH_WINDOW = 20, -- ジャストガード後にパリィ未派生の場合、防御側硬直(20F)終了後から右クリック押下に関わらず斬りになる猶予 [F]
+		JUST_GUARD_ATTACKER_EXTRA_STUN = 10, -- ジャストガード時の攻撃側追加硬直 [F]（ヒットストップ 10F ＋ 通常弾かれ 48F ＋ 追加 10F ＝ 計 68F）
+		JUST_GUARD_FORCE_SLASH_WINDOW = 20, -- ジャストガード後にパリィ未派生の場合、防御側硬直(35F)終了後から右クリック押下に関わらず斬りになる猶予 [F]
 		JUST_GUARD_FLASH_DURATION = 18, -- ジャストガード成功時にガード側が軽く光る演出時間 [F]
 	},
 
@@ -458,6 +563,16 @@ local CombatConfig = {
 			GUARD_BREAK = true,
 			UNBLOCKABLE = true, -- ガード不能
 		},
+		-- 格闘スキル：スラッシュ（Eキー・20F予備動作→24スタッド高速突進斬り・40ダメージ＋ひるみ）
+		SlashSkill = {
+			DAMAGE = 40,
+			REACTION = "FaceCrumple", -- 蹴り・パリィと同じひるみ（90F硬直＋ハートブレイク→ブレイクショット派生可）
+			HITBOX_SIZE = Vector3.new(5.8, 4.8, 6.4),
+			HITBOX_OFFSET = CFrame.new(0, 0.1, -3.5),
+			ACTIVE_START = 20, -- 20F 予備動作終了と同時に攻撃判定発生 [F]
+			ACTIVE_END = 34, -- 高速突進（20F〜32F）終了直後まで持続 [F]
+			GUARD_BREAK = false, -- 正面の盾ガードで防げる（ドッジ無敵で回避可能）
+		},
 	} :: { [string]: AttackHitboxConfig },
 
 	-- ========================================
@@ -575,6 +690,9 @@ local CombatConfig = {
 		KICK_COOLDOWN = 168, -- 前蹴りを打った後の再使用クールダウン [F]（たまに打つ頻度調整）
 		AFTER_SLASH2_GUARD_CHANCE = 0.50, -- プレイヤーの連撃を2発目まで喰らった後にガードを選ぶ確率（残り50%は2連撃）
 		AFTER_SLASH2_GUARD_DURATION = 54, -- 2発目被弾後にガードを選んだ場合のガード維持時間 [F]
+		AFTER_RECOIL_NO_GUARD_CHANCE = 0.50, -- 敵の剣撃がプレイヤーにガードされた後、ガードせず様子見または剣撃暴れを選ぶ確率（50%）
+		AFTER_RECOIL_ABARE_CHANCE = 0.50, -- 上記非ガード選択時のうち、剣撃による暴れを選ぶ割合（残り50%はノーガード様子見）
+		AFTER_RECOIL_NO_GUARD_DURATION = 45, -- 弾かれ後にノーガード様子見を選んだ際の非ガード維持時間 [F]
 		SLASH3_GUARD_CHANCE = 0.80, -- プレイヤーの3撃目剣撃（Slash3）に対してガードを試みる確率（80%）
 		SLASH3_GUARD_REACT_RANGE = 11.0, -- 3撃目剣撃にガード反応する射程 [studs]
 		SLASH3_GUARD_DURATION = 51, -- 3撃目剣撃を防ぐためのガード維持時間 [F]
@@ -613,8 +731,41 @@ local CombatConfig = {
 		SPRINT_APPROACH_RANGE = 16.0, -- これより遠い間はスタミナに余裕があればスプリントで距離を詰める [studs]
 		SPRINT_MIN_STAMINA = 45, -- スプリント接近を行う最小残スタミナ（ドッジ1回分35を残す余裕）
 		PARRY_AFTER_JUST_GUARD_CHANCE = 0.55, -- ジャストガード成功後 5F 以内にパリィを発動する確率
+		-- 敵 NPC 追加アクション（スラッシュ／ジャンプ斬り／ガンシールド射撃）＆対射撃モード 5 戦術
+		RANGED_DETECT_RANGE = 120, -- プレイヤーが射撃モード時・または戦闘起動済み時の拡張検知距離 [studs]
+		SLASH_SKILL_ENGAGE_RANGE = 22.0, -- スラッシュ（突進 24 スタッド）を発動する間合い [studs]
+		SLASH_SKILL_NEUTRAL_CHANCE = 0.25, -- 中距離での通常差し込みとしてスラッシュを選ぶ確率
+		SLASH_SKILL_HIT_CANCEL_CHANCE = 0.30, -- 剣撃ヒット後の解禁タイミングでスラッシュキャンセルを狙う確率
+		SLASH_SKILL_RECOIL_CANCEL_CHANCE = 0.35, -- 剣撃が通常ガードされた直後に弾かれ硬直をスラッシュキャンセルする確率
+		JUMP_SLASH_MIN_RANGE = 6.5, -- ジャンプ斬りを仕掛ける最小距離 [studs]
+		JUMP_SLASH_MAX_RANGE = 14.0, -- ジャンプ斬りを仕掛ける最大距離 [studs]
+		JUMP_SLASH_CHANCE = 0.22, -- 中距離でジャンプ斬りを差し込む確率
+		JUMP_SLASH_COOLDOWN = 240, -- ジャンプ斬り後の再使用クールダウン [F]（4秒）
+		ANTI_RANGED_REDECIDE_MIN = 180, -- 対射撃モード 5 戦術を切り替える最小間隔 [F]（3秒）
+		ANTI_RANGED_REDECIDE_MAX = 300, -- 対射撃モード 5 戦術を切り替える最大間隔 [F]（5秒）
+		ANTI_RANGED_DASH_TRIGGER_RANGE = 15.0, -- 被弾覚悟ダッシュ攻撃戦術でドッジ→ダッシュ攻撃を開始する間合い [studs]
+		RANGED_HIT_CHANCE = 0.30, -- 敵 NPC ガンシールド射撃の命中率（約 30%）
+		RANGED_MISS_OFFSET_MIN = 2.4, -- 外し弾でプレイヤー中心から逸らす最小距離 [studs]
+		RANGED_MISS_OFFSET_MAX = 4.5, -- 外し弾でプレイヤー中心から逸らす最大距離 [studs]
+		RANGED_AIM_JITTER_RADIUS = 0.55, -- 当たり判定弾での狙い微ブレ半径 [studs]
+		RANGED_BURST_SHOTS_MIN = 5, -- 1 バーストで連射する最小弾数
+		RANGED_BURST_SHOTS_MAX = 11, -- 1 バーストで連射する最大弾数
+		RANGED_BURST_PAUSE_MIN = 36, -- バースト間の小休止最小時間 [F]
+		RANGED_BURST_PAUSE_MAX = 72, -- バースト間の小休止最大時間 [F]
+		RANGED_PREFERRED_MIN_RANGE = 14.0, -- ガンシールド射撃時の理想距離下限 [studs]
+		RANGED_PREFERRED_MAX_RANGE = 42.0, -- ガンシールド射撃時の理想距離上限 [studs]
+		-- 「敵」が 2 体以上いる状態で復活する毎に 1/5 で出現する紫 Torso の遠距離型「敵」（20〜30スタッド維持＋射撃/ガード使い分け・接近時格闘）
+		PURPLE_RANGED_SPAWN_CHANCE = 0.20, -- 敵が 2 体以上いる状態で倒れて復活する毎に紫 Torso の遠距離型が出現する確率（1/5 = 20%）
+		PURPLE_RANGED_KEEP_MIN = 20.0, -- 遠距離型が維持しようとする最小距離 [studs]
+		PURPLE_RANGED_KEEP_MAX = 30.0, -- 遠距離型が維持しようとする最大距離 [studs]
+		PURPLE_RANGED_MELEE_ENTER_RANGE = 9.0, -- プレイヤーに近づかれて格闘モードへ移行する距離 [studs]
+		PURPLE_RANGED_MELEE_EXIT_RANGE = 14.0, -- 格闘モードから遠距離型モードへ戻る距離 [studs]
+		PURPLE_RANGED_GUARD_MIN = 48, -- 盾ガードフェーズの最小継続時間 [F]
+		PURPLE_RANGED_GUARD_MAX = 108, -- 盾ガードフェーズの最大継続時間 [F]
+		PURPLE_RANGED_FIRE_PHASE_MIN = 90, -- 射撃フェーズの最小継続時間 [F]
+		PURPLE_RANGED_FIRE_PHASE_MAX = 180, -- 射撃フェーズの最大継続時間 [F]
 		MAX_NPC_COUNT = 8, -- 無傷撃破で増える戦闘 NPC の最大同時存在数
-		NO_DAMAGE_DEATHS_TO_MULTIPLY = 2, -- プレイヤーにダメージを与えられずに連続死亡した際、増殖するまでの必要回数
+		NO_DAMAGE_DEATHS_TO_MULTIPLY = 1, -- プレイヤーにダメージを与えられずに死亡した際、増殖するまでの必要回数（1回無傷撃破で増殖）
 		EXTRA_NPC_SPAWN_SPACING = 5.0, -- 増員された NPC 同士が重ならないようずらす配置間隔 [studs]
 		TURN_RESPONSIVENESS = 14, -- プレイヤーの方向へ向き直す補間スピード
 	},
@@ -697,6 +848,68 @@ local CombatConfig = {
 		PITCH_LERP_SPEED = 16, -- 上下傾き・直立復帰の補間スピード
 		PITCH_SYNC_INTERVAL_FRAMES = 4, -- 他プレイヤーへ上下角度を同期する最小送信間隔 [F]
 	} :: GunShieldStanceConfig,
+
+	-- ========================================
+	-- 射撃モード（アサルトライフル想定：フルオート・拡散・反動・残弾自動回復・実体弾）[時間単位: F]
+	-- ========================================
+	RANGED_COMBAT = {
+		MAX_AMMO = 100, -- 最大残弾数（スポーン／リスポーン時 100 発）
+		FIRE_INTERVAL = 6, -- 連射間隔 [F]（6F = 毎秒 10 発 / 600 RPM）
+		AMMO_REGEN_DELAY = 120, -- 射撃モード中に自動回復を開始するまでの未射撃時間 [F]（120F = 2 秒）
+		AMMO_REGEN_INTERVAL = 3, -- 1 発あたりの自動回復間隔 [F]（3F × 100 = 300F = 5 秒で全回復）
+		MIN_DAMAGE = 7, -- 基本ダメージ最小値
+		MAX_DAMAGE = 9, -- 基本ダメージ最大値
+		HEADSHOT_MULTIPLIER = 1.5, -- ヘッドショット時のダメージ倍率
+		FALLOFF_START_DISTANCE = 80, -- 距離減衰の開始距離 [studs]
+		MAX_RANGE = 180, -- 最大射程 [studs]（超過すると弾が消滅）
+		MIN_DAMAGE_MULTIPLIER = 0.5, -- 最大射程到達時の最低ダメージ倍率
+		SHIELD_BLOCK_DAMAGE_MULTIPLIER = 0, -- 正面の盾ガード成立時のダメージ倍率（0 = 完全防御）
+		BULLET_SPEED = 360, -- 実体弾の弾速 [studs/sec]
+		BULLET_GRAVITY = 0, -- 実体弾の重力落下加速度 [studs/sec^2]（0 = 直線弾道）
+		MUZZLE_FLASH_DURATION = 3, -- マズルフラッシュ表示時間 [F]
+		IMPACT_FX_DURATION = 12, -- 着弾火花エフェクト表示時間 [F]
+		MAX_MUZZLE_ORIGIN_OFFSET = 10.0, -- サーバー側で許容するキャラ位置からの銃口距離上限 [studs]
+		BARREL_LOCAL_OFFSETS = {
+			Vector3.new(-0.28, -1.42, -0.35), -- 左銃身マズル位置（MedievalShield ローカル座標）
+			Vector3.new(0.28, -1.42, -0.35), -- 右銃身マズル位置（MedievalShield ローカル座標）
+		},
+		FALLBACK_MUZZLE_OFFSET = Vector3.new(-0.35, 0.45, -2.2), -- 盾取得不可時の HRP 基準フォールバック銃口
+		DOT_SIZE_PX = 4, -- 射撃クロスヘア中央ドット直径 [px]
+		LINE_THICKNESS_PX = 2, -- 射撃クロスヘア本体ライン幅 [px]
+		OUTLINE_THICKNESS_PX = 1, -- 射撃クロスヘア外側黒枠幅 [px]
+		MODE_LERP_FRAMES = 6, -- range ↔ sniper 切替時の拡散範囲補間基準時間 [F]
+		SPREAD = {
+			range = {
+				MIN_HALF_PX = 16,
+				MAX_HALF_PX = 64,
+				SHOT_ADD_PX = 7,
+				SHRINK_PX_PER_SEC = 48,
+				CORNER_LENGTH_MIN_PX = 10,
+				CORNER_LENGTH_MAX_PX = 14,
+				BAR_LENGTH_MIN_PX = 10,
+				BAR_LENGTH_MAX_PX = 20,
+				BAR_GAP_PX = 5,
+			},
+			sniper = {
+				MIN_HALF_PX = 8,
+				MAX_HALF_PX = 34,
+				SHOT_ADD_PX = 4,
+				SHRINK_PX_PER_SEC = 56,
+				CORNER_LENGTH_MIN_PX = 8,
+				CORNER_LENGTH_MAX_PX = 11,
+				BAR_LENGTH_MIN_PX = 8,
+				BAR_LENGTH_MAX_PX = 16,
+				BAR_GAP_PX = 4,
+			},
+		},
+		RECOIL = {
+			KICK_FRAMES = 3, -- 1 発の反動を加算し切る短いキック補間時間 [F]（自動復帰なし）
+			PITCH_MIN_DEG = 1.1, -- 腰撃ち時の上反動最小 [度/発]
+			PITCH_MAX_DEG = 1.5, -- 腰撃ち時の上反動最大 [度/発]
+			YAW_MAX_DEG = 0.75, -- 腰撃ち時の左右ランダム反動最大振幅 [度/発]
+			SNIPER_MULTIPLIER = 0.65, -- 狙撃モード時の反動軽減倍率
+		},
+	} :: RangedCombatConfig,
 
 	-- ========================================
 	-- ドッジ（シフト＋WASD 滑走ステップ回避）設定 [時間単位: F]
@@ -917,6 +1130,36 @@ local CombatConfig = {
 		TRAIL_START_FRAME = 36, -- 剣閃トレイル開始フレーム [F]
 		TRAIL_END_FRAME = 60, -- 着地後の剣閃トレイル終了フレーム [F]
 	} :: JumpSlashAttackConfig,
+
+	-- ========================================
+	-- 格闘スキル「スラッシュ（Eキー）」設定（20F 予備動作 → 24 スタッド高速突進斬り・CT 900F）[時間単位: F]
+	-- ========================================
+	SLASH_SKILL = {
+		NAME = "スラッシュ",
+		HIT_KEY = "SlashSkill",
+		ANIMATION_ID = "rbxassetid://81515148249618", -- スラッシュ（元アニメ 29F：0F〜8F 振りかぶり / 8F〜29F 斬り抜き＆残心）
+		DURATION = 41, -- 実再生全長 [F]（0F〜20F 溜め 0.40x ＋ 20F〜41F 斬り抜き 1.0x）
+		WINDUP_FRAMES = 20, -- 予備動作フレーム [F]（この間その場再生・前進なし・判定なし）
+		WINDUP_PLAYBACK_SPEED = 0.40, -- 0F〜20F で元アニメの 0F〜8F を溜め再生する速度倍率
+		SLASH_PLAYBACK_SPEED = 1.0, -- 20F 到達時に元アニメ 8F〜29F を一気に斬り抜く速度倍率
+		COOLDOWN = 900, -- スキルクールタイム [F]（900F = 15 秒）
+		FINISH_COOLDOWN = 6, -- スキル終了直後の連打硬直マージン [F]
+		FADE_TIME = 3, -- [F]
+		TRAIL_START_RATIO = 20 / 41, -- 20F の突進開始から剣閃トレイルを表示
+		TRAIL_END_RATIO = 36 / 41, -- 36F で剣閃トレイルを終了
+		LUNGE_DISTANCE = 24.0, -- 突進距離 [studs]
+		LUNGE_SPEED = 120.0, -- 突進速度 [studs/sec]（24 / 120 = 12F 間で高速突進）
+		LUNGE_START_DELAY = 20, -- 突進開始ディレイ [F]（ACTIVE_START = 20F と同期）
+		LUNGE_EASING_STYLE = Enum.EasingStyle.Quad,
+		LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
+		GUARD_RECOIL_STUN = 30, -- 通常ガードされたときの攻撃側硬直 [F]（防御側 25F に対し -5F 不利、最速 Slash1 発生 7F に対しガード間に合う）
+		GUARD_RECOIL_PUSHBACK_SPEED = 7, -- 通常ガードされたときの軽い押し戻し速度 [studs/sec]
+		GUARD_RECOIL_PUSHBACK_DURATION = 5, -- 通常ガードされたときの押し戻し時間 [F]
+		SKILL_CANCEL_HIT_GRACE = 8, -- 対象剣撃ヒット後、攻撃終了時刻に加えてスキルキャンセルを受け付ける猶予 [F]
+		SKILL_CANCEL_GUARD_WINDOW = 18, -- 対象剣撃が通常ガードされた後、弾かれ硬直をキャンセルしてスキル発動できる受付時間 [F]
+		SKILL_CANCEL_MEDIUM_HIT_DELAY = 14, -- Medium 剣撃（DashThrust）ヒット後にキャンセル解禁するまでの待機 [F]（31F硬直に対し+3FでJG可能）
+		SKILL_CANCEL_LARGE_HIT_DELAY = 18, -- Large 剣撃（Slash3/DashSweep/DashUppercut/JumpSlash）ヒット後の解禁待機 [F]（35F硬直に対し+3FでJG可能）
+	} :: SlashSkillConfig,
 
 	-- ========================================
 	-- パリィ（ジャストガード成功後 5F 以内に左クリックで発動）[時間単位: F]
@@ -1155,6 +1398,21 @@ function CombatConfig.getJumpSlashLandRecoveryDuration(): number
 	local remainFrames = math.max(0, cfg.DURATION - cfg.HOLD_FRAME)
 	local speed = if cfg.LAND_PLAYBACK_SPEED > 0 then cfg.LAND_PLAYBACK_SPEED else 1
 	return remainFrames / (CombatConfig.FRAME_RATE * speed)
+end
+
+function CombatConfig.getSlashSkillLungeDuration(): number
+	local cfg = CombatConfig.SLASH_SKILL
+	if cfg.LUNGE_SPEED <= 0 then
+		return 0
+	end
+	return cfg.LUNGE_DISTANCE / cfg.LUNGE_SPEED
+end
+
+function CombatConfig.getSlashSkillMoveLockDuration(): number
+	local cfg = CombatConfig.SLASH_SKILL
+	local animDuration = cfg.DURATION / CombatConfig.FRAME_RATE
+	local lungeEnd = (cfg.LUNGE_START_DELAY / CombatConfig.FRAME_RATE) + CombatConfig.getSlashSkillLungeDuration()
+	return math.max(animDuration, lungeEnd)
 end
 
 return CombatConfig

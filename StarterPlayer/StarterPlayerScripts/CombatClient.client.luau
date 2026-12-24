@@ -24,6 +24,7 @@ local UserInputService = game:GetService("UserInputService")
 
 -- モジュールスクリプトの取得
 local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
+local GroundAoeTelegraph = require(ReplicatedStorage:WaitForChild("GroundAoeTelegraph"))
 local StaminaManager = require(script.Parent:WaitForChild("StaminaManager"))
 
 -- 親オブジェクト経由の取得
@@ -43,6 +44,7 @@ type CharacterTrackBundle = {
 	spinKickTrack: AnimationTrack?,
 	parryTrack: AnimationTrack?,
 	breakShotTrack: AnimationTrack?,
+	slashSkillTrack: AnimationTrack?,
 	guardTrack: AnimationTrack?,
 	gunShieldStanceTrack: AnimationTrack?,
 	dodgeTracks: { [string]: AnimationTrack },
@@ -100,6 +102,8 @@ type LungeParams = {
 	skipTargetStopper: boolean?,
 	isDodge: boolean?,
 	dodgeDirKey: string?,
+	isSkillLunge: boolean?,
+	stopOnContactLock: boolean?,
 }
 
 type ActiveLungeState = {
@@ -117,6 +121,9 @@ type ActiveLungeState = {
 	skipTargetStopper: boolean,
 	isDodge: boolean,
 	dodgeDirKey: string?,
+	isSkillLunge: boolean,
+	stopOnContactLock: boolean,
+	stoppedOnContact: boolean,
 	wasdHeldContinuously: boolean,
 	prevProgress: number,
 	attachment: Attachment,
@@ -148,17 +155,31 @@ type PitchRigEntry = {
 	currentPitch: number,
 }
 
+type VisualBullet = {
+	part: BasePart,
+	position: Vector3,
+	velocity: Vector3,
+	distanceTraveled: number,
+	maxRange: number,
+	raycastParams: RaycastParams,
+}
+
 -- ファイル内の変数
 local localBundle: CharacterTrackBundle? = nil
 local activeTrails: { [Model]: TrailWindow } = {}
 local activeHearts: { [Model]: HeartEffectEntry } = {}
 local characterPitchRigs: { [Model]: PitchRigEntry } = {}
+local activeVisualBullets: { VisualBullet } = {}
 local breakShotOverlay: BreakShotOverlayRefs? = nil
 
+local isLeftMouseDown = false
 local isRightMouseDown = false
 local isLocalGuarding = false
 local isLocalGunShieldStance = false
+local isLocalRangedModeSent = false
 local isLocalSniperAiming = false
+local localLastShotTime = 0
+local localBarrelIndex = 1
 local lastSentGunShieldPitch = 0
 local lastGunShieldPitchSyncAt = 0
 local isLocalSprinting = false
@@ -183,12 +204,18 @@ local localDodgeEndTime = 0
 local localDodgeCooldownUntil = 0
 local localSlashDodgeCancelStartAt = 0
 local localSlashDodgeCancelUntil = 0
+local localSkillCancelStartAt = 0
+local localSkillCancelUntil = 0
+local localSlashSkillCooldownUntil = 0
+local localSlashSkillToken = 0
+local queuedSlashSkill = false
 local isLocalKicking = false
 local queuedNextAttack: ("Slash" | "Kick" | "MmaKick" | "SpinKick")? = nil
 local queuedBreakShotTarget: Model? = nil
 local queuedJumpSlash = false
 local queuedLandingSlash3 = false
 local activeJumpSlash: LocalJumpSlashState? = nil
+local serverGroundAoeHandles: { [string]: GroundAoeTelegraph.TelegraphHandle } = {}
 
 localPlayer:SetAttribute("IsDashing", false)
 localPlayer:SetAttribute("IsSprinting", false)
@@ -305,6 +332,7 @@ local function loadLocalCharacterTracks(character: Model)
 	local spinKickTrack = loadTrack(animator, CombatConfig.SPIN_KICK_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local parryTrack = loadTrack(animator, CombatConfig.PARRY_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local breakShotTrack = loadTrack(animator, CombatConfig.BREAK_SHOT.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local slashSkillTrack = loadTrack(animator, CombatConfig.SLASH_SKILL.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local guardTrack = loadTrack(animator, CombatConfig.GUARD_ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 	local gunShieldStanceTrack = loadTrack(animator, CombatConfig.GUN_SHIELD_STANCE.ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 
@@ -349,6 +377,7 @@ local function loadLocalCharacterTracks(character: Model)
 		spinKickTrack = spinKickTrack,
 		parryTrack = parryTrack,
 		breakShotTrack = breakShotTrack,
+		slashSkillTrack = slashSkillTrack,
 		guardTrack = guardTrack,
 		gunShieldStanceTrack = gunShieldStanceTrack,
 		dodgeTracks = dodgeTracks,
@@ -472,6 +501,15 @@ local function syncLocalSniperAimState(suppressServerNotify: boolean?)
 		if math.abs(humanoid.WalkSpeed - desiredSpeed) > 1e-3 then
 			humanoid.WalkSpeed = desiredSpeed
 		end
+	end
+end
+
+-- サーバー側へ射撃モード（range / sniper）の滞在状態を同期する（残弾自動回復および射撃許可の基準）
+local function syncLocalRangedModeState()
+	local wantRanged = isGunShieldCameraMode() and (localPlayer:GetAttribute("IsLoggedIn") == true)
+	if isLocalRangedModeSent ~= wantRanged then
+		isLocalRangedModeSent = wantRanged
+		combatActionEvent:FireServer(if wantRanged then "RangedModeStart" else "RangedModeEnd")
 	end
 end
 
@@ -728,6 +766,35 @@ local function updateAllGunShieldAimPitches(dt: number)
 		local existing = characterPitchRigs[otherChar]
 		if targetPitch ~= 0 or (existing and math.abs(existing.currentPitch) > 1e-4) then
 			local entry = existing or getOrCreatePitchRig(otherChar)
+			if entry then
+				local nextPitch = entry.currentPitch + (targetPitch - entry.currentPitch) * alpha
+				if math.abs(nextPitch) < 1e-3 and targetPitch == 0 then
+					nextPitch = 0
+				end
+				entry.currentPitch = nextPitch
+				applyCharacterAimPitch(entry, nextPitch)
+			end
+		end
+	end
+
+	-- 3. 戦闘 NPC（敵）のガンシールド構え時上下傾き反映
+	for _, child in workspace:GetChildren() do
+		if not child:IsA("Model") or child:GetAttribute("IsCombatNPC") ~= true then
+			continue
+		end
+		local npcHum = child:FindFirstChildOfClass("Humanoid")
+		if not npcHum or npcHum.Health <= 0 then
+			characterPitchRigs[child] = nil
+			continue
+		end
+		local isNpcAiming = child:GetAttribute("IsGunShieldStance") == true
+		local rawAttr = child:GetAttribute("GunShieldAimPitch")
+		local targetPitch = if isNpcAiming and typeof(rawAttr) == "number"
+			then math.clamp(rawAttr, -maxDown, maxUp)
+			else 0
+		local existing = characterPitchRigs[child]
+		if targetPitch ~= 0 or (existing and math.abs(existing.currentPitch) > 1e-4) then
+			local entry = existing or getOrCreatePitchRig(child)
 			if entry then
 				local nextPitch = entry.currentPitch + (targetPitch - entry.currentPitch) * alpha
 				if math.abs(nextPitch) < 1e-3 and targetPitch == 0 then
@@ -1257,6 +1324,9 @@ local function startLocalLunge(character: Model, params: LungeParams, startTime:
 		skipTargetStopper = params.skipTargetStopper == true,
 		isDodge = params.isDodge == true,
 		dodgeDirKey = params.dodgeDirKey,
+		isSkillLunge = params.isSkillLunge == true,
+		stopOnContactLock = params.stopOnContactLock == true,
+		stoppedOnContact = false,
 		wasdHeldContinuously = isAnyMovementKeyDown(),
 		prevProgress = 0,
 		attachment = attachment,
@@ -1297,6 +1367,12 @@ local function updateActiveLunge(now: number, dt: number)
 		return
 	end
 
+	-- スキル突進等で敵へ接触／ヒット／ガードした後は再加速せずその場で停止を維持する（すり抜け防止）
+	if lunge.stoppedOnContact then
+		lunge.linearVelocity.PlaneVelocity = Vector2.zero
+		return
+	end
+
 	local lungeElapsed = elapsed - lunge.startDelay
 	if lungeElapsed >= lunge.lungeDuration then
 		if lunge.prevProgress < 1 then
@@ -1307,6 +1383,9 @@ local function updateActiveLunge(now: number, dt: number)
 			local stepDist = if lunge.skipTargetStopper
 				then rawStep
 				else clampLungeStepForTargets(lunge.character, lunge.rootPart, lunge.directionXZ, rawStep)
+			if lunge.stopOnContactLock and not lunge.skipTargetStopper and stepDist < rawStep - 1e-4 then
+				lunge.stoppedOnContact = true
+			end
 			local speedThisFrame = stepDist / safeDt
 			local velocityXZ = lunge.directionXZ * speedThisFrame
 			lunge.linearVelocity.PlaneVelocity = Vector2.new(velocityXZ.X, velocityXZ.Z)
@@ -1326,6 +1405,9 @@ local function updateActiveLunge(now: number, dt: number)
 	local stepDist = if lunge.skipTargetStopper
 		then rawStep
 		else clampLungeStepForTargets(lunge.character, lunge.rootPart, lunge.directionXZ, rawStep)
+	if lunge.stopOnContactLock and not lunge.skipTargetStopper and stepDist < rawStep - 1e-4 then
+		lunge.stoppedOnContact = true
+	end
 	local speedThisFrame = stepDist / safeDt
 	local velocityXZ = lunge.directionXZ * speedThisFrame
 	lunge.linearVelocity.PlaneVelocity = Vector2.new(velocityXZ.X, velocityXZ.Z)
@@ -1449,6 +1531,7 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 			elseif hitKind == "BackFollowup" then Color3.fromRGB(255, 85, 55)
 			elseif hitKind == "BackStagger" then Color3.fromRGB(255, 145, 45)
 			elseif hitKind == "GuardBreak" then Color3.fromRGB(255, 175, 45)
+			elseif hitKind == "Headshot" then Color3.fromRGB(255, 200, 40)
 			elseif hitKind == "CounterHit" then Color3.fromRGB(255, 210, 40)
 			else Color3.fromRGB(255, 75, 75)
 		highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
@@ -1513,6 +1596,10 @@ local function playHitVisualEffect(targetModel: Model, damage: number, reactionK
 		label.Text = string.format("BREAK! -%d", damage)
 		label.TextColor3 = Color3.fromRGB(255, 200, 70)
 		label.TextSize = 25
+	elseif hitKind == "Headshot" then
+		label.Text = string.format("HEADSHOT! -%d", damage)
+		label.TextColor3 = Color3.fromRGB(255, 220, 65)
+		label.TextSize = 27
 	elseif hitKind == "CounterHit" then
 		label.Text = string.format("COUNTER! -%d", damage)
 		label.TextColor3 = Color3.fromRGB(255, 225, 65)
@@ -2091,9 +2178,12 @@ local function onLocalCharacterAdded(character: Model)
 	stopLocalSprint(false, true)
 	localPlayer:SetAttribute("IsDashing", false)
 	localBundle = nil
+	isLeftMouseDown = false
 	isLocalGuarding = false
 	isLocalGunShieldStance = false
+	isLocalRangedModeSent = false
 	isLocalSniperAiming = false
+	localLastShotTime = 0
 	lastSentGunShieldPitch = 0
 	lastGunShieldPitchSyncAt = 0
 	isLocalKicking = false
@@ -2114,6 +2204,11 @@ local function onLocalCharacterAdded(character: Model)
 	localDodgeCooldownUntil = 0
 	localSlashDodgeCancelStartAt = 0
 	localSlashDodgeCancelUntil = 0
+	localSkillCancelStartAt = 0
+	localSkillCancelUntil = 0
+	localSlashSkillCooldownUntil = 0
+	localSlashSkillToken += 1
+	queuedSlashSkill = false
 	queuedNextAttack = nil
 	queuedBreakShotTarget = nil
 	queuedJumpSlash = false
@@ -3160,6 +3255,623 @@ local function executeLocalDodge()
 	StaminaManager.Consume(staminaCfg.DASH_STAMINA_COST)
 end
 
+--------------------------------------------------------------------------------
+-- 射撃モード（アサルトライフル想定）：実体弾ビジュアル・マズルフラッシュ・着弾演出・フルオート発射
+--------------------------------------------------------------------------------
+
+-- ワールド空間の任意座標で戦闘効果音を再生する（着弾音等）
+local function playWorldCombatSound(soundKey: string, worldPos: Vector3, pitchOffset: number?)
+	local sfxCfg = CombatConfig.SOUND_SETTINGS[soundKey]
+	local anchor: Attachment
+	local sound: Sound
+	local jitter: number
+
+	if not sfxCfg or sfxCfg.SOUND_ID == "" or sfxCfg.VOLUME <= 0 then
+		return
+	end
+
+	anchor = Instance.new("Attachment")
+	anchor.Name = "CombatWorldSFX_" .. soundKey
+	anchor.WorldPosition = worldPos
+	anchor.Parent = workspace.Terrain
+
+	sound = Instance.new("Sound")
+	sound.SoundId = sfxCfg.SOUND_ID
+	sound.Volume = sfxCfg.VOLUME
+	sound.RollOffMinDistance = 10
+	sound.RollOffMaxDistance = 85
+	jitter = (math.random() * 2 - 1) * sfxCfg.PITCH_VARIATION
+	sound.PlaybackSpeed = math.max(0.25, sfxCfg.PLAYBACK_SPEED + (pitchOffset or 0) + jitter)
+	sound.Parent = anchor
+	sound:Play()
+
+	sound.Ended:Connect(function()
+		if anchor.Parent then
+			anchor:Destroy()
+		end
+	end)
+	Debris:AddItem(anchor, 3)
+end
+
+-- 発射時の銃口マズルフラッシュ（3F 閃光）
+local function spawnMuzzleFlash(worldPos: Vector3, unitDir: Vector3)
+	local duration = math.max(1, CombatConfig.RANGED_COMBAT.MUZZLE_FLASH_DURATION) / FRAME_RATE
+	local flashPart = Instance.new("Part")
+	local light = Instance.new("PointLight")
+
+	flashPart.Name = "GunShieldMuzzleFlash"
+	flashPart.Shape = Enum.PartType.Ball
+	flashPart.Size = Vector3.new(0.45, 0.45, 0.75)
+	flashPart.CFrame = CFrame.lookAt(worldPos, worldPos + unitDir)
+	flashPart.Anchored = true
+	flashPart.CanCollide = false
+	flashPart.CanTouch = false
+	flashPart.CanQuery = false
+	flashPart.CastShadow = false
+	flashPart.Material = Enum.Material.Neon
+	flashPart.Color = Color3.fromRGB(255, 220, 120)
+	flashPart.Transparency = 0.1
+	flashPart.Parent = workspace
+
+	light.Color = Color3.fromRGB(255, 210, 110)
+	light.Brightness = 3.2
+	light.Range = 9
+	light.Parent = flashPart
+
+	TweenService:Create(flashPart, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = Vector3.new(0.85, 0.85, 1.1),
+		Transparency = 1,
+	}):Play()
+	TweenService:Create(light, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Brightness = 0,
+	}):Play()
+	Debris:AddItem(flashPart, duration + 2 / FRAME_RATE)
+end
+
+-- 着弾時の小さな火花エフェクト
+local function spawnBulletImpactSparks(hitPos: Vector3, hitNormal: Vector3, hitKind: string)
+	local duration = math.max(2, CombatConfig.RANGED_COMBAT.IMPACT_FX_DURATION) / FRAME_RATE
+	local sparkCount = if hitKind == "Headshot" then 6 elseif hitKind == "Blocked" then 5 else 4
+	local sparkColor = if hitKind == "Headshot"
+		then Color3.fromRGB(255, 215, 65)
+		elseif hitKind == "Blocked" then Color3.fromRGB(130, 210, 255)
+		elseif hitKind == "Hit" then Color3.fromRGB(255, 95, 85)
+		else Color3.fromRGB(255, 215, 130)
+	local baseDir = if hitNormal.Magnitude > 1e-4 then hitNormal.Unit else Vector3.new(0, 1, 0)
+
+	for _ = 1, sparkCount do
+		local spark = Instance.new("Part")
+		local spread = Vector3.new(
+			(math.random() - 0.5) * 1.4,
+			(math.random() - 0.3) * 1.4,
+			(math.random() - 0.5) * 1.4
+		)
+		local outDir = (baseDir + spread).Unit
+		local dist = 0.7 + math.random() * 1.1
+
+		spark.Name = "BulletImpactSpark"
+		spark.Size = Vector3.new(0.10, 0.10, 0.35)
+		spark.CFrame = CFrame.lookAt(hitPos, hitPos + outDir)
+		spark.Anchored = true
+		spark.CanCollide = false
+		spark.CanTouch = false
+		spark.CanQuery = false
+		spark.CastShadow = false
+		spark.Material = Enum.Material.Neon
+		spark.Color = sparkColor
+		spark.Transparency = 0
+		spark.Parent = workspace
+
+		TweenService:Create(spark, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			CFrame = CFrame.lookAt(hitPos + outDir * dist, hitPos + outDir * (dist + 1)),
+			Size = Vector3.new(0.02, 0.02, 0.05),
+			Transparency = 1,
+		}):Play()
+		Debris:AddItem(spark, duration + 2 / FRAME_RATE)
+	end
+end
+
+-- 視覚用の実体弾プロジェクタイルを生成して飛翔リストへ登録する
+local function spawnVisualBullet(shooterChar: Model?, muzzlePos: Vector3, unitDir: Vector3)
+	local rangedCfg = CombatConfig.RANGED_COMBAT
+	local bulletPart = Instance.new("Part")
+	local att0 = Instance.new("Attachment")
+	local att1 = Instance.new("Attachment")
+	local trail = Instance.new("Trail")
+	local rayParams = RaycastParams.new()
+
+	bulletPart.Name = "GunShieldBulletVisual"
+	bulletPart.Size = Vector3.new(0.11, 0.11, 1.35)
+	bulletPart.CFrame = CFrame.lookAt(muzzlePos, muzzlePos + unitDir)
+	bulletPart.Anchored = true
+	bulletPart.CanCollide = false
+	bulletPart.CanTouch = false
+	bulletPart.CanQuery = false
+	bulletPart.CastShadow = false
+	bulletPart.Material = Enum.Material.Neon
+	bulletPart.Color = Color3.fromRGB(255, 232, 145)
+	bulletPart.Parent = workspace
+
+	att0.Position = Vector3.new(0, 0, -0.5)
+	att0.Parent = bulletPart
+	att1.Position = Vector3.new(0, 0, 0.5)
+	att1.Parent = bulletPart
+
+	trail.Attachment0 = att0
+	trail.Attachment1 = att1
+	trail.Lifetime = 4 / FRAME_RATE
+	trail.MinLength = 0.05
+	trail.FaceCamera = true
+	trail.LightEmission = 1
+	trail.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 240, 175)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 145, 55)),
+	})
+	trail.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.15),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	trail.Parent = bulletPart
+
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	if shooterChar then
+		rayParams.FilterDescendantsInstances = { shooterChar }
+	else
+		rayParams.FilterDescendantsInstances = {}
+	end
+	rayParams.IgnoreWater = true
+
+	table.insert(activeVisualBullets, {
+		part = bulletPart,
+		position = muzzlePos,
+		velocity = unitDir * rangedCfg.BULLET_SPEED,
+		distanceTraveled = 0,
+		maxRange = rangedCfg.MAX_RANGE,
+		raycastParams = rayParams,
+	})
+end
+
+-- 視覚用実体弾を毎 RenderStepped でスイープ移動し、着弾／射程到達で即時消去する
+local function updateVisualBullets(dt: number)
+	local gravity = CombatConfig.RANGED_COMBAT.BULLET_GRAVITY
+	local i = #activeVisualBullets
+
+	while i >= 1 do
+		local bullet = activeVisualBullets[i]
+		local prevPos = bullet.position
+		local vel = bullet.velocity
+		local stepVec: Vector3
+		local stepDist: number
+		local remaining: number
+		local result: RaycastResult?
+
+		if not bullet.part.Parent then
+			table.remove(activeVisualBullets, i)
+			i -= 1
+			continue
+		end
+
+		if gravity ~= 0 then
+			vel = vel + Vector3.new(0, -gravity * dt, 0)
+			bullet.velocity = vel
+		end
+
+		stepVec = vel * dt
+		stepDist = stepVec.Magnitude
+		remaining = bullet.maxRange - bullet.distanceTraveled
+		if remaining <= 0 or stepDist <= 1e-5 then
+			bullet.part:Destroy()
+			table.remove(activeVisualBullets, i)
+			i -= 1
+			continue
+		end
+		if stepDist > remaining then
+			stepVec = stepVec.Unit * remaining
+			stepDist = remaining
+		end
+
+		result = workspace:Raycast(prevPos, stepVec, bullet.raycastParams)
+		if result then
+			bullet.part.CFrame = CFrame.lookAt(result.Position, result.Position + stepVec.Unit)
+			bullet.part.Transparency = 1
+			Debris:AddItem(bullet.part, 3 / FRAME_RATE)
+			table.remove(activeVisualBullets, i)
+		else
+			local nextPos = prevPos + stepVec
+			bullet.position = nextPos
+			bullet.distanceTraveled += stepDist
+			bullet.part.CFrame = CFrame.lookAt(nextPos, nextPos + stepVec.Unit)
+			if bullet.distanceTraveled >= bullet.maxRange then
+				bullet.part:Destroy()
+				table.remove(activeVisualBullets, i)
+			end
+		end
+
+		i -= 1
+	end
+end
+
+-- ガンシールドの左右 2 連銃口位置（交互）を算出する（取得不可時は HRP 正面フォールバック）
+local function computeLocalMuzzlePosition(character: Model): Vector3
+	local rangedCfg = CombatConfig.RANGED_COMBAT
+	local shieldObj = character:FindFirstChild("EquippedMedievalShield")
+	local shieldPart: BasePart? = nil
+	local offsets = rangedCfg.BARREL_LOCAL_OFFSETS
+	local rootPart: Instance?
+
+	if shieldObj then
+		if shieldObj:IsA("BasePart") then
+			shieldPart = shieldObj
+		elseif shieldObj:IsA("Model") then
+			local found = shieldObj:FindFirstChild("MedievalShield") or shieldObj.PrimaryPart or shieldObj:FindFirstChildWhichIsA("BasePart", true)
+			if found and found:IsA("BasePart") then
+				shieldPart = found
+			end
+		end
+	end
+
+	if shieldPart and #offsets > 0 then
+		local idx = ((localBarrelIndex - 1) % #offsets) + 1
+		localBarrelIndex = (idx % #offsets) + 1
+		return shieldPart.CFrame:PointToWorldSpace(offsets[idx])
+	end
+
+	rootPart = character:FindFirstChild("HumanoidRootPart")
+	if rootPart and rootPart:IsA("BasePart") then
+		return rootPart.CFrame:PointToWorldSpace(rangedCfg.FALLBACK_MUZZLE_OFFSET)
+	end
+	return Vector3.zero
+end
+
+-- 描画中クロスヘア矩形領域内から一様ランダムに照準点を抽選し、銃口→着弾点の発射単位ベクトルを返す
+local function computeRandomSpreadAimDirection(character: Model, muzzlePos: Vector3): Vector3
+	local rangedCfg = CombatConfig.RANGED_COMBAT
+	local camera = workspace.CurrentCamera
+	local halfRect: Vector2
+	local crosshairApi = _G.Crosshair or shared.Crosshair
+	local modeCfg = if isSniperCameraMode() then rangedCfg.SPREAD.sniper else rangedCfg.SPREAD.range
+	local viewportCenter: Vector2
+	local offsetX: number
+	local offsetY: number
+	local ray: Ray
+	local rayParams: RaycastParams
+	local hitResult: RaycastResult?
+	local aimPoint: Vector3
+	local rawDir: Vector3
+
+	if not camera then
+		local rootPart = character:FindFirstChild("HumanoidRootPart")
+		if rootPart and rootPart:IsA("BasePart") then
+			return rootPart.CFrame.LookVector
+		end
+		return Vector3.new(0, 0, -1)
+	end
+
+	if crosshairApi and typeof(crosshairApi.GetSpreadRectHalfSizePx) == "function" then
+		halfRect = crosshairApi:GetSpreadRectHalfSizePx()
+	else
+		halfRect = Vector2.new(modeCfg.MIN_HALF_PX, modeCfg.MIN_HALF_PX)
+	end
+
+	viewportCenter = camera.ViewportSize * 0.5
+	offsetX = (math.random() * 2 - 1) * halfRect.X
+	offsetY = (math.random() * 2 - 1) * halfRect.Y
+	ray = camera:ViewportPointToRay(viewportCenter.X + offsetX, viewportCenter.Y + offsetY)
+
+	rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { character, camera }
+	rayParams.IgnoreWater = true
+
+	hitResult = workspace:Raycast(ray.Origin, ray.Direction.Unit * rangedCfg.MAX_RANGE, rayParams)
+	aimPoint = if hitResult then hitResult.Position else (ray.Origin + ray.Direction.Unit * rangedCfg.MAX_RANGE)
+
+	rawDir = aimPoint - muzzlePos
+	if rawDir.Magnitude <= 1e-4 or rawDir.Unit:Dot(ray.Direction.Unit) < 0.2 then
+		return ray.Direction.Unit
+	end
+	return rawDir.Unit
+end
+
+-- 射撃モード（range / sniper）時の 1 発射撃を試みる（長押しフルオート対応）
+local function tryFireLocalShot(now: number)
+	local rangedCfg = CombatConfig.RANGED_COMBAT
+	local fireIntervalSec = rangedCfg.FIRE_INTERVAL / FRAME_RATE
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local ammoAttr = localPlayer:GetAttribute("Ammo")
+	local currentAmmo = if typeof(ammoAttr) == "number" then ammoAttr else rangedCfg.MAX_AMMO
+	local modeName: "range" | "sniper"
+	local muzzlePos: Vector3
+	local shotDir: Vector3
+	local crosshairApi: any
+	local camApi: any
+	local recoilCfg = rangedCfg.RECOIL
+	local recoilScale: number
+	local pitchDeg: number
+	local yawDeg: number
+
+	if not isGunShieldCameraMode() then
+		return
+	end
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
+		return
+	end
+	if not character or not humanoid or humanoid.Health <= 0 then
+		return
+	end
+	if
+		isLocalGuarding
+		or activeLunge ~= nil
+		or activeJumpSlash ~= nil
+		or now < localAttackEndTime
+		or now < localDodgeEndTime
+		or now < localStunnedUntil
+		or now < localGuardStunnedUntil
+	then
+		return
+	end
+	if currentAmmo < 1 then
+		return
+	end
+	if now < localLastShotTime + fireIntervalSec then
+		return
+	end
+
+	-- スプリント中に射撃した場合はスプリントを自動解除する
+	if isLocalSprinting then
+		stopLocalSprint(true)
+	end
+
+	syncLocalRangedModeState()
+	localLastShotTime = now
+	modeName = if isSniperCameraMode() then "sniper" else "range"
+	muzzlePos = computeLocalMuzzlePosition(character)
+	shotDir = computeRandomSpreadAimDirection(character, muzzlePos)
+
+	-- クライアント即時レスポンス（実体弾・マズルフラッシュ・射撃音・拡散・反動）
+	spawnVisualBullet(character, muzzlePos, shotDir)
+	spawnMuzzleFlash(muzzlePos, shotDir)
+	playCombatSound("GunShot", character)
+
+	crosshairApi = _G.Crosshair or shared.Crosshair
+	if crosshairApi and typeof(crosshairApi.AddShotSpread) == "function" then
+		crosshairApi:AddShotSpread(modeName)
+	end
+
+	camApi = _G.CameraController or shared.CameraController
+	if camApi and typeof(camApi.AddRecoil) == "function" then
+		recoilScale = if modeName == "sniper" then recoilCfg.SNIPER_MULTIPLIER else 1.0
+		pitchDeg = (recoilCfg.PITCH_MIN_DEG + math.random() * (recoilCfg.PITCH_MAX_DEG - recoilCfg.PITCH_MIN_DEG)) * recoilScale
+		yawDeg = ((math.random() * 2 - 1) * recoilCfg.YAW_MAX_DEG) * recoilScale
+		camApi.AddRecoil(math.rad(pitchDeg), math.rad(yawDeg))
+	end
+
+	combatActionEvent:FireServer("FireShot", muzzlePos, shotDir)
+end
+
+--------------------------------------------------------------------------------
+-- 格闘スキル「スラッシュ（Eキー）」：ニュートラル発動＋剣撃ヒット/通常ガード後キャンセル発動
+--------------------------------------------------------------------------------
+
+local function isSlashSkillReady(now: number): boolean
+	local endServerTime = localPlayer:GetAttribute("SlashSkillCooldownEndServerTime")
+	if now < localSlashSkillCooldownUntil then
+		return false
+	end
+	if typeof(endServerTime) == "number" and endServerTime > workspace:GetServerTimeNow() then
+		return false
+	end
+	return true
+end
+
+local function canExecuteLocalSlashSkill(now: number): (boolean, boolean, boolean)
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local isStunned = now < localStunnedUntil
+	local isAttacking = (activeLunge ~= nil) or (activeJumpSlash ~= nil) or (now < localAttackEndTime)
+	local canCancelRecoil: boolean
+	local canCancelAttack: boolean
+
+	if not isMeleeCameraMode() then
+		return false, false, false
+	end
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
+		return false, false, false
+	end
+	if not character or not humanoid or humanoid.Health <= 0 then
+		return false, false, false
+	end
+	if not isSlashSkillReady(now) then
+		return false, false, false
+	end
+	if isLocalKicking or now < localDodgeEndTime or now < localGuardStunnedUntil then
+		return false, false, false
+	end
+	if activeLunge and (activeLunge.isDodge or activeLunge.isSkillLunge) then
+		return false, false, false
+	end
+
+	canCancelRecoil = isStunned
+		and isLocalRecoilStunned
+		and localSkillCancelUntil > 0
+		and now >= localSkillCancelStartAt
+		and now <= localSkillCancelUntil
+	canCancelAttack = isAttacking
+		and localSkillCancelUntil > 0
+		and now >= localSkillCancelStartAt
+		and now <= localSkillCancelUntil
+
+	if isStunned and not canCancelRecoil then
+		return false, false, false
+	end
+	if isAttacking and not canCancelAttack then
+		return false, false, false
+	end
+	if not canCancelRecoil and not canCancelAttack and now < localFinishCooldownUntil then
+		return false, false, false
+	end
+
+	return true, canCancelAttack, canCancelRecoil
+end
+
+local function executeLocalSlashSkill(now: number)
+	local ok, canCancelAttack, canCancelRecoil = canExecuteLocalSlashSkill(now)
+	local character = localPlayer.Character
+	local rootPart: Instance?
+	local skillCfg = CombatConfig.SLASH_SKILL
+	local moveLockDuration = CombatConfig.getSlashSkillMoveLockDuration()
+	local lungeDuration = CombatConfig.getSlashSkillLungeDuration()
+	local faceDir = Vector3.new(0, 0, -1)
+	local camera = workspace.CurrentCamera
+	local bundle: CharacterTrackBundle?
+	local mySkillToken: number
+
+	if not ok or not character then
+		-- 剣撃ヒット後〜解禁時刻（CANCEL_TIME / 14F / 18F）の先行入力を予約し、解禁フレームで最速発動する
+		if
+			isMeleeCameraMode()
+			and localPlayer:GetAttribute("IsLoggedIn") == true
+			and not GuiService.MenuIsOpen
+			and isSlashSkillReady(now)
+			and not isLocalKicking
+			and now >= localDodgeEndTime
+			and now >= localGuardStunnedUntil
+			and now >= localStunnedUntil
+			and localSkillCancelUntil > 0
+			and now < localSkillCancelStartAt
+			and localSkillCancelStartAt <= localSkillCancelUntil
+			and ((activeLunge ~= nil and not activeLunge.isDodge and not activeLunge.isSkillLunge) or activeJumpSlash ~= nil or now < localAttackEndTime)
+		then
+			queuedSlashSkill = true
+			queuedNextAttack = nil
+		end
+		return
+	end
+	queuedSlashSkill = false
+	if not localBundle or localBundle.character ~= character then
+		loadLocalCharacterTracks(character)
+	end
+
+	-- スプリント中・盾ガード中は自動解除して即発動
+	if isLocalSprinting then
+		stopLocalSprint(false, true)
+	end
+	if isLocalGuarding then
+		setLocalGuardState(false, true)
+	end
+
+	-- 剣撃ヒット／通常ガード弾かれ硬直からのキャンセル時は進行中の攻撃・硬直・押し戻しを即クリア
+	if canCancelAttack or canCancelRecoil then
+		stopActiveLunge(true)
+		cancelLocalJumpSlash(true)
+		clearLocalSwordTrail(character)
+		localStunnedUntil = 0
+		isLocalRecoilStunned = false
+		localSlashDodgeCancelStartAt = 0
+		localSlashDodgeCancelUntil = 0
+		localPushbackToken += 1
+		local hrp = character:FindFirstChild("HumanoidRootPart")
+		if hrp and hrp:IsA("BasePart") then
+			local lv = hrp:FindFirstChild("LocalPushbackVelocity")
+			if lv then
+				lv:Destroy()
+			end
+			local att = hrp:FindFirstChild("LocalPushbackAttachment")
+			if att then
+				att:Destroy()
+			end
+		end
+	end
+
+	rootPart = character:FindFirstChild("HumanoidRootPart")
+	if rootPart and rootPart:IsA("BasePart") then
+		if camera then
+			local camLook = Vector3.new(camera.CFrame.LookVector.X, 0, camera.CFrame.LookVector.Z)
+			if camLook.Magnitude > 1e-4 then
+				faceDir = camLook.Unit
+			end
+		else
+			local rLook = Vector3.new(rootPart.CFrame.LookVector.X, 0, rootPart.CFrame.LookVector.Z)
+			if rLook.Magnitude > 1e-4 then
+				faceDir = rLook.Unit
+			end
+		end
+		faceDir = findSoftMagnetDirection(character, rootPart, faceDir)
+		rootPart.CFrame = CFrame.lookAt(rootPart.Position, rootPart.Position + faceDir)
+	end
+
+	localSlashSkillToken += 1
+	mySkillToken = localSlashSkillToken
+	isLocalKicking = false
+	localComboStep = 0
+	localComboResetAt = 0
+	localSkillCancelStartAt = 0
+	localSkillCancelUntil = 0
+	queuedSlashSkill = false
+	localParryWindowUntil = 0
+	localJustGuardForceSlashUntil = 0
+	localAttackStartTime = now
+	localAttackEndTime = now + moveLockDuration
+	localCanChainAt = now + moveLockDuration
+	localFinishCooldownUntil = now + moveLockDuration + skillCfg.FINISH_COOLDOWN / FRAME_RATE
+	localSlashSkillCooldownUntil = now + skillCfg.COOLDOWN / FRAME_RATE
+	queuedNextAttack = nil
+	queuedBreakShotTarget = nil
+	queuedJumpSlash = false
+	queuedLandingSlash3 = false
+
+	bundle = localBundle
+	if bundle then
+		if bundle.activeAttackTrack and bundle.activeAttackTrack.IsPlaying then
+			bundle.activeAttackTrack:Stop(skillCfg.FADE_TIME / FRAME_RATE)
+		end
+		for _, oldTrack in bundle.hitReactTracks do
+			if oldTrack.IsPlaying then
+				oldTrack:Stop(2 / FRAME_RATE)
+			end
+		end
+		if bundle.slashSkillTrack then
+			-- 0F〜20F は予備動作（溜め速度 0.40x）、20F の突進開始と同時に 1.0x へ加速して一気に斬り抜く
+			bundle.slashSkillTrack:Play(skillCfg.FADE_TIME / FRAME_RATE, 1, skillCfg.WINDUP_PLAYBACK_SPEED)
+			bundle.slashSkillTrack:AdjustSpeed(skillCfg.WINDUP_PLAYBACK_SPEED)
+			bundle.activeAttackTrack = bundle.slashSkillTrack
+			task.delay(skillCfg.WINDUP_FRAMES / FRAME_RATE, function()
+				if localSlashSkillToken == mySkillToken and bundle and bundle.slashSkillTrack and bundle.slashSkillTrack.IsPlaying then
+					bundle.slashSkillTrack:AdjustSpeed(skillCfg.SLASH_PLAYBACK_SPEED)
+					if character.Parent then
+						playCombatSound("SwordSwing", character, -0.06)
+					end
+				end
+			end)
+		end
+	end
+
+	activeTrails[character] = {
+		character = character,
+		step = 3,
+		startTime = now,
+		duration = moveLockDuration,
+		startRatio = skillCfg.TRAIL_START_RATIO,
+		endRatio = skillCfg.TRAIL_END_RATIO,
+	}
+
+	startLocalLunge(character, {
+		startDelay = skillCfg.LUNGE_START_DELAY / FRAME_RATE,
+		lungeDuration = lungeDuration,
+		lockDuration = moveLockDuration,
+		totalDistance = skillCfg.LUNGE_DISTANCE,
+		easingStyle = skillCfg.LUNGE_EASING_STYLE,
+		easingDirection = skillCfg.LUNGE_EASING_DIRECTION,
+		overrideDirectionXZ = faceDir,
+		skipTargetStopper = false,
+		isSkillLunge = true,
+		stopOnContactLock = true,
+	}, now)
+
+	combatActionEvent:FireServer("SlashSkill")
+end
+
 UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
 	if gameProcessed then
 		return
@@ -3199,8 +3911,25 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 		return
 	end
 
+	if input.KeyCode == Enum.KeyCode.E then
+		if UserInputService:GetFocusedTextBox() then
+			return
+		end
+		if isMeleeCameraMode() then
+			executeLocalSlashSkill(os.clock())
+		end
+		return
+	end
+
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
 		local now = os.clock()
+		if isGunShieldCameraMode() then
+			if localPlayer:GetAttribute("IsLoggedIn") == true and not GuiService.MenuIsOpen then
+				isLeftMouseDown = true
+				tryFireLocalShot(now)
+			end
+			return
+		end
 		if isMeleeCameraMode() and canExecuteLocalParry(now) then
 			executeLocalParry(now)
 			return
@@ -3263,6 +3992,8 @@ UserInputService.InputEnded:Connect(function(input: InputObject)
 		if isLocalSprinting and not isDodgeKeyDown() then
 			stopLocalSprint(true)
 		end
+	elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+		isLeftMouseDown = false
 	elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
 		local wasDown = isRightMouseDown
 		isRightMouseDown = false
@@ -3296,15 +4027,20 @@ localPlayer:GetAttributeChangedSignal("CameraMode"):Connect(function()
 			setLocalGunShieldStance(true)
 		end
 	else
+		isLeftMouseDown = false
+		queuedSlashSkill = false
 		if isLocalGunShieldStance then
 			setLocalGunShieldStance(false)
 		end
 	end
+	syncLocalRangedModeState()
 	syncLocalSniperAimState()
 end)
 
 GuiService.MenuOpened:Connect(function()
+	isLeftMouseDown = false
 	isRightMouseDown = false
+	queuedSlashSkill = false
 	queuedNextAttack = nil
 	queuedBreakShotTarget = nil
 	cancelLocalJumpSlash(true)
@@ -3391,6 +4127,43 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			endRatio = followupCfg.TRAIL_END_RATIO,
 		}
 		playCombatSound("SwordSwing", character, 0.10)
+	elseif action == "SlashSkill" then
+		-- 他プレイヤーのスラッシュスキル演出（20F 突進開始タイミングで風切り音＋剣閃トレイル）
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
+			return
+		end
+		local character = arg1.Character
+		if not character then
+			return
+		end
+		local skillCfg = CombatConfig.SLASH_SKILL
+		activeTrails[character] = {
+			character = character,
+			step = 3,
+			startTime = os.clock(),
+			duration = CombatConfig.getSlashSkillMoveLockDuration(),
+			startRatio = skillCfg.TRAIL_START_RATIO,
+			endRatio = skillCfg.TRAIL_END_RATIO,
+		}
+		task.delay(skillCfg.WINDUP_FRAMES / FRAME_RATE, function()
+			if character.Parent then
+				playCombatSound("SwordSwing", character, -0.06)
+			end
+		end)
+	elseif action == "SkillCancelWindow" then
+		local windowDuration = if typeof(arg1) == "number" then arg1 else 0
+		local startDelay = if typeof(arg2) == "number" then math.max(0, arg2) else 0
+		if windowDuration > 0 then
+			local startAt = os.clock() + startDelay
+			localSkillCancelStartAt = startAt
+			localSkillCancelUntil = math.max(localSkillCancelUntil, startAt + windowDuration)
+		end
+	elseif action == "StopSkillLunge" then
+		-- サーバー側でスラッシュのヒット／ガードが成立した瞬間、前進を即時停止（すり抜け防止の二重ガード）
+		if activeLunge and activeLunge.isSkillLunge then
+			activeLunge.stoppedOnContact = true
+			activeLunge.linearVelocity.PlaneVelocity = Vector2.zero
+		end
 	elseif action == "Parry" then
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
 			return
@@ -3465,6 +4238,56 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			endRatio = breakCfg.TRAIL_END_RATIO,
 		}
 		playCombatSound("SwordSwing", arg1, -0.08)
+	elseif action == "NpcSlashSkill" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
+			return
+		end
+		local npcModel = arg1
+		local skillCfg = CombatConfig.SLASH_SKILL
+		activeTrails[npcModel] = {
+			character = npcModel,
+			step = 3,
+			startTime = os.clock(),
+			duration = CombatConfig.getSlashSkillMoveLockDuration(),
+			startRatio = skillCfg.TRAIL_START_RATIO,
+			endRatio = skillCfg.TRAIL_END_RATIO,
+		}
+		task.delay(skillCfg.WINDUP_FRAMES / FRAME_RATE, function()
+			if npcModel.Parent then
+				playCombatSound("SwordSwing", npcModel, -0.06)
+			end
+		end)
+	elseif action == "NpcJumpSlashStart" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
+			return
+		end
+		playCombatSound("SwordSwing", arg1, 0.06)
+	elseif action == "NpcJumpSlashLand" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
+			return
+		end
+		activeTrails[arg1] = {
+			character = arg1,
+			step = 3,
+			startTime = os.clock(),
+			duration = CombatConfig.getJumpSlashLandRecoveryDuration(),
+			startRatio = 0,
+			endRatio = 0.45,
+		}
+	elseif action == "NpcBulletFired" then
+		-- 敵 NPC のガンシールド射撃演出（実体弾・マズルフラッシュ・射撃音）
+		local npcChar = if typeof(arg1) == "Instance" and arg1:IsA("Model") then arg1 else nil
+		local muzzlePos = if typeof(arg2) == "Vector3" then arg2 else nil
+		local unitDir = if typeof(arg3) == "Vector3" and arg3.Magnitude > 1e-4 then arg3.Unit else nil
+		if muzzlePos and unitDir then
+			spawnVisualBullet(npcChar, muzzlePos, unitDir)
+			spawnMuzzleFlash(muzzlePos, unitDir)
+			if npcChar then
+				playCombatSound("GunShot", npcChar)
+			else
+				playWorldCombatSound("GunShot", muzzlePos)
+			end
+		end
 	elseif action == "NpcDodge" then
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") or not arg1.Parent then
 			return
@@ -3494,6 +4317,110 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		if oldDodgeFx then
 			oldDodgeFx:Destroy()
 		end
+	elseif action == "KnockdownInvincible" then
+		-- 吹っ飛びダウン〜立ち上がり無敵中の淡い白ハイライト表示（行動可能になる瞬間まで維持）
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") or not arg1.Parent then
+			return
+		end
+		local targetModel = arg1
+		local invDuration = if typeof(arg2) == "number" then math.max(0, arg2) else 0
+		local oldFx = targetModel:FindFirstChild("CombatKnockdownInvincibleFx")
+		if oldFx then
+			oldFx:Destroy()
+		end
+		if invDuration <= 0 then
+			return
+		end
+		local hl = Instance.new("Highlight")
+		hl.Name = "CombatKnockdownInvincibleFx"
+		hl.FillColor = Color3.fromRGB(235, 245, 255)
+		hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+		hl.FillTransparency = 0.72
+		hl.OutlineTransparency = 0.30
+		hl.DepthMode = Enum.HighlightDepthMode.Occluded
+		hl.Parent = targetModel
+		local fadeDur = math.min(6 / FRAME_RATE, invDuration * 0.25)
+		task.delay(math.max(0, invDuration - fadeDur), function()
+			if hl.Parent then
+				TweenService:Create(hl, TweenInfo.new(fadeDur, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+					FillTransparency = 1,
+					OutlineTransparency = 1,
+				}):Play()
+			end
+		end)
+		Debris:AddItem(hl, invDuration + 2 / FRAME_RATE)
+	elseif action == "SpawnGroundAoe" then
+		-- サーバーから一斉配信された地形追従 AoE 予兆（円・扇型・矩形）を表示する
+		if typeof(arg1) ~= "table" then
+			return
+		end
+		local payload = arg1 :: { [string]: any }
+		local aoeId = if typeof(payload.id) == "string" then payload.id else nil
+		local shape = payload.shape
+		local durationFrames = if typeof(payload.durationFrames) == "number" then payload.durationFrames else 60
+		local rawOpts = if typeof(payload.options) == "table" then payload.options :: { [string]: any } else {}
+		local opts: { [string]: any } = {}
+		for k, v in pairs(rawOpts) do
+			opts[k] = v
+		end
+		if aoeId then
+			local prevHandle = serverGroundAoeHandles[aoeId]
+			if prevHandle then
+				prevHandle:Cancel()
+				serverGroundAoeHandles[aoeId] = nil
+			end
+			opts.onComplete = function()
+				if serverGroundAoeHandles[aoeId] then
+					serverGroundAoeHandles[aoeId] = nil
+				end
+			end
+		end
+
+		local handle: GroundAoeTelegraph.TelegraphHandle? = nil
+		if shape == "Circle" and typeof(payload.center) == "Vector3" and typeof(payload.radius) == "number" then
+			handle = GroundAoeTelegraph.playCircle(payload.center, payload.radius, durationFrames, opts :: any)
+		elseif
+			shape == "Sector"
+			and typeof(payload.center) == "Vector3"
+			and typeof(payload.radius) == "number"
+			and typeof(payload.angleDeg) == "number"
+			and typeof(payload.fillDirection) == "string"
+		then
+			handle = GroundAoeTelegraph.playSector(
+				payload.center,
+				payload.radius,
+				durationFrames,
+				payload.angleDeg,
+				payload.fillDirection :: GroundAoeTelegraph.SectorFillDirection,
+				opts :: any
+			)
+		elseif
+			shape == "Rectangle"
+			and typeof(payload.length) == "number"
+			and typeof(payload.width) == "number"
+			and typeof(payload.angleOffsetDeg) == "number"
+		then
+			handle = GroundAoeTelegraph.playRectangle(
+				payload.length,
+				payload.width,
+				payload.angleOffsetDeg,
+				durationFrames,
+				opts :: any
+			)
+		end
+
+		if aoeId and handle then
+			serverGroundAoeHandles[aoeId] = handle
+		end
+	elseif action == "CancelGroundAoe" then
+		if typeof(arg1) ~= "string" then
+			return
+		end
+		local existing = serverGroundAoeHandles[arg1]
+		if existing then
+			serverGroundAoeHandles[arg1] = nil
+			existing:Cancel()
+		end
 	elseif action == "HitReact" or action == "AttackRecoil" or action == "JustAttackRecoil" then
 		-- 被弾 または 盾に弾かれたとき: 攻撃・前進・ガードを即座に中断して硬直＋モーション＋押し戻し
 		-- ※ ジャストガードされた場合（"JustAttackRecoil"）は 10F 振りかぶりヒットストップ＋33F 通常弾かれ（計 43F・ダッシュキャンセル不可）
@@ -3512,10 +4439,16 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		-- ひるみ中 90F 以内に追撃を喰らった場合も、ひるみを解除して新しい攻撃の硬直時間で上書きする
 		local now = os.clock()
 		localHitReactToken += 1
+		localSlashSkillToken += 1
 		local myHitReactToken = localHitReactToken
 		localStunnedUntil = now + stunDuration
 		localParryWindowUntil = 0
 		localJustGuardForceSlashUntil = 0
+		if action ~= "AttackRecoil" then
+			localSkillCancelStartAt = 0
+			localSkillCancelUntil = 0
+			queuedSlashSkill = false
+		end
 		if action == "AttackRecoil" and localSlashDodgeCancelUntil > 0 then
 			local graceSec = CombatConfig.DODGE_SETTINGS.SLASH_CANCEL_GRACE_FRAMES / FRAME_RATE
 			isLocalRecoilStunned = true
@@ -3665,6 +4598,65 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			then (now + guardStun + CombatConfig.GUARD_SETTINGS.JUST_GUARD_FORCE_SLASH_WINDOW / FRAME_RATE)
 			else 0
 		applyLocalPushback(pushDir, pushSpeed, pushDuration)
+	elseif action == "BulletFired" then
+		-- 他プレイヤーの銃弾発射演出（実体弾・マズルフラッシュ・射撃音）
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
+			return
+		end
+		local otherChar = arg1.Character
+		local muzzlePos = if typeof(arg2) == "Vector3" then arg2 else nil
+		local unitDir = if typeof(arg3) == "Vector3" and arg3.Magnitude > 1e-4 then arg3.Unit else nil
+		if muzzlePos and unitDir then
+			spawnVisualBullet(otherChar, muzzlePos, unitDir)
+			spawnMuzzleFlash(muzzlePos, unitDir)
+			if otherChar then
+				playCombatSound("GunShot", otherChar)
+			else
+				playWorldCombatSound("GunShot", muzzlePos)
+			end
+		end
+	elseif action == "BulletHitEffect" then
+		-- 全クライアント共通の着弾・ヒット・ヘッドショット・正面盾ガード・回避演出
+		local hitPos = if typeof(arg1) == "Vector3" then arg1 else nil
+		local hitNormal = if typeof(arg2) == "Vector3" then arg2 else Vector3.new(0, 1, 0)
+		local hitKind = if typeof(arg3) == "string" then arg3 else "World"
+		local targetModel = if typeof(arg4) == "Instance" and arg4:IsA("Model") then arg4 else nil
+		local damage = if typeof(arg5) == "number" then arg5 else 0
+
+		if hitPos then
+			if hitKind == "World" then
+				spawnBulletImpactSparks(hitPos, hitNormal, "World")
+				playWorldCombatSound("BulletImpact", hitPos)
+			elseif hitKind == "Headshot" then
+				spawnBulletImpactSparks(hitPos, hitNormal, "Headshot")
+				if targetModel then
+					playCombatSound("BulletHeadshot", targetModel)
+					playHitVisualEffect(targetModel, damage, "Small", "Headshot")
+				else
+					playWorldCombatSound("BulletHeadshot", hitPos)
+				end
+			elseif hitKind == "Hit" then
+				spawnBulletImpactSparks(hitPos, hitNormal, "Hit")
+				if targetModel then
+					playCombatSound("BulletHit", targetModel)
+					playHitVisualEffect(targetModel, damage, "Small", "Hit")
+				else
+					playWorldCombatSound("BulletHit", hitPos)
+				end
+			elseif hitKind == "Blocked" then
+				spawnBulletImpactSparks(hitPos, hitNormal, "Blocked")
+				if targetModel then
+					playCombatSound("GuardBlock", targetModel)
+					playHitVisualEffect(targetModel, damage, "Small", "Blocked")
+				else
+					playWorldCombatSound("GuardBlock", hitPos)
+				end
+			elseif hitKind == "Dodged" then
+				if targetModel then
+					playHitVisualEffect(targetModel, 0, "Small", "Dodged")
+				end
+			end
+		end
 	elseif action == "HitEffect" then
 		if typeof(arg1) == "Instance" and arg1:IsA("Model") then
 			local damage = if typeof(arg2) == "number" then arg2 else 0
@@ -3692,6 +4684,11 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 					end
 				elseif attackKind == "Kick" then
 					playCombatSound("KickHit", arg1)
+					if reactionKey == "FaceCrumple" then
+						playKickHeartEffect(arg1)
+					end
+				elseif attackKind == "SlashSkill" then
+					playCombatSound("SwordHit", arg1, -0.04)
 					if reactionKey == "FaceCrumple" then
 						playKickHeartEffect(arg1)
 					end
@@ -3772,7 +4769,12 @@ RunService.Stepped:Connect(function(_, dt: number)
 			syncGunShieldStanceAnimation(true)
 		end
 	end
+	syncLocalRangedModeState()
 	syncLocalSniperAimState()
+	-- 射撃／狙撃モード中の左クリック長押しによるフルオート連射
+	if isLeftMouseDown and isGunShieldCameraMode() then
+		tryFireLocalShot(now)
+	end
 	-- ひるみ硬直（90F）解除後：何も入力がなければそのまま倒れ、移動・ガード・攻撃・ドッジ入力があれば即キャンセル
 	if localStunnedUntil == 0 and localBundle then
 		local flinchTrack = localBundle.hitReactTracks.FaceCrumple
@@ -3853,6 +4855,22 @@ RunService.Stepped:Connect(function(_, dt: number)
 			elseif confirmedTarget then
 				executeLocalBreakShot(confirmedTarget, now)
 			end
+		end
+	end
+
+	if queuedSlashSkill then
+		if
+			not isMeleeCameraMode()
+			or localSkillCancelUntil <= 0
+			or now > localSkillCancelUntil
+			or not isSlashSkillReady(now)
+			or now < localStunnedUntil
+			or now < localGuardStunnedUntil
+		then
+			queuedSlashSkill = false
+		elseif now >= localSkillCancelStartAt then
+			queuedSlashSkill = false
+			executeLocalSlashSkill(now)
 		end
 	end
 
@@ -4023,5 +5041,8 @@ RunService.Stepped:Connect(function(_, dt: number)
 	end
 end)
 
--- カメラ更新直後・描画直前にカメラ上下角（Pitch）へ連動した上半身ののけぞり・下向きを 1フレーム遅延なく更新する
-RunService:BindToRenderStep("GunShieldAimPitch", Enum.RenderPriority.Camera.Value + 5, updateAllGunShieldAimPitches)
+-- カメラ更新直後・描画直前にカメラ上下角（Pitch）へ連動した上半身ののけぞり・下向き、および視覚用実体弾の飛翔を 1フレーム遅延なく更新する
+RunService:BindToRenderStep("GunShieldAimPitch", Enum.RenderPriority.Camera.Value + 5, function(dt: number)
+	updateAllGunShieldAimPitches(dt)
+	updateVisualBullets(dt)
+end)

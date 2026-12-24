@@ -37,6 +37,7 @@ local LocalPlayer = Players.LocalPlayer
 
 -- 定数
 local CONFIG = CameraConfig
+local FRAME_RATE = 60
 
 -- 型定義
 export type CameraMode = "melee" | "range" | "sniper"
@@ -52,6 +53,11 @@ local State = {
 	Yaw = 0, -- 水平回転角（ラジアン）
 	Pitch = math.rad(-10), -- 垂直回転角（ラジアン）
 
+	-- 射撃反動の短いキック補間用（自動復帰は行わず、マウス操作による引き下げと自然合成する）
+	PendingRecoilPitch = 0,
+	PendingRecoilYaw = 0,
+	RecoilRemainingTime = 0,
+
 	-- Meleeカメラ遅延追従用の現在注視点
 	MeleeFocusPosition = nil :: Vector3?,
 	LastRawFocusPosition = nil :: Vector3?,
@@ -64,11 +70,13 @@ local CameraControllerAPI: {
 	State: typeof(State),
 	SetMode: ((modeName: CameraMode?, syncFromCharacter: boolean?) -> ())?,
 	SetCrosshairVisible: ((visible: boolean) -> ())?,
+	AddRecoil: ((pitchDeltaRad: number, yawDeltaRad: number) -> ())?,
 } = {
 	Config = CONFIG,
 	State = State,
 	SetMode = nil,
 	SetCrosshairVisible = nil,
+	AddRecoil = nil,
 }
 
 LocalPlayer:SetAttribute("CameraMode", "melee")
@@ -158,6 +166,16 @@ local function syncAnglesFromCurrentCamera()
 
 	State.Yaw = y
 	State.Pitch = math.clamp(pitch, CONFIG.MinPitch, CONFIG.MaxPitch)
+end
+
+-- 射撃反動を加算する（上方向 Pitch ＋ 左右方向 Yaw。自動復帰は行わずリコイルコントロールが必要）
+local function addRecoil(pitchDeltaRad: number, yawDeltaRad: number)
+	local kickFrames = if CONFIG.Recoil and typeof(CONFIG.Recoil.KickFrames) == "number"
+		then math.max(1, math.floor(CONFIG.Recoil.KickFrames + 0.5))
+		else 3
+	State.PendingRecoilPitch += pitchDeltaRad
+	State.PendingRecoilYaw += yawDeltaRad
+	State.RecoilRemainingTime = kickFrames / FRAME_RATE
 end
 
 -- モード切り替え関数
@@ -368,6 +386,18 @@ local function updateCamera(dt: number)
 	State.CurrentFov = State.CurrentFov + (targetConfig.FieldOfView - State.CurrentFov) * lerpFactor
 	camera.FieldOfView = State.CurrentFov
 
+	-- 2.5. 射撃反動の短いキック加算（自動復帰なし、途中でマウス操作による引き下げと自然合成される）
+	if State.RecoilRemainingTime > 0 then
+		local stepRatio = math.clamp(dt / State.RecoilRemainingTime, 0, 1)
+		local applyPitch = State.PendingRecoilPitch * stepRatio
+		local applyYaw = State.PendingRecoilYaw * stepRatio
+		State.PendingRecoilPitch -= applyPitch
+		State.PendingRecoilYaw -= applyYaw
+		State.RecoilRemainingTime = math.max(0, State.RecoilRemainingTime - dt)
+		State.Pitch = math.clamp(State.Pitch + applyPitch, CONFIG.MinPitch, CONFIG.MaxPitch)
+		State.Yaw += applyYaw
+	end
+
 	-- 3. キャラクター（HumanoidRootPart）の向きをカメラの水平角に合わせる
 	-- (スプリント中は CombatClient が進行方向へ向けるため上書きをスキップ)
 	local isSprinting = LocalPlayer:GetAttribute("IsSprinting") == true
@@ -571,6 +601,7 @@ end)
 --------------------------------------------------------------------------------
 CameraControllerAPI.SetMode = setCameraMode
 CameraControllerAPI.SetCrosshairVisible = setCrosshairVisible
+CameraControllerAPI.AddRecoil = addRecoil
 
 _G.CameraController = CameraControllerAPI
 shared.CameraController = CameraControllerAPI
