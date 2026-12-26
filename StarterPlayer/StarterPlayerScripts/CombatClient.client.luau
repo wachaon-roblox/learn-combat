@@ -1727,7 +1727,7 @@ task.spawn(function()
 	end
 end)
 
--- 3D空間（対象キャラクター位置）またはSoundService上で戦闘効果音を再生する
+-- 3D空間（他キャラ位置）またはSoundService上（自キャラは肩越しカメラの左右偏り防止のため2D均等再生）で戦闘効果音を再生する
 local function playCombatSound(soundKey: string, targetModel: Model?, pitchOffset: number?)
 	local sfxCfg = CombatConfig.SOUND_SETTINGS[soundKey]
 	if not sfxCfg or sfxCfg.SOUND_ID == "" or sfxCfg.VOLUME <= 0 then
@@ -1735,7 +1735,8 @@ local function playCombatSound(soundKey: string, targetModel: Model?, pitchOffse
 	end
 
 	local parentInst: Instance = SoundService
-	if targetModel and targetModel.Parent then
+	local isLocalChar = (targetModel ~= nil and targetModel == localPlayer.Character)
+	if not isLocalChar and targetModel and targetModel.Parent then
 		local anchor = targetModel:FindFirstChild("HumanoidRootPart")
 			or targetModel:FindFirstChild("Torso")
 			or targetModel.PrimaryPart
@@ -1758,9 +1759,6 @@ local function playCombatSound(soundKey: string, targetModel: Model?, pitchOffse
 		sound.TimePosition = startTime
 	end
 	sound:Play()
-	if startTime > 0 then
-		sound.TimePosition = startTime
-	end
 
 	sound.Ended:Connect(function()
 		if sound.Parent then
@@ -1770,12 +1768,12 @@ local function playCombatSound(soundKey: string, targetModel: Model?, pitchOffse
 	Debris:AddItem(sound, 4)
 end
 
--- 剣撃の当たり判定発生（ACTIVE_START）に風切り音のピーク（再生開始＋6F）が一致するようタイミングを合わせて再生する
+-- 剣撃の当たり判定発生（ACTIVE_START）に風切り音のピーク（再生開始＋8F）が一致するようタイミングを合わせて再生する
 local function scheduleSwordSwingSound(character: Model, hitKey: string, pitchOffset: number?, speedScale: number?)
 	local hitCfg = CombatConfig.getHitboxConfig(hitKey)
 	local scale = if speedScale and speedScale > 0 then speedScale else 1
 	local activeStartFrames = hitCfg.ACTIVE_START / scale
-	local delaySec = math.max(0, activeStartFrames - 6) / FRAME_RATE
+	local delaySec = math.max(0, activeStartFrames - 8) / FRAME_RATE
 
 	if delaySec <= 0 then
 		playCombatSound("SwordSwing", character, pitchOffset)

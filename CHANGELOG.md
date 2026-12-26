@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-26
+
+### Changed
+
+- **`Slash1_DownLeft`・`Slash2_HorizontalRight`・`突き` のモーション更新と攻撃発生 `10F` 統一**
+  - 更新された 3 モーションをエクスポート・パブリッシュ（`Slash1_DownLeft`: `rbxassetid://123182158061597`、`Slash2_HorizontalRight`: `rbxassetid://116241811465350`、`突き`: `rbxassetid://88307614225646`）し、`ATTACK_HITBOXES` の発生フレーム（`ACTIVE_START`）を 3 技とも `10F` に変更（`ACTIVE_END` は従来の `18F` / `18F` / `20F` を維持）（`CombatConfig.luau`, `animations/Slash1_DownLeft.rbxm`, `animations/Slash2_HorizontalRight.rbxm`, `animations/突き.rbxm`）
+  - 3 技のトレイル開始比率（`TRAIL_START_RATIO`: `0.33` / `0.34` / `0.23`）を `10F` 発生に合わせて調整し、`Slash2.HIT.STUN` を `31F → 27F` に調整して 2→3 撃目のガード／JG 猶予およびカウンター時連続ヒット関係を維持（`CombatConfig.luau`）
+
+### Fixed
+
+- **戦闘効果音のブツ切りクリックノイズ・タイミングズレ・左右音量偏りを修正**
+  - `SwordSwing`（`START_TIME: 0.30 → 0`）および `SwordHit`（`START_TIME: 0.02 → 0`）の途中再生カットを解除し、`:Play()` 直後の二重 `TimePosition` 代入を削除して再生開始時のポップ／クリック雑音と頭欠けを解消（`CombatConfig.luau`, `CombatClient.client.luau`）
+  - `scheduleSwordSwingSound` の先行リードを `6F → 8F` に調整して自然な風切り立ち上がりのピークを `ACTIVE_START` と一致させ、ローカルプレイヤー自身の攻撃音は `SoundService`（2D 均等再生）とすることで肩越しカメラによる左耳偏りを解消（`CombatClient.client.luau`）
+
 ## [0.11.0] - 2026-12-26
 
 ### Added

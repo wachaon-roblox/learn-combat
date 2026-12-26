@@ -452,21 +452,21 @@ local CombatConfig = {
 	-- 戦闘効果音（SFX）設定テーブル（SoundId・音量・再生速度をここで調整できます）
 	-- ========================================
 	SOUND_SETTINGS = {
-		-- 剣を振ったときの風切り音（先頭 0.30秒の遅い立ち上がりをカットし、再生開始から約 6F でピーク到達）
+		-- 剣を振ったときの風切り音（先頭から自然に再生し、再生開始から約 8F でピーク到達）
 		SwordSwing = {
 			SOUND_ID = "rbxassetid://125914564702009",
 			VOLUME = 0.50,
 			PLAYBACK_SPEED = 1.25,
 			PITCH_VARIATION = 0.06,
-			START_TIME = 0.30,
+			START_TIME = 0,
 		},
-		-- 剣で切りつけてヒットしたときの音（先頭 0.02秒の無音をカットして即発音）
+		-- 剣で切りつけてヒットしたときの音（アタック頭を削らないよう先頭から再生）
 		SwordHit = {
 			SOUND_ID = "rbxassetid://138293953015099",
 			VOLUME = 0.85,
 			PLAYBACK_SPEED = 1.0,
 			PITCH_VARIATION = 0.05,
-			START_TIME = 0.02,
+			START_TIME = 0,
 		},
 		-- カウンターヒット時の痛烈な重打撃音（先頭 0.04秒の無音をカットして即発音）
 		CounterHit = {
@@ -643,7 +643,7 @@ local CombatConfig = {
 			REACTION = "Small",
 			HITBOX_SIZE = Vector3.new(4.8, 4.5, 5.2),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2),
-			ACTIVE_START = 7,
+			ACTIVE_START = 10,
 			ACTIVE_END = 18,
 			GUARD_BREAK = false,
 			HIT = {
@@ -664,12 +664,12 @@ local CombatConfig = {
 			REACTION = "Medium",
 			HITBOX_SIZE = Vector3.new(5.6, 4.0, 5.2),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2),
-			ACTIVE_START = 6,
+			ACTIVE_START = 10,
 			ACTIVE_END = 18,
 			GUARD_BREAK = false,
 			HIT = {
 				REACTION = "Medium",
-				STUN = 31,
+				STUN = 27,
 				COUNTER_STUN = 41,
 				KNOCKBACK = { DISTANCE = 3.7, HEIGHT = 0, DURATION = 11, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
 			},
@@ -778,7 +778,7 @@ local CombatConfig = {
 			REACTION = "Medium",
 			HITBOX_SIZE = Vector3.new(4.2, 4.2, 6.2),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.6),
-			ACTIVE_START = 8,
+			ACTIVE_START = 10,
 			ACTIVE_END = 20,
 			GUARD_BREAK = false,
 			HIT = {
@@ -1541,11 +1541,11 @@ local CombatConfig = {
 		Forward = {
 			NAME = "突き",
 			HIT_KEY = "DashThrust",
-			ANIMATION_ID = "rbxassetid://101722036737899",
+			ANIMATION_ID = "rbxassetid://88307614225646",
 			DURATION = 44, -- [F]
 			COOLDOWN = 12, -- [F]
 			FADE_TIME = 4, -- [F]
-			TRAIL_START_RATIO = 0.16,
+			TRAIL_START_RATIO = 0.23,
 			TRAIL_END_RATIO = 0.50,
 			LUNGE_DISTANCE = 6.0,
 			LUNGE_SPEED = 20.0,
@@ -1780,10 +1780,10 @@ local CombatConfig = {
 		[1] = {
 			NAME = "Slash1_DownLeft",
 			HIT_KEY = "Slash1",
-			ANIMATION_ID = "rbxassetid://101202697548986",
+			ANIMATION_ID = "rbxassetid://123182158061597",
 			DURATION = 30, -- [F]
 			CANCEL_TIME = 21, -- [F]
-			TRAIL_START_RATIO = 0.24,
+			TRAIL_START_RATIO = 0.33,
 			TRAIL_END_RATIO = 0.62,
 			LUNGE_DISTANCE = 4.0,
 			LUNGE_SPEED = 18.0,
@@ -1794,10 +1794,10 @@ local CombatConfig = {
 		[2] = {
 			NAME = "Slash2_HorizontalRight",
 			HIT_KEY = "Slash2",
-			ANIMATION_ID = "rbxassetid://94207046690937",
+			ANIMATION_ID = "rbxassetid://116241811465350",
 			DURATION = 29, -- [F]
 			CANCEL_TIME = 20, -- [F]
-			TRAIL_START_RATIO = 0.22,
+			TRAIL_START_RATIO = 0.34,
 			TRAIL_END_RATIO = 0.66,
 			LUNGE_DISTANCE = 4.5,
 			LUNGE_SPEED = 20.0,
