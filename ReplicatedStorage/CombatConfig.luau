@@ -8,9 +8,67 @@ export type SoundEffectConfig = {
 	VOLUME: number,
 	PLAYBACK_SPEED: number,
 	PITCH_VARIATION: number,
+	START_TIME: number?,
 }
 
 export type HitReactionKey = "Small" | "Medium" | "Large" | "FaceCrumple" | "Stagger" | "Blowback" | "BlowbackProne"
+
+export type PushDirectionMode = "AttackerForward" | "FromOrigin" | "LateralAngle"
+export type SlamOrientation = "Supine" | "Prone" | "Auto"
+
+export type KnockbackConfig = {
+	DISTANCE: number?,
+	HEIGHT: number?,
+	DURATION: number?,
+	DIRECTION_MODE: PushDirectionMode?,
+	ANGLE_DEG: number?,
+}
+
+export type ResolvedKnockbackConfig = {
+	DISTANCE: number,
+	HEIGHT: number,
+	DURATION: number,
+	DIRECTION_MODE: PushDirectionMode,
+	ANGLE_DEG: number,
+}
+
+export type MoveHitConfig = {
+	REACTION: HitReactionKey?,
+	STUN: number?,
+	COUNTER_STUN: number?,
+	BLOWBACK: boolean?,
+	SLAM: SlamOrientation?,
+	HEAD_TOWARD_ATTACKER: boolean?,
+	GETUP_INVINCIBLE_START: number?,
+	KNOCKBACK: KnockbackConfig?,
+}
+
+export type ResolvedMoveHitConfig = {
+	REACTION: HitReactionKey,
+	STUN: number,
+	COUNTER_STUN: number,
+	BLOWBACK: boolean,
+	SLAM: SlamOrientation?,
+	HEAD_TOWARD_ATTACKER: boolean,
+	GETUP_INVINCIBLE_START: number?,
+	KNOCKBACK: ResolvedKnockbackConfig,
+}
+
+export type MoveGuardConfig = {
+	DEFENDER_STUN: number?,
+	ATTACKER_RECOIL_STUN: number?,
+	NO_RECOIL: boolean?,
+	GUARD_BACK: KnockbackConfig?,
+	ATTACKER_PUSHBACK: KnockbackConfig?,
+}
+
+export type ResolvedMoveGuardConfig = {
+	DEFENDER_STUN: number,
+	ATTACKER_RECOIL_STUN: number,
+	NO_RECOIL: boolean,
+	GUARD_BACK: ResolvedKnockbackConfig,
+	ATTACKER_PUSHBACK: ResolvedKnockbackConfig,
+}
 
 export type HitReactionConfig = {
 	NAME: string,
@@ -20,10 +78,12 @@ export type HitReactionConfig = {
 	COUNTER_STUN_DURATION: number,
 	KNOCKBACK_SPEED: number,
 	KNOCKBACK_DURATION: number,
+	GETUP_INVINCIBLE_START: number?,
 }
 
 export type AttackHitboxConfig = {
 	DAMAGE: number,
+	STAMINA_GAIN: number?,
 	REACTION: HitReactionKey,
 	HITBOX_SIZE: Vector3,
 	HITBOX_OFFSET: CFrame,
@@ -32,6 +92,18 @@ export type AttackHitboxConfig = {
 	GUARD_BREAK: boolean,
 	UNBLOCKABLE: boolean?,
 	PIERCE_INVINCIBILITY: boolean?,
+	ALLOW_KNOCKDOWN_HIT: boolean?,
+	HIT: MoveHitConfig?,
+	COUNTER_HIT: MoveHitConfig?,
+	GUARD: MoveGuardConfig?,
+	-- 旧フィールド（互換用・新規調整は HIT / GUARD テーブルを使用してください）
+	GUARD_PUSHBACK_MULTIPLIER: number?,
+	GUARD_PUSHBACK_SPEED_OVERRIDE: number?,
+	GUARD_PUSHBACK_DURATION_OVERRIDE: number?,
+	KNOCKBACK_SPEED_MULTIPLIER: number?,
+	LATERAL_PUSH_WEIGHT: number?,
+	FORWARD_PUSH_WEIGHT: number?,
+	NO_RECOIL_ON_NORMAL_GUARD: boolean?,
 }
 
 export type ComboAttackConfig = {
@@ -88,6 +160,18 @@ export type MovementAnimationSettings = {
 	JUMP_FADE_TIME: number,
 	MOVE_THRESHOLD: number,
 	ANIMATION_IDS: { [string]: string },
+}
+
+export type JumpBoostSettings = {
+	ENABLED: boolean,
+	SPRINT_HORIZONTAL_SPEED: number,
+	DODGE_HORIZONTAL_SPEED: number,
+	HEIGHT_MULTIPLIER: number,
+	AIR_STEER_RATE: number,
+	AIR_BRAKE_RATE: number,
+	MIN_BRAKE_SPEED: number,
+	MIN_AIR_CHECK_FRAMES: number,
+	MAX_DURATION_FRAMES: number,
 }
 
 export type KickHeartEffectConfig = {
@@ -164,6 +248,8 @@ export type DashAttackConfig = {
 	LUNGE_START_DELAY: number,
 	LUNGE_EASING_STYLE: Enum.EasingStyle,
 	LUNGE_EASING_DIRECTION: Enum.EasingDirection,
+	DODGE_RETURN_BONUS_DISTANCE: number?,
+	SUPER_ARMOR_DAMAGE_MULTIPLIER: number?,
 }
 
 export type BackFollowupAttackConfig = {
@@ -220,6 +306,7 @@ export type SlashSkillConfig = {
 	LUNGE_START_DELAY: number,
 	LUNGE_EASING_STYLE: Enum.EasingStyle,
 	LUNGE_EASING_DIRECTION: Enum.EasingDirection,
+	SUPER_ARMOR_DAMAGE_MULTIPLIER: number,
 	GUARD_RECOIL_STUN: number,
 	GUARD_RECOIL_PUSHBACK_SPEED: number,
 	GUARD_RECOIL_PUSHBACK_DURATION: number,
@@ -227,6 +314,66 @@ export type SlashSkillConfig = {
 	SKILL_CANCEL_GUARD_WINDOW: number,
 	SKILL_CANCEL_MEDIUM_HIT_DELAY: number,
 	SKILL_CANCEL_LARGE_HIT_DELAY: number,
+}
+
+export type TackleSkillConfig = {
+	NAME: string,
+	HIT_KEY: string,
+	ANIMATION_ID: string,
+	RUN_DISTANCE: number,
+	RUN_SPEED: number,
+	RUN_DURATION: number,
+	POST_WALK_FRAMES: number,
+	POST_WALK_SPEED: number,
+	MULTI_HIT_INTERVAL: number,
+	COOLDOWN: number,
+	FINISH_COOLDOWN: number,
+	FADE_TIME: number,
+	PLAYBACK_SPEED: number,
+	TURN_RESPONSIVENESS: number,
+	SUPER_ARMOR_DAMAGE_MULTIPLIER: number,
+}
+
+export type DropKickConfig = {
+	NAME: string,
+	HIT_KEY: string,
+	ANIMATION_ID: string,
+	DURATION: number,
+	SUPER_ARMOR_END_FRAME: number,
+	SUPER_ARMOR_DAMAGE_MULTIPLIER: number,
+	COOLDOWN: number,
+	FADE_TIME: number,
+	LUNGE_DISTANCE: number,
+	LUNGE_SPEED: number,
+	LUNGE_START_DELAY: number,
+	LUNGE_EASING_STYLE: Enum.EasingStyle,
+	LUNGE_EASING_DIRECTION: Enum.EasingDirection,
+}
+
+export type BodySlamSkillConfig = {
+	NAME: string,
+	GRAB_HIT_KEY: string,
+	IMPACT_HIT_KEY: string,
+	SHOCKWAVE_HIT_KEY: string,
+	GRAB_ANIMATION_ID: string,
+	THROW_ANIMATION_ID: string,
+	VICTIM_ANIMATION_ID: string,
+	GRAB_TOTAL_DURATION: number,
+	THROW_DURATION: number,
+	IMPACT_FRAME: number,
+	VICTIM_TOTAL_DURATION: number,
+	VICTIM_DOWN_DURATION: number,
+	GRAB_FRONT_OFFSET: number,
+	GRAB_MIN_WALL_OFFSET: number,
+	JUMP_START_FRAME: number,
+	JUMP_FORWARD_DISTANCE: number,
+	JUMP_PEAK_HEIGHT: number,
+	SHOCKWAVE_RADIUS: number,
+	SUPER_ARMOR_DAMAGE_MULTIPLIER: number,
+	COOLDOWN: number,
+	FINISH_COOLDOWN: number,
+	FADE_TIME: number,
+	SHOCKWAVE_RING_DURATION: number,
 }
 
 export type GunShieldStanceConfig = {
@@ -271,6 +418,7 @@ export type RangedCombatConfig = {
 	AMMO_REGEN_INTERVAL: number,
 	MIN_DAMAGE: number,
 	MAX_DAMAGE: number,
+	HIT_STAMINA_GAIN: number,
 	HEADSHOT_MULTIPLIER: number,
 	FALLOFF_START_DISTANCE: number,
 	MAX_RANGE: number,
@@ -304,19 +452,29 @@ local CombatConfig = {
 	-- 戦闘効果音（SFX）設定テーブル（SoundId・音量・再生速度をここで調整できます）
 	-- ========================================
 	SOUND_SETTINGS = {
-		-- 剣を振ったときの風切り音
+		-- 剣を振ったときの風切り音（先頭 0.30秒の遅い立ち上がりをカットし、再生開始から約 6F でピーク到達）
 		SwordSwing = {
 			SOUND_ID = "rbxassetid://125914564702009",
-			VOLUME = 0.45,
-			PLAYBACK_SPEED = 1.15,
+			VOLUME = 0.50,
+			PLAYBACK_SPEED = 1.25,
 			PITCH_VARIATION = 0.06,
+			START_TIME = 0.30,
 		},
-		-- 剣で切りつけてヒットしたときの音
+		-- 剣で切りつけてヒットしたときの音（先頭 0.02秒の無音をカットして即発音）
 		SwordHit = {
 			SOUND_ID = "rbxassetid://138293953015099",
 			VOLUME = 0.85,
 			PLAYBACK_SPEED = 1.0,
 			PITCH_VARIATION = 0.05,
+			START_TIME = 0.02,
+		},
+		-- カウンターヒット時の痛烈な重打撃音（先頭 0.04秒の無音をカットして即発音）
+		CounterHit = {
+			SOUND_ID = "rbxassetid://132574266219131",
+			VOLUME = 1.05,
+			PLAYBACK_SPEED = 0.92,
+			PITCH_VARIATION = 0.04,
+			START_TIME = 0.04,
 		},
 		-- 蹴り（前蹴り・回転蹴り・飛び回し蹴り）が当たったときの音
 		KickHit = {
@@ -363,9 +521,15 @@ local CombatConfig = {
 	} :: { [string]: SoundEffectConfig },
 
 	-- ========================================
-	-- 全キャラクター共通の最大HP設定
+	-- 全キャラクター共通の最大HP・敵撃破時HP回復・スキルゲージ色（SkillBar＆敵Torso色共有）
 	-- ========================================
 	DEFAULT_MAX_HEALTH = 200,
+	ENEMY_KILL_HEAL_AMOUNT = 40, -- 戦闘 NPC「敵」を倒した際にプレイヤーが回復する HP 量
+	SKILL_GAUGE_COLORS = {
+		Tackle = Color3.fromRGB(255, 196, 95), -- タックル（Rキー）ゲージ色
+		SlashSkill = Color3.fromRGB(115, 230, 255), -- スラッシュ（Eキー）ゲージ色
+		BodySlam = Color3.fromRGB(255, 130, 95), -- ボディスラム（Gキー）ゲージ色
+	} :: { [string]: Color3 },
 
 	-- ========================================
 	-- 蹴りヒット時（ハートブレイク状態）の心臓ハートエフェクト設定（白枠・赤中身、Torso追従）
@@ -425,153 +589,456 @@ local CombatConfig = {
 	},
 
 	-- ========================================
-	-- ダメージ・当たり判定設定テーブル（ここを変更して調整できます）
+	-- 吹っ飛び・浮かし・叩きつけ・ガードのデフォルト値テーブル（技側 ATTACK_HITBOXES[hitKey].HIT / GUARD で上書き可能）
+	-- ========================================
+	BLOWBACK_DEFAULTS = {
+		DISTANCE = 12.0, -- 吹っ飛びのデフォルト水平距離 [studs]
+		HEIGHT = 2.0, -- 吹っ飛びのデフォルト放物線頂点高さ [studs]（今回から通常吹っ飛びも 2 studs 浮く）
+		DURATION = 24, -- 放物線滞空フレーム [F]
+		DIRECTION_MODE = "FromOrigin" :: PushDirectionMode,
+		ANGLE_DEG = 0,
+		GETUP_INVINCIBLE_START = 53, -- 起き上がりモーション（PushUp_Start）開始フレーム [F]（これ以前 0F〜53F は追撃可能）
+	},
+
+	SLAM_DEFAULTS = {
+		DISTANCE = 0, -- 叩きつけのデフォルト水平跳ね返り距離 [studs]（0 = その場ダウン）
+		HEIGHT = 0, -- 叩きつけのデフォルト跳ね返り高さ [studs]（>0 なら地面に叩きつけ後にバウンドして浮く）
+		DURATION = 18, -- 跳ね返りバウンド時の滞空フレーム [F]
+		DIRECTION_MODE = "FromOrigin" :: PushDirectionMode,
+		ANGLE_DEG = 0,
+		DOWN_SPEED = 75, -- 空中被弾時に地面へ叩きつける落下速度 [studs/sec]
+		MAX_FALL_FRAMES = 18, -- 空中叩きつけ落下の最大待機フレーム [F]
+	},
+
+	GUARD_DEFAULTS = {
+		DEFENDER_STUN = 25, -- ガードした側のデフォルト硬直 [F]（JG 時はこれに JUST_GUARD_DEFENDER_EXTRA_STUN を加算）
+		ATTACKER_RECOIL_STUN = 48, -- ガードされた攻撃側のデフォルト弾かれ硬直 [F]（JG 時はこれにヒットストップ＋追加硬直を加算）
+		NO_RECOIL = false,
+		GUARD_BACK = {
+			DISTANCE = 0.83, -- ガード側のデフォルト後退距離 [studs]（10 studs/sec × 5F 相当）
+			HEIGHT = 0,
+			DURATION = 5, -- ガードバック時間 [F]
+			DIRECTION_MODE = "FromOrigin" :: PushDirectionMode,
+			ANGLE_DEG = 0,
+		},
+		ATTACKER_PUSHBACK = {
+			DISTANCE = 0.80, -- 弾かれた攻撃側のデフォルト反動距離 [studs]（8 studs/sec × 6F 相当）
+			HEIGHT = 0,
+			DURATION = 6, -- 反動継続時間 [F]
+			DIRECTION_MODE = "FromOrigin" :: PushDirectionMode,
+			ANGLE_DEG = 0,
+		},
+	},
+
+	-- ========================================
+	-- ダメージ・当たり判定・ヒット/ガード/吹っ飛び設定テーブル（技ごとにここで一元調整できます）
 	-- ========================================
 	SHOW_HITBOX_DEBUG = false, -- true にすると攻撃の当たり判定ボックスを赤い半透明で可視化します
 
 	ATTACK_HITBOXES = {
 		-- 1撃目（右上→左下振り下ろし）
 		Slash1 = {
-			DAMAGE = 10, -- 与えるダメージ
-			REACTION = "Small", -- やられモーション: "Small" / "Medium" / "Large" / "FaceCrumple" / "Stagger" / "Blowback"
-			HITBOX_SIZE = Vector3.new(4.8, 4.5, 5.2), -- 当たり判定ボックスの大きさ [studs]
-			HITBOX_OFFSET = CFrame.new(0, 0, -3.2), -- キャラ正面基準のオフセット
-			ACTIVE_START = 7, -- 当たり判定の開始フレーム [F]
-			ACTIVE_END = 18, -- 当たり判定の終了フレーム [F]
-			GUARD_BREAK = false, -- 盾ガードで防げる剣撃
+			DAMAGE = 10,
+			STAMINA_GAIN = 5,
+			REACTION = "Small",
+			HITBOX_SIZE = Vector3.new(4.8, 4.5, 5.2),
+			HITBOX_OFFSET = CFrame.new(0, 0, -3.2),
+			ACTIVE_START = 7,
+			ACTIVE_END = 18,
+			GUARD_BREAK = false,
+			HIT = {
+				REACTION = "Small",
+				STUN = 24,
+				COUNTER_STUN = 35,
+				KNOCKBACK = { DISTANCE = 3.3, HEIGHT = 0, DURATION = 10, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 48,
+			},
 		},
 		-- 2撃目（左→右水平斬り）
 		Slash2 = {
 			DAMAGE = 20,
+			STAMINA_GAIN = 10,
 			REACTION = "Medium",
 			HITBOX_SIZE = Vector3.new(5.6, 4.0, 5.2),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2),
-			ACTIVE_START = 6, -- 当たり判定の開始フレーム [F]
-			ACTIVE_END = 18, -- 当たり判定の終了フレーム [F]
+			ACTIVE_START = 6,
+			ACTIVE_END = 18,
 			GUARD_BREAK = false,
+			HIT = {
+				REACTION = "Medium",
+				STUN = 31,
+				COUNTER_STUN = 41,
+				KNOCKBACK = { DISTANCE = 3.7, HEIGHT = 0, DURATION = 11, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 48,
+			},
 		},
 		-- 3撃目（回転水平斬り）
 		Slash3 = {
 			DAMAGE = 50,
+			STAMINA_GAIN = 25,
 			REACTION = "Large",
 			HITBOX_SIZE = Vector3.new(5.8, 5.0, 5.8),
 			HITBOX_OFFSET = CFrame.new(0, 0.2, -3.5),
-			ACTIVE_START = 20, -- 当たり判定の開始フレーム [F]（水平一閃の正面到達）
-			ACTIVE_END = 27, -- 当たり判定の終了フレーム [F]（右振り抜き終了）
+			ACTIVE_START = 20,
+			ACTIVE_END = 27,
 			GUARD_BREAK = false,
+			HIT = {
+				REACTION = "Large",
+				STUN = 35,
+				COUNTER_STUN = 49,
+				KNOCKBACK = { DISTANCE = 4.4, HEIGHT = 0, DURATION = 12, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 48,
+			},
 		},
 		-- 前蹴り（右クリック押下中 + 左クリック）
 		Kick = {
 			DAMAGE = 10,
-			REACTION = "FaceCrumple", -- 蹴りヒット時は「ひるみ」
-			HITBOX_SIZE = Vector3.new(3.8, 4.2, 4.6),
-			HITBOX_OFFSET = CFrame.new(0, -0.2, -2.8),
-			ACTIVE_START = 25, -- 当たり判定の開始フレーム [F]
-			ACTIVE_END = 37, -- 当たり判定の終了フレーム [F]（持続 12F）
-			GUARD_BREAK = true, -- 前蹴りは盾ガードを崩す
+			STAMINA_GAIN = 5,
+			REACTION = "FaceCrumple",
+			HITBOX_SIZE = Vector3.new(3.8, 4.2, 5.2), -- 奥行 5.2 studs（手前 0.5 〜 先端 5.7 studs）
+			HITBOX_OFFSET = CFrame.new(0, -0.2, -3.1),
+			ACTIVE_START = 25,
+			ACTIVE_END = 37,
+			GUARD_BREAK = true,
+			HIT = {
+				REACTION = "FaceCrumple",
+				STUN = 90,
+				COUNTER_STUN = 90,
+				KNOCKBACK = { DISTANCE = 0.7, HEIGHT = 0, DURATION = 7, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
 		},
-		-- コンボ2発目派生：回転蹴り（1撃目後、右クリック押下中 + 左クリックで派生・2連撃で終了）
+		-- コンボ2発目派生：回転蹴り
 		MmaKick = {
 			DAMAGE = 10,
-			REACTION = "FaceCrumple", -- 蹴りヒット時は「ひるみ」
+			STAMINA_GAIN = 5,
+			REACTION = "FaceCrumple",
 			HITBOX_SIZE = Vector3.new(5.2, 4.6, 5.6),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2),
-			ACTIVE_START = 17, -- 元アニメ基準の開始フレーム [F]（1.5x再生時 約 11F）
-			ACTIVE_END = 43, -- 元アニメ基準の終了フレーム [F]（1.5x再生時 約 29F）
-			GUARD_BREAK = true, -- 蹴り派生のため盾ガードを崩す
+			ACTIVE_START = 17,
+			ACTIVE_END = 43,
+			GUARD_BREAK = true,
+			HIT = {
+				REACTION = "FaceCrumple",
+				STUN = 90,
+				COUNTER_STUN = 90,
+				KNOCKBACK = { DISTANCE = 0.7, HEIGHT = 0, DURATION = 7, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
 		},
-		-- コンボ3発目派生：飛び回し蹴り（剣2連撃後、右クリック押下中 + 左クリックで派生・3連撃で終了）
+		-- コンボ3発目派生：飛び回し蹴り
 		SpinKick = {
 			DAMAGE = 10,
-			REACTION = "FaceCrumple", -- 他の蹴りと同じくヒット時は「ひるみ」
+			STAMINA_GAIN = 5,
+			REACTION = "FaceCrumple",
 			HITBOX_SIZE = Vector3.new(5.6, 5.0, 5.8),
 			HITBOX_OFFSET = CFrame.new(0, 0.2, -3.4),
-			ACTIVE_START = 78, -- 元アニメ基準の開始フレーム [F]（地上溜め +15F 込み、2.5x再生時 約 31F）
-			ACTIVE_END = 108, -- 元アニメ基準の終了フレーム [F]（2.5x再生時 約 43F）
-			GUARD_BREAK = true, -- 他の蹴りと同じく盾ガードを崩す
+			ACTIVE_START = 78,
+			ACTIVE_END = 108,
+			GUARD_BREAK = true,
+			HIT = {
+				REACTION = "FaceCrumple",
+				STUN = 90,
+				COUNTER_STUN = 90,
+				KNOCKBACK = { DISTANCE = 0.7, HEIGHT = 0, DURATION = 7, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
 		},
-		-- ブレイクショット（ハートブレイク中のハートへクロスヘア中心を合わせて左クリック・回転袈裟斬り）
+		-- ブレイクショット（回転袈裟斬り・12スタッド・高さ2スタッド放物線吹っ飛び）
 		BreakShot = {
-			DAMAGE = 100, -- ブレイクショットの大ダメージ
-			REACTION = "Blowback", -- 攻撃側→被弾側HRP線状に12スタッド仰向けふっとび
+			DAMAGE = 100,
+			STAMINA_GAIN = 20,
+			REACTION = "Blowback",
 			HITBOX_SIZE = Vector3.new(6.4, 5.2, 6.4),
 			HITBOX_OFFSET = CFrame.new(0, 0.2, -3.5),
-			ACTIVE_START = 35, -- 回転振り上げ後の袈裟斬り振り下ろし開始 [F]
-			ACTIVE_END = 44, -- 斬り抜き終了 [F]
+			ACTIVE_START = 35,
+			ACTIVE_END = 44,
 			GUARD_BREAK = true,
-			UNBLOCKABLE = true, -- ガード不能
-			PIERCE_INVINCIBILITY = true, -- ドッジ（ダッシュ）無敵も無効化してヒット
+			UNBLOCKABLE = true,
+			PIERCE_INVINCIBILITY = true,
+			HIT = {
+				REACTION = "Blowback",
+				STUN = 87,
+				COUNTER_STUN = 87,
+				BLOWBACK = true,
+				GETUP_INVINCIBLE_START = 53,
+				KNOCKBACK = { DISTANCE = 12.0, HEIGHT = 2.0, DURATION = 24, DIRECTION_MODE = "FromOrigin", ANGLE_DEG = 0 },
+			},
 		},
 		-- 前方ダッシュ攻撃：突き
 		DashThrust = {
 			DAMAGE = 20,
+			STAMINA_GAIN = 10,
 			REACTION = "Medium",
 			HITBOX_SIZE = Vector3.new(4.2, 4.2, 6.2),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.6),
-			ACTIVE_START = 8, -- 当たり判定の開始フレーム [F]
-			ACTIVE_END = 20, -- 当たり判定の終了フレーム [F]
-			GUARD_BREAK = false, -- 盾ガードで防げる剣撃
+			ACTIVE_START = 8,
+			ACTIVE_END = 20,
+			GUARD_BREAK = false,
+			HIT = {
+				REACTION = "Medium",
+				STUN = 31,
+				COUNTER_STUN = 41,
+				KNOCKBACK = { DISTANCE = 3.7, HEIGHT = 0, DURATION = 11, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 48,
+			},
 		},
 		-- 左右ダッシュ攻撃：回転足払い
 		DashSweep = {
 			DAMAGE = 25,
+			STAMINA_GAIN = 13,
 			REACTION = "Large",
 			HITBOX_SIZE = Vector3.new(6.2, 4.4, 5.8),
 			HITBOX_OFFSET = CFrame.new(0, -0.3, -3.4),
-			ACTIVE_START = 21, -- 当たり判定の開始フレーム [F]
-			ACTIVE_END = 32, -- 当たり判定の終了フレーム [F]
-			GUARD_BREAK = false, -- 盾ガードで防げる剣撃
+			ACTIVE_START = 21,
+			ACTIVE_END = 32,
+			GUARD_BREAK = false,
+			HIT = {
+				REACTION = "Large",
+				STUN = 35,
+				COUNTER_STUN = 49,
+				KNOCKBACK = { DISTANCE = 4.4, HEIGHT = 0, DURATION = 12, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 48,
+			},
 		},
-		-- 後方ダッシュ攻撃：回転斬り上げ
+		-- 後方ダッシュ攻撃：回転斬り上げ（判定発生 22F までスーパーアーマー被ダメ -20%・カウンターヒット時は仰向け頭こちら側で高さ10・距離6スタッド浮かし）
 		DashUppercut = {
 			DAMAGE = 30,
+			STAMINA_GAIN = 15,
 			REACTION = "Large",
 			HITBOX_SIZE = Vector3.new(5.4, 5.6, 5.6),
 			HITBOX_OFFSET = CFrame.new(0, 0.4, -3.4),
-			ACTIVE_START = 22, -- 当たり判定の開始フレーム [F]
-			ACTIVE_END = 33, -- 当たり判定の終了フレーム [F]
-			GUARD_BREAK = false, -- 盾ガードで防げる剣撃
+			ACTIVE_START = 22,
+			ACTIVE_END = 33,
+			GUARD_BREAK = false,
+			HIT = {
+				REACTION = "Large",
+				STUN = 35,
+				COUNTER_STUN = 49,
+				KNOCKBACK = { DISTANCE = 4.4, HEIGHT = 0, DURATION = 12, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
+			COUNTER_HIT = {
+				REACTION = "Blowback",
+				STUN = 87,
+				COUNTER_STUN = 87,
+				BLOWBACK = true,
+				HEAD_TOWARD_ATTACKER = true, -- 仰向け（頭がこちら側／攻撃者側・足が奥側）で浮き着地ダウン
+				GETUP_INVINCIBLE_START = 53,
+				KNOCKBACK = { DISTANCE = 6.0, HEIGHT = 10.0, DURATION = 44, DIRECTION_MODE = "FromOrigin", ANGLE_DEG = 0 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 48,
+			},
 		},
-		-- 背面ヒット自動追撃：回転斬り上げ（バックダッシュ攻撃モーション・吹っ飛び属性）
+		-- 背面ヒット自動追撃：回転斬り上げ（吹っ飛び属性・高さ2スタッド放物線）
 		BackFollowup = {
 			DAMAGE = 30,
-			REACTION = "Blowback", -- 吹っ飛び属性（正面なら仰向け吹っ飛び、背面ならうつ伏せ吹っ飛び）
+			STAMINA_GAIN = 15,
+			REACTION = "Blowback",
 			HITBOX_SIZE = Vector3.new(6.0, 5.6, 6.2),
 			HITBOX_OFFSET = CFrame.new(0, 0.4, -3.5),
-			ACTIVE_START = 22, -- 元アニメ基準の開始フレーム [F]（1.45x再生時 約 15F）
-			ACTIVE_END = 34, -- 元アニメ基準の終了フレーム [F]（1.45x再生時 約 23F）
+			ACTIVE_START = 22,
+			ACTIVE_END = 34,
 			GUARD_BREAK = true,
+			HIT = {
+				REACTION = "Blowback",
+				STUN = 87,
+				COUNTER_STUN = 87,
+				BLOWBACK = true,
+				GETUP_INVINCIBLE_START = 53,
+				KNOCKBACK = { DISTANCE = 12.0, HEIGHT = 2.0, DURATION = 24, DIRECTION_MODE = "FromOrigin", ANGLE_DEG = 0 },
+			},
 		},
-		-- ジャンプ斬り（ジャンプ上昇中に左クリック→頂点から再生・頭高さ付近で判定発生し着地まで継続・ヒット後攻撃側有利・ガード可）
+		-- ジャンプ斬り
 		JumpSlash = {
 			DAMAGE = 30,
-			REACTION = "Large", -- 硬直 35F（着地硬直 16F に対して攻撃側 +17F〜+19F 有利）
+			STAMINA_GAIN = 15,
+			REACTION = "Large",
 			HITBOX_SIZE = Vector3.new(5.6, 6.2, 5.8),
 			HITBOX_OFFSET = CFrame.new(0, -0.6, -3.2),
-			ACTIVE_START = 42, -- 元アニメ基準の開始フレーム [F]（3.0x 再生時 14F＝攻撃側 HRP が相手頭部高さ付近で発生）
-			ACTIVE_END = 48, -- 元アニメ基準のホールド位置 [F]（未着地時はこのまま落下・判定継続）
-			GUARD_BREAK = false, -- 盾ガード可能
+			ACTIVE_START = 42,
+			ACTIVE_END = 48,
+			GUARD_BREAK = false,
+			HIT = {
+				REACTION = "Large",
+				STUN = 35,
+				COUNTER_STUN = 49,
+				KNOCKBACK = { DISTANCE = 4.4, HEIGHT = 0, DURATION = 12, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 48,
+			},
 		},
-		-- パリィ（ジャストガード成功後 5F 以内に攻撃ボタンで発動・ガード不能・ひるみ付与・剣撃モーション中にもヒット可能）
+		-- パリィ（ガード不能・ひるみ付与）
 		Parry = {
 			DAMAGE = 10,
-			REACTION = "FaceCrumple", -- 蹴りと同様にヒット時は「ひるみ（90F ハートブレイク）」
+			STAMINA_GAIN = 5,
+			REACTION = "FaceCrumple",
 			HITBOX_SIZE = Vector3.new(5.4, 4.6, 5.6),
 			HITBOX_OFFSET = CFrame.new(0, 0, -3.2),
-			ACTIVE_START = 16, -- 元アニメ基準の開始フレーム [F]（1.5x再生時 約 11F）
-			ACTIVE_END = 36, -- 元アニメ基準の終了フレーム [F]（1.5x再生時 約 24F）
+			ACTIVE_START = 16,
+			ACTIVE_END = 36,
 			GUARD_BREAK = true,
-			UNBLOCKABLE = true, -- ガード不能
+			UNBLOCKABLE = true,
+			HIT = {
+				REACTION = "FaceCrumple",
+				STUN = 90,
+				COUNTER_STUN = 90,
+				KNOCKBACK = { DISTANCE = 0.7, HEIGHT = 0, DURATION = 7, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
 		},
 		-- 格闘スキル：スラッシュ（Eキー・20F予備動作→24スタッド高速突進斬り・40ダメージ＋ひるみ）
 		SlashSkill = {
 			DAMAGE = 40,
-			REACTION = "FaceCrumple", -- 蹴り・パリィと同じひるみ（90F硬直＋ハートブレイク→ブレイクショット派生可）
+			STAMINA_GAIN = 13,
+			REACTION = "FaceCrumple",
 			HITBOX_SIZE = Vector3.new(5.8, 4.8, 6.4),
 			HITBOX_OFFSET = CFrame.new(0, 0.1, -3.5),
-			ACTIVE_START = 20, -- 20F 予備動作終了と同時に攻撃判定発生 [F]
-			ACTIVE_END = 34, -- 高速突進（20F〜32F）終了直後まで持続 [F]
-			GUARD_BREAK = false, -- 正面の盾ガードで防げる（ドッジ無敵で回避可能）
+			ACTIVE_START = 20,
+			ACTIVE_END = 34,
+			GUARD_BREAK = false,
+			HIT = {
+				REACTION = "FaceCrumple",
+				STUN = 90,
+				COUNTER_STUN = 90,
+				KNOCKBACK = { DISTANCE = 0.7, HEIGHT = 0, DURATION = 7, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 30, -- 防御側 25F に対し -5F 不利（最速 Slash1 7F にガード間に合う）
+				ATTACKER_PUSHBACK = { DISTANCE = 0.58, HEIGHT = 0, DURATION = 5, DIRECTION_MODE = "FromOrigin", ANGLE_DEG = 0 },
+			},
+		},
+		-- 格闘スキル：タックル（Rキー・左右60°/300°へ36スタッド・高さ2スタッド放物線吹っ飛び／ガード時左右60°/300°へ8スタッドガードバック）
+		Tackle = {
+			DAMAGE = 20,
+			STAMINA_GAIN = 7,
+			REACTION = "Blowback",
+			HITBOX_SIZE = Vector3.new(4.8, 4.6, 4.6),
+			HITBOX_OFFSET = CFrame.new(0, 0, -2.6),
+			ACTIVE_START = 4,
+			ACTIVE_END = 118,
+			GUARD_BREAK = false,
+			ALLOW_KNOCKDOWN_HIT = true,
+			HIT = {
+				REACTION = "Blowback",
+				STUN = 87,
+				COUNTER_STUN = 87,
+				BLOWBACK = true,
+				GETUP_INVINCIBLE_START = 53,
+				KNOCKBACK = { DISTANCE = 36.0, HEIGHT = 2.0, DURATION = 24, DIRECTION_MODE = "LateralAngle", ANGLE_DEG = 60 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 48,
+				NO_RECOIL = true, -- 通常ガードされても押し出しつつタックル継続（JG のみ弾かれ）
+				GUARD_BACK = { DISTANCE = 8.0, HEIGHT = 0, DURATION = 10, DIRECTION_MODE = "LateralAngle", ANGLE_DEG = 60 },
+			},
+		},
+		-- タックル派生：ドロップキック（50ダメージ・12スタッド高さ2スタッド吹っ飛び／ガード時5スタッドガードバック）
+		DropKick = {
+			DAMAGE = 50,
+			STAMINA_GAIN = 17,
+			REACTION = "Blowback",
+			HITBOX_SIZE = Vector3.new(5.0, 4.6, 5.8),
+			HITBOX_OFFSET = CFrame.new(0, 0.1, -3.2),
+			ACTIVE_START = 10,
+			ACTIVE_END = 24,
+			GUARD_BREAK = false,
+			ALLOW_KNOCKDOWN_HIT = true,
+			HIT = {
+				REACTION = "Blowback",
+				STUN = 87,
+				COUNTER_STUN = 87,
+				BLOWBACK = true,
+				GETUP_INVINCIBLE_START = 53,
+				KNOCKBACK = { DISTANCE = 12.0, HEIGHT = 2.0, DURATION = 24, DIRECTION_MODE = "FromOrigin", ANGLE_DEG = 0 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 48,
+				NO_RECOIL = true,
+				GUARD_BACK = { DISTANCE = 5.0, HEIGHT = 0, DURATION = 8, DIRECTION_MODE = "FromOrigin", ANGLE_DEG = 0 },
+			},
+		},
+		-- 格闘投げ技スキル：ボディスラム（掴み判定）
+		BodySlamGrab = {
+			DAMAGE = 0,
+			STAMINA_GAIN = 0,
+			REACTION = "Small",
+			HITBOX_SIZE = Vector3.new(3.4, 4.2, 4.6), -- 奥行 4.6 studs（手前 0.4 〜 先端 5.0 studs・前蹴りより短め）
+			HITBOX_OFFSET = CFrame.new(0, -0.1, -2.7),
+			ACTIVE_START = 10,
+			ACTIVE_END = 18,
+			GUARD_BREAK = true,
+			UNBLOCKABLE = true,
+			PIERCE_INVINCIBILITY = true,
+			HIT = {
+				REACTION = "Small",
+				STUN = 0,
+				COUNTER_STUN = 0,
+				KNOCKBACK = { DISTANCE = 0, HEIGHT = 0, DURATION = 0, DIRECTION_MODE = "FromOrigin", ANGLE_DEG = 0 },
+			},
+		},
+		-- ボディスラム叩きつけ（仰向け叩きつけ・距離0／高さ0＝その場ダウン・起き上がり 46F〜74F のみ無敵）
+		BodySlamImpact = {
+			DAMAGE = 60,
+			STAMINA_GAIN = 20,
+			REACTION = "Blowback",
+			HITBOX_SIZE = Vector3.new(3.4, 4.2, 3.2),
+			HITBOX_OFFSET = CFrame.new(0, -0.1, -2.0),
+			ACTIVE_START = 38,
+			ACTIVE_END = 38,
+			GUARD_BREAK = true,
+			UNBLOCKABLE = true,
+			PIERCE_INVINCIBILITY = true,
+			HIT = {
+				REACTION = "Blowback",
+				STUN = 74,
+				COUNTER_STUN = 74,
+				SLAM = "Supine", -- 仰向け叩きつけ（DISTANCE/HEIGHT > 0 なら地面叩きつけ後に跳ね返りとして浮く）
+				GETUP_INVINCIBLE_START = 46, -- 叩きつけ 38F から 46F 後（84F）〜74F 後（112F）の起き上がり中のみ無敵
+				KNOCKBACK = { DISTANCE = 0, HEIGHT = 0, DURATION = 0, DIRECTION_MODE = "FromOrigin", ANGLE_DEG = 0 },
+			},
+		},
+		-- ボディスラム叩きつけ時の周囲巻き添え攻撃（外側へ 12 スタッド・高さ 2 スタッド放物線吹っ飛び）
+		BodySlamShockwave = {
+			DAMAGE = 30,
+			STAMINA_GAIN = 10,
+			REACTION = "Blowback",
+			HITBOX_SIZE = Vector3.new(17.0, 5.5, 17.0), -- 半径は BODY_SLAM_SKILL.SHOCKWAVE_RADIUS で制御
+			HITBOX_OFFSET = CFrame.new(0, 0, 0),
+			ACTIVE_START = 38,
+			ACTIVE_END = 38,
+			GUARD_BREAK = false,
+			UNBLOCKABLE = false,
+			PIERCE_INVINCIBILITY = false,
+			HIT = {
+				REACTION = "Blowback",
+				STUN = 87,
+				COUNTER_STUN = 87,
+				BLOWBACK = true,
+				GETUP_INVINCIBLE_START = 53,
+				KNOCKBACK = { DISTANCE = 12.0, HEIGHT = 2.0, DURATION = 24, DIRECTION_MODE = "FromOrigin", ANGLE_DEG = 0 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 48,
+			},
 		},
 	} :: { [string]: AttackHitboxConfig },
 
@@ -643,25 +1110,27 @@ local CombatConfig = {
 			KNOCKBACK_SPEED = 6.6, -- 千鳥足移動の基本前方速度（蛇行詳細は BACK_ATTACK_SETTINGS を参照）
 			KNOCKBACK_DURATION = 41, -- 押し出し時間 [F]
 		},
-		-- ふっとび（仰向け）：吹っ飛び属性攻撃を正面から被弾したときの専用やられモーション（12スタッド仰向け吹き飛び）
+		-- ふっとび（仰向け）：吹っ飛び属性攻撃を正面から被弾したときの専用やられモーション（デフォルト12スタッド・高さ2スタッド放物線）
 		Blowback = {
 			NAME = "HitReact_Blowback",
 			ANIMATION_ID = "rbxassetid://75380648565057",
 			DURATION = 93, -- 全モーション長さ [F]（仰向け吹き飛び→着地→起き上がり）
 			STUN_DURATION = 87, -- ふっとび硬直時間 [F]
 			COUNTER_STUN_DURATION = 87,
-			KNOCKBACK_SPEED = 30, -- 30 studs/sec × 24F = 12.0 スタッド（攻撃側→被弾側HRP線状）
-			KNOCKBACK_DURATION = 24, -- 押し戻し時間 [F]
+			KNOCKBACK_SPEED = 30, -- 旧互換（30 studs/sec × 24F = 12.0 スタッド）
+			KNOCKBACK_DURATION = 24, -- 滞空押し戻し時間 [F]
+			GETUP_INVINCIBLE_START = 53, -- 起き上がり開始フレーム [F]（53F〜87F のみ無敵）
 		},
-		-- ふっとび（うつ伏せ）：吹っ飛び属性攻撃を背面から被弾したときの専用やられモーション（12スタッドうつ伏せ吹き飛び）
+		-- ふっとび（うつ伏せ）：吹っ飛び属性攻撃を背面から被弾したときの専用やられモーション（デフォルト12スタッド・高さ2スタッド放物線）
 		BlowbackProne = {
 			NAME = "HitReact_BlowbackProne",
 			ANIMATION_ID = "rbxassetid://73660772197365",
 			DURATION = 93, -- 全モーション長さ [F]（うつ伏せ吹き飛び→腹着地→手をついて起き上がり）
 			STUN_DURATION = 87, -- ふっとび硬直時間 [F]
 			COUNTER_STUN_DURATION = 87,
-			KNOCKBACK_SPEED = 30, -- 30 studs/sec × 24F = 12.0 スタッド（攻撃側→被弾側HRP線状）
-			KNOCKBACK_DURATION = 24, -- 押し出し時間 [F]
+			KNOCKBACK_SPEED = 30, -- 旧互換（30 studs/sec × 24F = 12.0 スタッド）
+			KNOCKBACK_DURATION = 24, -- 滞空押し出し時間 [F]
+			GETUP_INVINCIBLE_START = 53, -- 起き上がり開始フレーム [F]（53F〜87F のみ無敵）
 		},
 	} :: { [HitReactionKey]: HitReactionConfig },
 
@@ -725,7 +1194,7 @@ local CombatConfig = {
 		DODGE_COOLDOWN_EXTRA = 45, -- ドッジ基本CD（39F）に加える敵AI用の追加クールダウン [F]（計 84F）
 		DASH_ATTACK_AFTER_DODGE_CHANCE = 0.60, -- ドッジ中に方向別ダッシュ攻撃（突き／回転足払い／回転斬り上げ）へ派生する確率
 		DASH_ATTACK_TRIGGER_DELAY_MIN = 5, -- ドッジ開始からダッシュ攻撃へ転換する最小フレーム [F]
-		DASH_ATTACK_TRIGGER_DELAY_MAX = 13, -- ドッジ開始からダッシュ攻撃へ転換する最大フレーム [F]（ドッジ15F以内）
+		DASH_ATTACK_TRIGGER_DELAY_MAX = 26, -- ドッジ開始からダッシュ攻撃へ転換する最大フレーム [F]（ドッジ30F以内）
 		SLASH_DASH_CANCEL_CHANCE = 0.22, -- 通常3連撃の判定終了後にダッシュキャンセルする確率
 		RECOIL_DASH_CANCEL_CHANCE = 0.35, -- 3連撃をガードされて弾かれた直後にダッシュキャンセルする確率
 		SPRINT_APPROACH_RANGE = 16.0, -- これより遠い間はスタミナに余裕があればスプリントで距離を詰める [studs]
@@ -737,6 +1206,14 @@ local CombatConfig = {
 		SLASH_SKILL_NEUTRAL_CHANCE = 0.25, -- 中距離での通常差し込みとしてスラッシュを選ぶ確率
 		SLASH_SKILL_HIT_CANCEL_CHANCE = 0.30, -- 剣撃ヒット後の解禁タイミングでスラッシュキャンセルを狙う確率
 		SLASH_SKILL_RECOIL_CANCEL_CHANCE = 0.35, -- 剣撃が通常ガードされた直後に弾かれ硬直をスラッシュキャンセルする確率
+		TACKLE_ENGAGE_MIN_RANGE = 10.0, -- 敵 NPC がタックルを仕掛ける最小距離 [studs]
+		TACKLE_ENGAGE_MAX_RANGE = 42.0, -- 敵 NPC がタックルを仕掛ける最大距離 [studs]
+		TACKLE_NEUTRAL_CHANCE = 0.24, -- 中〜遠距離で敵 NPC がタックルを選ぶ確率
+		TACKLE_DROPKICK_CHANCE = 0.60, -- タックル中に間合いへ入ったらドロップキックへ派生する確率
+		TACKLE_DROPKICK_RANGE = 11.5, -- タックル中にドロップキックを繰り出す距離 [studs]
+		BODY_SLAM_ENGAGE_RANGE = 4.8, -- 敵 NPC がボディスラム（掴みリーチ 4.6 studs）を仕掛ける間合い [studs]
+		BODY_SLAM_NEUTRAL_CHANCE = 0.24, -- 近距離の通常駆け引きで敵 NPC がボディスラムを選ぶ確率
+		BODY_SLAM_GUARD_BREAK_CHANCE = 0.45, -- プレイヤーが盾ガード中の近距離で敵 NPC がボディスラムを仕掛ける確率
 		JUMP_SLASH_MIN_RANGE = 6.5, -- ジャンプ斬りを仕掛ける最小距離 [studs]
 		JUMP_SLASH_MAX_RANGE = 14.0, -- ジャンプ斬りを仕掛ける最大距離 [studs]
 		JUMP_SLASH_CHANCE = 0.22, -- 中距離でジャンプ斬りを差し込む確率
@@ -816,7 +1293,7 @@ local CombatConfig = {
 		INITIAL_STAMINA = 100,
 		REGEN_ENABLED = true,
 		REGEN_RATE_PER_SECOND = 7.5, -- 通常回復速度（毎秒）
-		REGEN_DELAY_AFTER_CONSUME = 5.0, -- 消費後に回復開始するまでの待機時間 [秒]（StaminaServer 共有）
+		REGEN_DELAY_AFTER_CONSUME = 2.0, -- 消費・被弾減少後に自然回復を開始するまでの待機時間 [秒]（StaminaServer / CombatNpcAI 共有）
 		BURNOUT_TOTAL_RECOVERY_TIME = 25.0, -- バーンアウト完全回復までのトータル時間 [秒]（StaminaServer 共有）
 		BURNOUT_START_DELAY = 0.0, -- バーンアウト突入後の回復開始待機時間 [秒]（StaminaServer 共有）
 		DASH_STAMINA_COST = 35, -- ドッジ1回のスタミナ消費量（35未満で発動時は0になりバーンアウト）
@@ -850,15 +1327,36 @@ local CombatConfig = {
 	} :: GunShieldStanceConfig,
 
 	-- ========================================
+	-- 3レーンマップ戦（タワー占領・回復ポーション・キング戦・残機）設定 [時間単位: F]
+	-- ========================================
+	THREE_LANE_MATCH = {
+		TOWER_AGGRO_RANGE = 40.0, -- タワー敵がプレイヤー接近で攻撃態勢に入る距離 [studs]
+		ACTIVATED_CHASE_RANGE = 240.0, -- 起動済みのタワー敵が射撃反撃などで追尾できる最大距離 [studs]
+		KING_CHASE_RANGE = 900.0, -- 赤城解放後にキングがプレイヤーを追尾できる最大距離 [studs]
+		KING_MAX_HEALTH = 600, -- キングの最大HP
+		KING_SCALE = 1.2, -- キングのリグ拡大倍率（通常リグの1.2倍）
+		MAX_PLAYER_DEATHS_ALLOWED = 2, -- 復活できる最大死亡回数（2回まで復活・3回目死亡でコンピューター勝利）
+		POTION_LIFETIME_FRAMES = 3600, -- タワー占拠ポーションの自動消滅時間 [F]（3600F = 60秒）
+		POTION_HEAL_AMOUNT = 50, -- ポーションの固定 HP 回復量（HP 満タン時はスタミナ全回復＋バーンアウト即時解除）
+		GATE_OPEN_DURATION_FRAMES = 90, -- 赤城の木製ドア開放アニメーション時間 [F]（90F = 1.5秒）
+		VICTORY_FANFARE_SOUND_ID = "rbxassetid://12222253", -- 勝利ファンファーレ音（Roblox公式Victory）
+		TOWER_CAPTURE_SOUND_ID = "rbxassetid://12222058", -- タワー占領音（Roblox公式チャイム）
+		POTION_HEAL_SOUND_ID = "rbxassetid://12221967", -- ポーション回復音（Roblox公式回復音）
+		GATE_OPEN_SOUND_ID = "rbxassetid://12222095", -- 赤城ドア開放音
+		DEFEAT_SOUND_ID = "rbxassetid://12222005", -- 敗北音
+	},
+
+	-- ========================================
 	-- 射撃モード（アサルトライフル想定：フルオート・拡散・反動・残弾自動回復・実体弾）[時間単位: F]
 	-- ========================================
 	RANGED_COMBAT = {
-		MAX_AMMO = 100, -- 最大残弾数（スポーン／リスポーン時 100 発）
+		MAX_AMMO = 30, -- 最大残弾数（スポーン／リスポーン時 30 発）
 		FIRE_INTERVAL = 6, -- 連射間隔 [F]（6F = 毎秒 10 発 / 600 RPM）
 		AMMO_REGEN_DELAY = 120, -- 射撃モード中に自動回復を開始するまでの未射撃時間 [F]（120F = 2 秒）
-		AMMO_REGEN_INTERVAL = 3, -- 1 発あたりの自動回復間隔 [F]（3F × 100 = 300F = 5 秒で全回復）
+		AMMO_REGEN_INTERVAL = 6, -- 1 発あたりの自動回復間隔 [F]（6F × 30 = 180F = 3 秒で全回復）
 		MIN_DAMAGE = 7, -- 基本ダメージ最小値
 		MAX_DAMAGE = 9, -- 基本ダメージ最大値
+		HIT_STAMINA_GAIN = 1, -- 射撃 1 発命中時の攻撃側スタミナ回復量（被弾側は半分・端数切り上げ = 1 減少）
 		HEADSHOT_MULTIPLIER = 1.5, -- ヘッドショット時のダメージ倍率
 		FALLOFF_START_DISTANCE = 80, -- 距離減衰の開始距離 [studs]
 		MAX_RANGE = 180, -- 最大射程 [studs]（超過すると弾が消滅）
@@ -881,7 +1379,7 @@ local CombatConfig = {
 		SPREAD = {
 			range = {
 				MIN_HALF_PX = 16,
-				MAX_HALF_PX = 64,
+				MAX_HALF_PX = 32,
 				SHOT_ADD_PX = 7,
 				SHRINK_PX_PER_SEC = 48,
 				CORNER_LENGTH_MIN_PX = 10,
@@ -892,9 +1390,9 @@ local CombatConfig = {
 			},
 			sniper = {
 				MIN_HALF_PX = 8,
-				MAX_HALF_PX = 34,
-				SHOT_ADD_PX = 4,
-				SHRINK_PX_PER_SEC = 56,
+				MAX_HALF_PX = 19,
+				SHOT_ADD_PX = 6,
+				SHRINK_PX_PER_SEC = 48,
 				CORNER_LENGTH_MIN_PX = 8,
 				CORNER_LENGTH_MAX_PX = 11,
 				BAR_LENGTH_MIN_PX = 8,
@@ -915,12 +1413,12 @@ local CombatConfig = {
 	-- ドッジ（シフト＋WASD 滑走ステップ回避）設定 [時間単位: F]
 	-- ========================================
 	DODGE_SETTINGS = {
-		DISTANCE = 8.0, -- 滑るようにステップする距離 [studs]
+		DISTANCE = 16.0, -- 滑るようにステップする距離 [studs]（SPEED 32.0 × 30F = 16.0 studs）
 		SPEED = 32.0, -- 移動スピード [studs/sec]
-		DURATION = 15, -- 基準ステップ時間 [F]（通常は DISTANCE / SPEED から自動計算 = 15F）
+		DURATION = 30, -- 基準ステップ時間 [F]（通常は DISTANCE / SPEED から自動計算 = 30F・ダッシュ攻撃受付も 30F）
 		INVINCIBLE_DURATION = 30, -- 移動開始から打撃・蹴りを喰らわない無敵時間 [F]
-		COOLDOWN = 39, -- 次のドッジを出せるようになるまでのクールダウン [F]
-		SLASH_CANCEL_GRACE_FRAMES = 5, -- 通常3連撃の攻撃判定終了後（およびガード弾かれ直後）にダッシュキャンセルできる猶予 [F]
+		COOLDOWN = 54, -- 次のドッジを出せるようになるまでのクールダウン [F]（30F 終了後 24F 待ち）
+		SLASH_CANCEL_GRACE_FRAMES = 10, -- 通常3連撃の攻撃判定終了後（およびガード弾かれ直後）にダッシュ／スキルキャンセルできる猶予 [F]（5F→10Fへ延長）
 		EASING_STYLE = Enum.EasingStyle.Quad, -- 滑走ステップのイージング種類
 		EASING_DIRECTION = Enum.EasingDirection.Out, -- 初速が速く滑らかに減速
 		ANIMATION_FADE_TIME = 3, -- ドッジモーションのフェード時間 [F]
@@ -931,6 +1429,22 @@ local CombatConfig = {
 			Right = "rbxassetid://133252285621741", -- Dodge_Right（右）
 		},
 	},
+
+	-- ========================================
+	-- ダッシュ・スプリント中のロングジャンプ（水平慣性ブースト）設定 [時間単位: F]
+	-- ※ 通常ジャンプ飛距離（約 6.5 studs）基準：スプリント約 11 studs（約 1.7 倍）／ダッシュ約 13 studs（約 2.0 倍）
+	-- ========================================
+	JUMP_BOOST_SETTINGS = {
+		ENABLED = true,
+		SPRINT_HORIZONTAL_SPEED = 22.0, -- スプリント中ジャンプの水平速度 [studs/sec]（約 11 studs）
+		DODGE_HORIZONTAL_SPEED = 26.0, -- ダッシュ（ドッジ）中ジャンプの水平速度 [studs/sec]（約 13 studs）
+		HEIGHT_MULTIPLIER = 1.0, -- ジャンプ高さ倍率（1.0 = 通常ジャンプと同一高度・ジャンプ斬り頂点タイミング維持）
+		AIR_STEER_RATE = 2.0, -- 空中での左右・斜め WASD による緩やかな方向修正レート
+		AIR_BRAKE_RATE = 18.0, -- 空中で進行方向の逆側を入力したときの減速レート [studs/sec^2]
+		MIN_BRAKE_SPEED = 12.8, -- 逆入力減速時の最低水平速度下限 [studs/sec]（DEFAULT_WALK_SPEED と同一）
+		MIN_AIR_CHECK_FRAMES = 4, -- 跳躍直後に着地誤判定を防ぐ猶予フレーム [F]
+		MAX_DURATION_FRAMES = 120, -- 高所落下時のフェイルセーフ最大持続フレーム [F]（120F = 2秒）
+	} :: JumpBoostSettings,
 
 	-- ========================================
 	-- 前蹴り（右クリック押下中 + 左クリック）モーション・前進設定 [時間単位: F]
@@ -1071,7 +1585,7 @@ local CombatConfig = {
 			LUNGE_EASING_STYLE = Enum.EasingStyle.Cubic,
 			LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
 		},
-		-- 後方ダッシュ攻撃：回転斬り上げ（10スタッド前進）
+		-- 後方ダッシュ攻撃：回転斬り上げ（後方ダッシュした実測距離＋5スタッド前進し、発動タイミングに関わらず元の位置＋前方5スタッドへ到達）
 		Backward = {
 			NAME = "回転斬り上げ",
 			HIT_KEY = "DashUppercut",
@@ -1081,11 +1595,13 @@ local CombatConfig = {
 			FADE_TIME = 4, -- [F]
 			TRAIL_START_RATIO = 0.44,
 			TRAIL_END_RATIO = 0.74,
-			LUNGE_DISTANCE = 10.0,
+			LUNGE_DISTANCE = 10.0, -- 基準距離（LUNGE_SPEED との比から踏み込み時間 27F を算出）
 			LUNGE_SPEED = 22.0,
 			LUNGE_START_DELAY = 6, -- [F]
 			LUNGE_EASING_STYLE = Enum.EasingStyle.Cubic,
 			LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
+			DODGE_RETURN_BONUS_DISTANCE = 5.0, -- 後方ダッシュの実測移動距離に加算する前進距離 [studs]
+			SUPER_ARMOR_DAMAGE_MULTIPLIER = 0.8, -- 攻撃判定発生（22F）までのスーパーアーマー中ダメージ倍率（-20%）
 		},
 	} :: { [string]: DashAttackConfig },
 
@@ -1152,14 +1668,81 @@ local CombatConfig = {
 		LUNGE_START_DELAY = 20, -- 突進開始ディレイ [F]（ACTIVE_START = 20F と同期）
 		LUNGE_EASING_STYLE = Enum.EasingStyle.Quad,
 		LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
+		SUPER_ARMOR_DAMAGE_MULTIPLIER = 1.0, -- 発動開始（0F）〜攻撃判定発生（20F）までのスーパーアーマー被ダメージ倍率（1.0 = 通常ダメージ・中断＆ノックバック無効）
 		GUARD_RECOIL_STUN = 30, -- 通常ガードされたときの攻撃側硬直 [F]（防御側 25F に対し -5F 不利、最速 Slash1 発生 7F に対しガード間に合う）
 		GUARD_RECOIL_PUSHBACK_SPEED = 7, -- 通常ガードされたときの軽い押し戻し速度 [studs/sec]
 		GUARD_RECOIL_PUSHBACK_DURATION = 5, -- 通常ガードされたときの押し戻し時間 [F]
-		SKILL_CANCEL_HIT_GRACE = 8, -- 対象剣撃ヒット後、攻撃終了時刻に加えてスキルキャンセルを受け付ける猶予 [F]
-		SKILL_CANCEL_GUARD_WINDOW = 18, -- 対象剣撃が通常ガードされた後、弾かれ硬直をキャンセルしてスキル発動できる受付時間 [F]
+		SKILL_CANCEL_HIT_GRACE = 13, -- 対象剣撃ヒット後、攻撃終了時刻に加えてスキルキャンセルを受け付ける猶予 [F]（8F→13Fへ延長）
+		SKILL_CANCEL_GUARD_WINDOW = 23, -- 対象剣撃が通常ガードされた後、弾かれ硬直をキャンセルしてスキル発動できる受付時間 [F]（18F→23Fへ延長）
 		SKILL_CANCEL_MEDIUM_HIT_DELAY = 14, -- Medium 剣撃（DashThrust）ヒット後にキャンセル解禁するまでの待機 [F]（31F硬直に対し+3FでJG可能）
 		SKILL_CANCEL_LARGE_HIT_DELAY = 18, -- Large 剣撃（Slash3/DashSweep/DashUppercut/JumpSlash）ヒット後の解禁待機 [F]（35F硬直に対し+3FでJG可能）
 	} :: SlashSkillConfig,
+
+	-- ========================================
+	-- 格闘スキル「タックル（Rキー）」＆派生「ドロップキック（タックル中左クリック）」設定 [時間単位: F]
+	-- ========================================
+	TACKLE_SKILL = {
+		NAME = "タックル",
+		HIT_KEY = "Tackle",
+		ANIMATION_ID = "rbxassetid://97542286163512", -- タックル走り（盾を前に掲げ前傾疾走・ループ）
+		RUN_DISTANCE = 50.0, -- タックルで走る距離 [studs]
+		RUN_SPEED = 25.344, -- 走るスピード（SPRINT_SPEED 21.12 の 1.2 倍） [studs/sec]
+		RUN_DURATION = 118, -- 50 / 25.344 × 60F ≒ 118F（減速開始まで）
+		POST_WALK_FRAMES = 60, -- 走り切り後の後隙歩き時間 [F]（WASD不可・カメラ操作で方向のみ変更可）
+		POST_WALK_SPEED = 12.8, -- 後隙歩きの移動速度（DEFAULT_WALK_SPEED と同一） [studs/sec]
+		MULTI_HIT_INTERVAL = 24, -- 同じ相手へ再ヒット可能になる最小間隔 [F]
+		COOLDOWN = 900, -- スキルクールタイム [F]（900F = 15 秒）
+		FINISH_COOLDOWN = 6, -- 終了直後の連打マージン [F]
+		FADE_TIME = 4, -- [F]
+		PLAYBACK_SPEED = 1.38, -- 疾走ループの再生速度倍率（1.15 × 1.2）
+		TURN_RESPONSIVENESS = 14, -- カメラ方向への滑らかな旋回速度
+		SUPER_ARMOR_DAMAGE_MULTIPLIER = 1.0, -- タックル疾走中スーパーアーマーの被ダメージ倍率（1.0 = 通常ダメージ・中断＆ノックバック無効、後隙歩き中は対象外）
+	} :: TackleSkillConfig,
+
+	DROP_KICK = {
+		NAME = "ドロップキック",
+		HIT_KEY = "DropKick",
+		ANIMATION_ID = "rbxassetid://119663359962940", -- ドロップキック（跳躍→空中水平両足突き出し→受け身着地→起き上がり・42F）
+		DURATION = 42, -- [F]
+		SUPER_ARMOR_END_FRAME = 28, -- 着地フレーム [F]（0F〜28F までスーパーアーマー、着地後の起き上がり 28F〜42F は対象外）
+		SUPER_ARMOR_DAMAGE_MULTIPLIER = 1.0, -- ドロップキック着地前スーパーアーマーの被ダメージ倍率（1.0 = 通常ダメージ・中断＆ノックバック無効）
+		COOLDOWN = 9, -- [F]
+		FADE_TIME = 3, -- [F]
+		LUNGE_DISTANCE = 14.4, -- 前方跳び込み距離（12.0 × 1.2） [studs]
+		LUNGE_SPEED = 33.6, -- 前方跳び込み速度（28.0 × 1.2） [studs/sec]
+		LUNGE_START_DELAY = 3, -- [F]
+		LUNGE_EASING_STYLE = Enum.EasingStyle.Quad,
+		LUNGE_EASING_DIRECTION = Enum.EasingDirection.Out,
+	} :: DropKickConfig,
+
+	-- ========================================
+	-- 格闘投げ技スキル「ボディスラム（Gキー）」設定（プレイヤー・敵共通）[時間単位: F]
+	-- ========================================
+	BODY_SLAM_SKILL = {
+		NAME = "ボディスラム",
+		GRAB_HIT_KEY = "BodySlamGrab",
+		IMPACT_HIT_KEY = "BodySlamImpact",
+		SHOCKWAVE_HIT_KEY = "BodySlamShockwave",
+		GRAB_ANIMATION_ID = "rbxassetid://112729393401083", -- ボディスラム掴み（両腕広げ→前方掴み10F〜18F→投げスカり18F〜48F[30F]・計48F）
+		THROW_ANIMATION_ID = "rbxassetid://72985759771165", -- ボディスラム投げ（抱え込み→持ち上げ→正面叩きつけ38F→復帰・64F）
+		VICTIM_ANIMATION_ID = "rbxassetid://77257382426659", -- ボディスラム被投げ（同期持ち上げ→正面叩きつけ38F→その場ダウン→起き上がり・112F）
+		GRAB_TOTAL_DURATION = 48, -- 失敗（空振り）時の全体硬直 [F]（掴み判定終了 18F ＋ 投げスカりモーション 30F）
+		THROW_DURATION = 64, -- 掴み成立後の投げ側全体時間 [F]
+		IMPACT_FRAME = 38, -- 掴み成立から地面叩きつけ（ダメージ＆周囲巻き添え発生）までのフレーム [F]
+		VICTIM_TOTAL_DURATION = 112, -- 掴み成立から被投げ側の起き上がり完了までの全体時間 [F]
+		VICTIM_DOWN_DURATION = 74, -- 叩きつけ後のその場ダウン硬直＆立ち上がり無敵時間 [F]（112F - 38F）
+		GRAB_FRONT_OFFSET = 2.6, -- 位置関係維持のための正面拘束距離 [studs]
+		GRAB_MIN_WALL_OFFSET = 1.6, -- 壁めり込み防止レイキャスト時の最小正面距離 [studs]
+		JUMP_START_FRAME = 12, -- 掴み成立から放物線ジャンプ離陸までのフレーム [F]（12F〜38F で前方 4 / 上 3 の放物線軌道）
+		JUMP_FORWARD_DISTANCE = 4.0, -- 投げジャンプの前方移動距離 [studs]
+		JUMP_PEAK_HEIGHT = 3.0, -- 投げジャンプの放物線頂点高さ [studs]
+		SHOCKWAVE_RADIUS = 8.5, -- 叩きつけ地点中心の周囲巻き添え攻撃半径 [studs]
+		SUPER_ARMOR_DAMAGE_MULTIPLIER = 0.5, -- 投げ中スーパーアーマーの被ダメージ倍率（近接・銃撃ともに半減）
+		COOLDOWN = 900, -- スキルクールタイム [F]（900F = 15 秒）
+		FINISH_COOLDOWN = 6, -- 終了直後の連打マージン [F]
+		FADE_TIME = 4, -- [F]
+		SHOCKWAVE_RING_DURATION = 22, -- 叩きつけ時の地面衝撃波エフェクト持続時間 [F]
+	} :: BodySlamSkillConfig,
 
 	-- ========================================
 	-- パリィ（ジャストガード成功後 5F 以内に左クリックで発動）[時間単位: F]
@@ -1413,6 +1996,158 @@ function CombatConfig.getSlashSkillMoveLockDuration(): number
 	local animDuration = cfg.DURATION / CombatConfig.FRAME_RATE
 	local lungeEnd = (cfg.LUNGE_START_DELAY / CombatConfig.FRAME_RATE) + CombatConfig.getSlashSkillLungeDuration()
 	return math.max(animDuration, lungeEnd)
+end
+
+function CombatConfig.getTackleRunDuration(): number
+	local cfg = CombatConfig.TACKLE_SKILL
+	if cfg.RUN_SPEED > 0 and cfg.RUN_DISTANCE > 0 then
+		return cfg.RUN_DISTANCE / cfg.RUN_SPEED
+	end
+	return cfg.RUN_DURATION / CombatConfig.FRAME_RATE
+end
+
+function CombatConfig.getTacklePostWalkDuration(): number
+	return CombatConfig.TACKLE_SKILL.POST_WALK_FRAMES / CombatConfig.FRAME_RATE
+end
+
+function CombatConfig.getDropKickLungeDuration(): number
+	local cfg = CombatConfig.DROP_KICK
+	if cfg.LUNGE_DISTANCE <= 0 or cfg.LUNGE_SPEED <= 0 then
+		return 0
+	end
+	return cfg.LUNGE_DISTANCE / cfg.LUNGE_SPEED
+end
+
+function CombatConfig.getDropKickMoveLockDuration(): number
+	local cfg = CombatConfig.DROP_KICK
+	local animDuration = cfg.DURATION / CombatConfig.FRAME_RATE
+	local lungeEnd = (cfg.LUNGE_START_DELAY / CombatConfig.FRAME_RATE) + CombatConfig.getDropKickLungeDuration()
+	return math.max(animDuration, lungeEnd)
+end
+
+function CombatConfig.getDropKickSuperArmorDuration(): number
+	return CombatConfig.DROP_KICK.SUPER_ARMOR_END_FRAME / CombatConfig.FRAME_RATE
+end
+
+function CombatConfig.getBodySlamGrabDuration(): number
+	return CombatConfig.BODY_SLAM_SKILL.GRAB_TOTAL_DURATION / CombatConfig.FRAME_RATE
+end
+
+function CombatConfig.getBodySlamThrowDuration(): number
+	return CombatConfig.BODY_SLAM_SKILL.THROW_DURATION / CombatConfig.FRAME_RATE
+end
+
+function CombatConfig.getBodySlamImpactDelay(): number
+	return CombatConfig.BODY_SLAM_SKILL.IMPACT_FRAME / CombatConfig.FRAME_RATE
+end
+
+function CombatConfig.getBodySlamJumpStartDelay(): number
+	return CombatConfig.BODY_SLAM_SKILL.JUMP_START_FRAME / CombatConfig.FRAME_RATE
+end
+
+function CombatConfig.getBodySlamVictimDownDuration(): number
+	return CombatConfig.BODY_SLAM_SKILL.VICTIM_DOWN_DURATION / CombatConfig.FRAME_RATE
+end
+
+-- 技（hitKey）ヒット時の攻撃側スタミナ回復量を返す（被弾側減少量は ceil(gain / 2)）
+function CombatConfig.getMoveStaminaGain(hitKey: string): number
+	local hitCfg = CombatConfig.getHitboxConfig(hitKey)
+	if hitCfg.STAMINA_GAIN ~= nil then
+		return math.max(0, hitCfg.STAMINA_GAIN)
+	end
+	return math.floor(hitCfg.DAMAGE * 0.5 + 0.5)
+end
+
+-- 技（hitKey）ごとのヒット硬直・やられモーション・吹っ飛び/叩きつけ・放物線ノックバック設定をデフォルト込みで解決する（isCounterHit=true かつ COUNTER_HIT 定義時はそちらを優先）
+function CombatConfig.resolveMoveHitConfig(hitKey: string, isCounterHit: boolean?): ResolvedMoveHitConfig
+	local hitCfg = CombatConfig.getHitboxConfig(hitKey)
+	local moveHit = if isCounterHit and hitCfg.COUNTER_HIT ~= nil then hitCfg.COUNTER_HIT else hitCfg.HIT
+	local reactionKey: HitReactionKey = (moveHit and moveHit.REACTION) or hitCfg.REACTION or "Small"
+	local reactionCfg = CombatConfig.getHitReactionConfig(reactionKey)
+	local isSlam = moveHit ~= nil and moveHit.SLAM ~= nil
+	local isBlowback = if moveHit and moveHit.BLOWBACK ~= nil
+		then moveHit.BLOWBACK
+		else ((not isSlam) and (reactionKey == "Blowback" or reactionKey == "BlowbackProne"))
+	local kbRaw = if moveHit then moveHit.KNOCKBACK else nil
+	local blowDef = CombatConfig.BLOWBACK_DEFAULTS
+	local slamDef = CombatConfig.SLAM_DEFAULTS
+	local defaultDistance: number
+	local defaultHeight: number
+	local defaultDuration: number
+	local defaultDirMode: PushDirectionMode
+	local defaultAngleDeg: number
+	local getupStart: number?
+
+	if isSlam then
+		defaultDistance = slamDef.DISTANCE
+		defaultHeight = slamDef.HEIGHT
+		defaultDuration = slamDef.DURATION
+		defaultDirMode = slamDef.DIRECTION_MODE
+		defaultAngleDeg = slamDef.ANGLE_DEG
+	elseif isBlowback then
+		defaultDistance = blowDef.DISTANCE
+		defaultHeight = blowDef.HEIGHT
+		defaultDuration = blowDef.DURATION
+		defaultDirMode = blowDef.DIRECTION_MODE
+		defaultAngleDeg = blowDef.ANGLE_DEG
+	else
+		defaultDistance = reactionCfg.KNOCKBACK_SPEED * (reactionCfg.KNOCKBACK_DURATION / CombatConfig.FRAME_RATE)
+		defaultHeight = 0
+		defaultDuration = reactionCfg.KNOCKBACK_DURATION
+		defaultDirMode = "AttackerForward"
+		defaultAngleDeg = 0
+	end
+
+	getupStart = if moveHit and moveHit.GETUP_INVINCIBLE_START ~= nil
+		then moveHit.GETUP_INVINCIBLE_START
+		elseif isBlowback or isSlam then (reactionCfg.GETUP_INVINCIBLE_START or blowDef.GETUP_INVINCIBLE_START)
+		else nil
+
+	return {
+		REACTION = reactionKey,
+		STUN = if moveHit and moveHit.STUN ~= nil then moveHit.STUN else reactionCfg.STUN_DURATION,
+		COUNTER_STUN = if moveHit and moveHit.COUNTER_STUN ~= nil then moveHit.COUNTER_STUN else reactionCfg.COUNTER_STUN_DURATION,
+		BLOWBACK = isBlowback,
+		SLAM = if moveHit then moveHit.SLAM else nil,
+		HEAD_TOWARD_ATTACKER = if moveHit and moveHit.HEAD_TOWARD_ATTACKER == true then true else false,
+		GETUP_INVINCIBLE_START = getupStart,
+		KNOCKBACK = {
+			DISTANCE = if kbRaw and kbRaw.DISTANCE ~= nil then kbRaw.DISTANCE else defaultDistance,
+			HEIGHT = if kbRaw and kbRaw.HEIGHT ~= nil then kbRaw.HEIGHT else defaultHeight,
+			DURATION = if kbRaw and kbRaw.DURATION ~= nil then kbRaw.DURATION else defaultDuration,
+			DIRECTION_MODE = if kbRaw and kbRaw.DIRECTION_MODE ~= nil then kbRaw.DIRECTION_MODE else defaultDirMode,
+			ANGLE_DEG = if kbRaw and kbRaw.ANGLE_DEG ~= nil then kbRaw.ANGLE_DEG else defaultAngleDeg,
+		},
+	}
+end
+
+-- 技（hitKey）ごとのガード硬直・弾かれ硬直・ガードバック・反動設定をデフォルト込みで解決する
+function CombatConfig.resolveMoveGuardConfig(hitKey: string): ResolvedMoveGuardConfig
+	local hitCfg = CombatConfig.getHitboxConfig(hitKey)
+	local moveGuard = hitCfg.GUARD
+	local gDef = CombatConfig.GUARD_DEFAULTS
+	local gbRaw = if moveGuard then moveGuard.GUARD_BACK else nil
+	local apRaw = if moveGuard then moveGuard.ATTACKER_PUSHBACK else nil
+
+	return {
+		DEFENDER_STUN = if moveGuard and moveGuard.DEFENDER_STUN ~= nil then moveGuard.DEFENDER_STUN else gDef.DEFENDER_STUN,
+		ATTACKER_RECOIL_STUN = if moveGuard and moveGuard.ATTACKER_RECOIL_STUN ~= nil then moveGuard.ATTACKER_RECOIL_STUN else gDef.ATTACKER_RECOIL_STUN,
+		NO_RECOIL = if moveGuard and moveGuard.NO_RECOIL ~= nil then moveGuard.NO_RECOIL else gDef.NO_RECOIL,
+		GUARD_BACK = {
+			DISTANCE = if gbRaw and gbRaw.DISTANCE ~= nil then gbRaw.DISTANCE else gDef.GUARD_BACK.DISTANCE,
+			HEIGHT = if gbRaw and gbRaw.HEIGHT ~= nil then gbRaw.HEIGHT else gDef.GUARD_BACK.HEIGHT,
+			DURATION = if gbRaw and gbRaw.DURATION ~= nil then gbRaw.DURATION else gDef.GUARD_BACK.DURATION,
+			DIRECTION_MODE = if gbRaw and gbRaw.DIRECTION_MODE ~= nil then gbRaw.DIRECTION_MODE else gDef.GUARD_BACK.DIRECTION_MODE,
+			ANGLE_DEG = if gbRaw and gbRaw.ANGLE_DEG ~= nil then gbRaw.ANGLE_DEG else gDef.GUARD_BACK.ANGLE_DEG,
+		},
+		ATTACKER_PUSHBACK = {
+			DISTANCE = if apRaw and apRaw.DISTANCE ~= nil then apRaw.DISTANCE else gDef.ATTACKER_PUSHBACK.DISTANCE,
+			HEIGHT = if apRaw and apRaw.HEIGHT ~= nil then apRaw.HEIGHT else gDef.ATTACKER_PUSHBACK.HEIGHT,
+			DURATION = if apRaw and apRaw.DURATION ~= nil then apRaw.DURATION else gDef.ATTACKER_PUSHBACK.DURATION,
+			DIRECTION_MODE = if apRaw and apRaw.DIRECTION_MODE ~= nil then apRaw.DIRECTION_MODE else gDef.ATTACKER_PUSHBACK.DIRECTION_MODE,
+			ANGLE_DEG = if apRaw and apRaw.ANGLE_DEG ~= nil then apRaw.ANGLE_DEG else gDef.ATTACKER_PUSHBACK.ANGLE_DEG,
+		},
+	}
 end
 
 return CombatConfig

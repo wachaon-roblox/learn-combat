@@ -21,6 +21,7 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local ServerStorage = game:GetService("ServerStorage")
 local StarterPlayer = game:GetService("StarterPlayer")
 
 -- モジュールスクリプトの取得
@@ -41,6 +42,14 @@ if not dashEvent or not dashEvent:IsA("RemoteEvent") then
 	remoteEvent.Name = "DashStaminaEvent"
 	remoteEvent.Parent = remotesFolder
 	dashEvent = remoteEvent
+end
+
+local staminaModifyEvent = ServerStorage:FindFirstChild("CombatStaminaModify") :: BindableEvent
+if not staminaModifyEvent or not staminaModifyEvent:IsA("BindableEvent") then
+	local bindable = Instance.new("BindableEvent")
+	bindable.Name = "CombatStaminaModify"
+	bindable.Parent = ServerStorage
+	staminaModifyEvent = bindable
 end
 
 -- 定数
@@ -146,6 +155,54 @@ dashEvent.OnServerEvent:Connect(function(player: Player, requestedStamina: any)
 			player:SetAttribute("IsBurnout", true)
 		else
 			player:SetAttribute("Stamina", clamped)
+		end
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- サーバー内（CombatServer 等）からの攻撃ヒット回復・被弾減少処理
+--------------------------------------------------------------------------------
+staminaModifyEvent.Event:Connect(function(player: Player, delta: any)
+	if typeof(player) ~= "Instance" or not player:IsA("Player") then
+		return
+	end
+	if player:GetAttribute("IsLoggedIn") ~= true then
+		return
+	end
+
+	-- ポーション等による即時全回復（バーンアウトも即時解除）
+	if delta == "FullRecover" then
+		resetPlayerStamina(player)
+		return
+	end
+
+	if typeof(delta) ~= "number" or delta == 0 then
+		return
+	end
+
+	local state = playerStates[player]
+	if not state or state.IsBurnout then
+		-- バーンアウト中は攻撃ヒットによる回復も無効、被弾減少も既に 0 のため処理不要
+		return
+	end
+
+	local currentAttr = player:GetAttribute("Stamina")
+	local currentStamina = if typeof(currentAttr) == "number" then currentAttr else STAMINA_CFG.INITIAL_STAMINA
+	if delta > 0 then
+		local nextVal = math.min(STAMINA_CFG.MAX_STAMINA, currentStamina + delta)
+		player:SetAttribute("Stamina", nextVal)
+	else
+		local nextVal = math.max(0, currentStamina + delta)
+		state.LastConsumeTime = os.clock()
+		if nextVal <= 0 then
+			state.IsBurnout = true
+			state.Burnout = 0
+			player:SetAttribute("Stamina", 0)
+			player:SetAttribute("burnout", 0)
+			player:SetAttribute("Burnout", 0)
+			player:SetAttribute("IsBurnout", true)
+		else
+			player:SetAttribute("Stamina", nextVal)
 		end
 	end
 end)

@@ -398,14 +398,31 @@ local function updateCamera(dt: number)
 		State.Yaw += applyYaw
 	end
 
-	-- 3. キャラクター（HumanoidRootPart）の向きをカメラの水平角に合わせる
-	-- (スプリント中は CombatClient が進行方向へ向けるため上書きをスキップ)
+	-- 3. キャラクター（HumanoidRootPart）の向き制御を一元化
+	-- ・スプリント中 (IsSprinting == true): 進行方向 (MoveDirection) へ向ける
+	-- ・通常移動中: カメラの水平角 (State.Yaw) へ向ける
+	-- ・タックル／ボディスラム／掴まれ／被弾硬直中: 戦闘側が制御するため上書きをスキップ
 	local isSprinting = LocalPlayer:GetAttribute("IsSprinting") == true
-	if not isSprinting and not humanoid.Sit and not humanoid.PlatformStand then
+		or character:GetAttribute("IsSprinting") == true
+	local suppressFacing = character:GetAttribute("IsTackling") == true
+		or character:GetAttribute("IsTacklePostWalking") == true
+		or character:GetAttribute("IsBodySlamming") == true
+		or character:GetAttribute("IsGrabbed") == true
+		or character:GetAttribute("IsStunned") == true
+	if not suppressFacing and not humanoid.Sit and not humanoid.PlatformStand then
 		humanoid.AutoRotate = false
 		local rootCFrame = rootPart.CFrame
-		local targetCFrame = CFrame.new(rootCFrame.Position) * CFrame.Angles(0, State.Yaw, 0)
-		rootPart.CFrame = rootCFrame:Lerp(targetCFrame, math.clamp(dt * 25, 0, 1))
+		if isSprinting then
+			local moveDir = humanoid.MoveDirection
+			local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z)
+			if flatDir.Magnitude > 0.05 then
+				local targetCFrame = CFrame.lookAt(rootCFrame.Position, rootCFrame.Position + flatDir.Unit)
+				rootPart.CFrame = rootCFrame:Lerp(targetCFrame, math.clamp(dt * 25, 0, 1))
+			end
+		else
+			local targetCFrame = CFrame.new(rootCFrame.Position) * CFrame.Angles(0, State.Yaw, 0)
+			rootPart.CFrame = rootCFrame:Lerp(targetCFrame, math.clamp(dt * 25, 0, 1))
+		end
 	end
 
 	-- 4. カメラの回転行列

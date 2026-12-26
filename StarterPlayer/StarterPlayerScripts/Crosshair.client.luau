@@ -4,7 +4,7 @@
 
 	【機能概要】
 	- 画面中央に配置される高精度ベクター型クロスヘア（カメラモード連動）
-	- 格闘モード（melee）: 従来の中央ドット + 4分割の円弧（サークルブラケット）を維持
+	- 格闘モード（melee）: 中央の点（マゼンタ本体＋黒縁取り）のみ表示
 	- 射撃モード（range）／狙撃モード（sniper）:
 	  - 中央ドット（4px + 外側1px黒枠）
 	  - 矩形領域の4隅を表す L 字コーナーブラケット（4個・本体2px + 外側1px黒枠）
@@ -148,16 +148,13 @@ local function createFlatRect(name: string, parent: Instance, color: Color3, zIn
 end
 
 --------------------------------------------------------------------------------
--- 格闘モード（melee）クロスヘア描画（従来の円弧＋中央ドットを維持）
+-- 格闘モード（melee）クロスヘア描画（中央の点のみ）
 --------------------------------------------------------------------------------
 
 local function renderMeleeCrosshair()
 	local currentSize = CONFIG.Size
-	local radius = currentSize * CONFIG.RadiusRatio
-	local arcSpan = (360 - (CONFIG.GapAngle * 4)) / 4
 	local outlineFolder: Folder
 	local fillFolder: Folder
-	local arcCenters = { 45, 135, 225, 315 }
 	local dotOutline: Frame
 	local outlineDotSize: number
 	local dotOutlineCorner: UICorner
@@ -175,54 +172,7 @@ local function renderMeleeCrosshair()
 	fillFolder.Name = "FillLayer"
 	fillFolder.Parent = meleeGroup
 
-	-- 4つの円弧の中心角度（右上:45°, 右下:135°, 左下:225°, 左上:315°）
-	for _, centerDeg in ipairs(arcCenters) do
-		local startDeg = centerDeg - (arcSpan / 2)
-		local endDeg = centerDeg + (arcSpan / 2)
-		local stepDeg = (endDeg - startDeg) / (CONFIG.SegmentsPerArc - 1)
-		local stepRad = math.rad(stepDeg)
-		local segmentLength = (radius * stepRad) * 1.35
-
-		for i = 0, CONFIG.SegmentsPerArc - 1 do
-			local currentDeg = startDeg + (i * stepDeg)
-			local rad = math.rad(currentDeg)
-			local posX = math.cos(rad) * radius
-			local posY = math.sin(rad) * radius
-
-			-- 1. 黒の縁取りセグメント（背面）
-			local outlineSeg = Instance.new("Frame")
-			outlineSeg.AnchorPoint = Vector2.new(0.5, 0.5)
-			outlineSeg.Position = UDim2.new(0.5, posX, 0.5, posY)
-			outlineSeg.Size = UDim2.fromOffset(
-				segmentLength + (CONFIG.OutlineThickness * 2),
-				CONFIG.ArcThickness + (CONFIG.OutlineThickness * 2)
-			)
-			outlineSeg.Rotation = currentDeg + 90
-			outlineSeg.BackgroundColor3 = CONFIG.OutlineColor
-			outlineSeg.BorderSizePixel = 0
-
-			local outlineCorner = Instance.new("UICorner")
-			outlineCorner.CornerRadius = UDim.new(1, 0)
-			outlineCorner.Parent = outlineSeg
-			outlineSeg.Parent = outlineFolder
-
-			-- 2. マゼンタの塗りセグメント（前面）
-			local fillSeg = Instance.new("Frame")
-			fillSeg.AnchorPoint = Vector2.new(0.5, 0.5)
-			fillSeg.Position = UDim2.new(0.5, posX, 0.5, posY)
-			fillSeg.Size = UDim2.fromOffset(segmentLength, CONFIG.ArcThickness)
-			fillSeg.Rotation = currentDeg + 90
-			fillSeg.BackgroundColor3 = CONFIG.Color
-			fillSeg.BorderSizePixel = 0
-
-			local fillCorner = Instance.new("UICorner")
-			fillCorner.CornerRadius = UDim.new(1, 0)
-			fillCorner.Parent = fillSeg
-			fillSeg.Parent = fillFolder
-		end
-	end
-
-	-- 3. 中央ドットの描画
+	-- 中央ドットの描画（縁取り＋本体）
 	dotOutline = Instance.new("Frame")
 	dotOutline.Name = "CenterDotOutline"
 	dotOutline.AnchorPoint = Vector2.new(0.5, 0.5)

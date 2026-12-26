@@ -4,11 +4,20 @@
 -- サービスの取得
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerStorage = game:GetService("ServerStorage")
 
 -- モジュールスクリプトの取得
 local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
 
 -- 親オブジェクト経由の取得
+local requestRespawnEvent = ServerStorage:FindFirstChild("RequestPlayerRespawn") :: BindableEvent
+if not requestRespawnEvent or not requestRespawnEvent:IsA("BindableEvent") then
+	local bindable = Instance.new("BindableEvent")
+	bindable.Name = "RequestPlayerRespawn"
+	bindable.Parent = ServerStorage
+	requestRespawnEvent = bindable
+end
+
 local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes") :: Folder
 if not remotesFolder or not remotesFolder:IsA("Folder") then
 	local folder = Instance.new("Folder")
@@ -170,6 +179,9 @@ local function setupPlayer(player: Player)
 			task.delay(Players.RespawnTime, function()
 				local stateAfterDelay = playerStates[player]
 				if stateAfterDelay and stateAfterDelay.loggedIn and player.Parent then
+					if player:GetAttribute("SuppressAutoRespawn") == true then
+						return
+					end
 					spawnWithOwnAvatar(player)
 				end
 			end)
@@ -199,5 +211,14 @@ requestLoginEvent.OnServerEvent:Connect(function(player: Player)
 
 	state.loggedIn = true
 	player:SetAttribute("IsLoggedIn", true)
+	spawnWithOwnAvatar(player)
+end)
+
+requestRespawnEvent.Event:Connect(function(player: Player)
+	local state = playerStates[player]
+	if not state or not state.loggedIn or not player.Parent then
+		return
+	end
+	player:SetAttribute("SuppressAutoRespawn", false)
 	spawnWithOwnAvatar(player)
 end)

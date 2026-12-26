@@ -37,6 +37,7 @@ export type AntiRangedTactic =
 	"GuardAdvance"
 	| "RushSlashSkill"
 	| "RushDashAttack"
+	| "RushTackle"
 	| "GunShieldFire"
 	| "ClassicBehavior"
 
@@ -44,14 +45,20 @@ export type NpcCombatHooks = {
 	startNpcHitbox: (npcModel: Model, hitKey: string, attackToken: number, timeScale: number?) -> (),
 	startNpcBreakShotHitbox: ((npcModel: Model, targetChar: Model, attackToken: number) -> ())?,
 	startNpcJumpSlashHitbox: ((npcModel: Model, attackToken: number) -> ())?,
+	startNpcTackleHitbox: ((npcModel: Model, attackToken: number) -> ())?,
+	startNpcBodySlamGrab: ((npcModel: Model, attackToken: number) -> ())?,
+	cleanupNpcBodySlam: ((npcModel: Model, aborted: boolean) -> ())?,
 	fireNpcRangedShot: ((npcModel: Model, muzzlePos: Vector3, unitDir: Vector3) -> ())?,
 	setNpcSwordVisible: ((npcModel: Model, visible: boolean) -> ())?,
+	setNpcShieldVisible: ((npcModel: Model, visible: boolean) -> ())?,
 	consumeHeartbreak: ((targetModel: Model) -> ())?,
 	holdTargetForBreakShot: ((targetModel: Model, holdDuration: number) -> ())?,
 	broadcastNpcSlash: (npcModel: Model, step: number) -> (),
 	broadcastNpcDashAttack: ((npcModel: Model, dirKey: string) -> ())?,
 	broadcastNpcBreakShot: ((npcModel: Model) -> ())?,
 	broadcastNpcSlashSkill: ((npcModel: Model) -> ())?,
+	broadcastNpcTackle: ((npcModel: Model) -> ())?,
+	broadcastNpcDropKick: ((npcModel: Model) -> ())?,
 	broadcastNpcJumpSlashStart: ((npcModel: Model) -> ())?,
 	broadcastNpcJumpSlashLand: ((npcModel: Model) -> ())?,
 	broadcastNpcDodge: ((npcModel: Model, invincibleDuration: number) -> ())?,
@@ -95,6 +102,10 @@ type NpcAgent = {
 	parryTrack: AnimationTrack?,
 	breakShotTrack: AnimationTrack?,
 	slashSkillTrack: AnimationTrack?,
+	tackleTrack: AnimationTrack?,
+	dropKickTrack: AnimationTrack?,
+	bodySlamGrabTrack: AnimationTrack?,
+	bodySlamThrowTrack: AnimationTrack?,
 	jumpSlashTrack: AnimationTrack?,
 	slashTracks: { [number]: AnimationTrack },
 	dodgeTracks: { [string]: AnimationTrack },
@@ -107,6 +118,10 @@ type NpcAgent = {
 	isActivated: boolean,
 	isCounterCombo3Dummy: boolean,
 	isPurpleRanged: boolean,
+	isMapEnemy: boolean,
+	isKingBoss: boolean,
+	towerId: string?,
+	assignedSkill: "None" | "Tackle" | "SlashSkill" | "BodySlam" | "All",
 	purpleInMeleeMode: boolean,
 	purplePhase: "Fire" | "Guard",
 	purplePhaseUntil: number,
@@ -117,6 +132,10 @@ type NpcAgent = {
 		| "ApproachGuard"
 		| "Slashing"
 		| "SlashSkilling"
+		| "Tackling"
+		| "TacklePostWalking"
+		| "DropKicking"
+		| "BodySlamming"
 		| "JumpSlashing"
 		| "Kicking"
 		| "Parrying"
@@ -141,6 +160,17 @@ type NpcAgent = {
 	slashDodgeCancelUntil: number,
 	plannedSlashCancelAt: number,
 	slashSkillCooldownUntil: number,
+	slashSkillSuperArmorEndAt: number,
+	tackleCooldownUntil: number,
+	tackleEndAt: number,
+	tacklePostWalkEndAt: number,
+	tackleDirXZ: Vector3,
+	tackleWantDropKick: boolean,
+	tackleMoveAtt: Attachment?,
+	tackleMoveVel: LinearVelocity?,
+	dropKickSuperArmorEndAt: number,
+	bodySlamCooldownUntil: number,
+	bodySlamThrowing: boolean,
 	plannedSkillCancelAt: number,
 	plannedRecoilSkillCancelAt: number,
 	skillCancelUntil: number,
@@ -166,6 +196,8 @@ type NpcAgent = {
 	isRecoilStunned: boolean,
 	plannedRecoilCancelAt: number,
 	dodgeDirKey: string,
+	dodgeStartPos: Vector3,
+	dodgeMoveDirXZ: Vector3,
 	dodgeEndTime: number,
 	dodgeCooldownUntil: number,
 	invincibleUntil: number,
@@ -456,11 +488,44 @@ local function canNpcUseDodge(agent: NpcAgent, curNow: number): boolean
 	return true
 end
 
+local function stopNpcTackleMove(agent: NpcAgent)
+	if agent.tackleMoveVel then
+		if agent.tackleMoveVel.Parent then
+			agent.tackleMoveVel:Destroy()
+		end
+		agent.tackleMoveVel = nil
+	end
+	if agent.tackleMoveAtt then
+		if agent.tackleMoveAtt.Parent then
+			agent.tackleMoveAtt:Destroy()
+		end
+		agent.tackleMoveAtt = nil
+	end
+	if agent.rootPart.Parent then
+		local v = agent.rootPart.AssemblyLinearVelocity
+		agent.rootPart.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+	end
+end
+
 local function canNpcUseSlashSkill(agent: NpcAgent, curNow: number): boolean
-	if agent.isCounterCombo3Dummy then
+	if agent.isCounterCombo3Dummy or agent.isPurpleRanged or (agent.assignedSkill ~= "SlashSkill" and agent.assignedSkill ~= "All") then
 		return false
 	end
 	return curNow >= agent.slashSkillCooldownUntil
+end
+
+local function canNpcUseTackle(agent: NpcAgent, curNow: number): boolean
+	if agent.isCounterCombo3Dummy or agent.isPurpleRanged or (agent.assignedSkill ~= "Tackle" and agent.assignedSkill ~= "All") then
+		return false
+	end
+	return curNow >= agent.tackleCooldownUntil
+end
+
+local function canNpcUseBodySlam(agent: NpcAgent, curNow: number): boolean
+	if agent.isCounterCombo3Dummy or agent.isPurpleRanged or (agent.assignedSkill ~= "BodySlam" and agent.assignedSkill ~= "All") then
+		return false
+	end
+	return curNow >= agent.bodySlamCooldownUntil
 end
 
 local function isPlayerTargetInRangedMode(targetChar: Model): boolean
@@ -611,6 +676,9 @@ local function pickAntiRangedTactic(agent: NpcAgent, curNow: number): AntiRanged
 	if canNpcUseSlashSkill(agent, curNow) then
 		table.insert(candidates, "RushSlashSkill")
 	end
+	if canNpcUseTackle(agent, curNow) then
+		table.insert(candidates, "RushTackle")
+	end
 	if canNpcUseDodge(agent, curNow) then
 		table.insert(candidates, "RushDashAttack")
 	end
@@ -657,9 +725,18 @@ local function findNearestPlayerTarget(agent: NpcAgent): (Model?, BasePart?, num
 		end
 		local diff = Vector3.new(root.Position.X - myPos.X, 0, root.Position.Z - myPos.Z)
 		local dist = diff.Magnitude
-		local maxRange = if isPlayerTargetInRangedMode(char) or agent.isActivated or agent.isPurpleRanged
-			then math.max(aiCfg.DETECT_RANGE, aiCfg.RANGED_DETECT_RANGE)
-			else aiCfg.DETECT_RANGE
+		local maxRange: number
+		if agent.isKingBoss then
+			maxRange = if agent.isActivated then CombatConfig.THREE_LANE_MATCH.KING_CHASE_RANGE else 0
+		elseif agent.isMapEnemy then
+			maxRange = if agent.isActivated
+				then CombatConfig.THREE_LANE_MATCH.ACTIVATED_CHASE_RANGE
+				else CombatConfig.THREE_LANE_MATCH.TOWER_AGGRO_RANGE
+		else
+			maxRange = if isPlayerTargetInRangedMode(char) or agent.isActivated or agent.isPurpleRanged
+				then math.max(aiCfg.DETECT_RANGE, aiCfg.RANGED_DETECT_RANGE)
+				else aiCfg.DETECT_RANGE
+		end
 		if dist <= maxRange and dist < bestDist then
 			bestDist = dist
 			bestChar = char
@@ -759,6 +836,12 @@ local function updateNpcLunge(agent: NpcAgent, curNow: number, dt: number, targe
 		stopNpcLunge(agent)
 		return
 	end
+	if agent.state == "Dodging" and agent.rootPart.Parent then
+		local curVel = agent.rootPart.AssemblyLinearVelocity
+		if curVel.Y > 0 then
+			agent.rootPart.AssemblyLinearVelocity = Vector3.new(curVel.X, 0, curVel.Z)
+		end
+	end
 	if lunge.stoppedOnContact or elapsed < lunge.startDelay or lunge.lungeDuration <= 0 or lunge.totalDistance <= 0 then
 		lunge.linearVelocity.PlaneVelocity = Vector2.zero
 		return
@@ -774,6 +857,9 @@ local function updateNpcLunge(agent: NpcAgent, curNow: number, dt: number, targe
 			local stepDist = if lunge.skipTargetStopper
 				then rawDist
 				else clampNpcLungeStep(agent, lunge.directionXZ, rawDist, targetRoot)
+			if agent.state == "Dodging" and not lunge.skipTargetStopper and stepDist < rawDist - 1e-4 then
+				lunge.stoppedOnContact = true
+			end
 			local v = lunge.directionXZ * (stepDist / safeDt)
 			lunge.linearVelocity.PlaneVelocity = Vector2.new(v.X, v.Z)
 		else
@@ -788,6 +874,9 @@ local function updateNpcLunge(agent: NpcAgent, curNow: number, dt: number, targe
 		local stepDist = if lunge.skipTargetStopper
 			then rawDist
 			else clampNpcLungeStep(agent, lunge.directionXZ, rawDist, targetRoot)
+		if agent.state == "Dodging" and not lunge.skipTargetStopper and stepDist < rawDist - 1e-4 then
+			lunge.stoppedOnContact = true
+		end
 		local v = lunge.directionXZ * (stepDist / safeDt)
 		lunge.linearVelocity.PlaneVelocity = Vector2.new(v.X, v.Z)
 	end
@@ -1232,9 +1321,11 @@ local function startNpcSlashSkill(agent: NpcAgent, faceDirXZ: Vector3, now: numb
 	agent.slashWindowEndAt = now + hitCfg.ACTIVE_END / FRAME_RATE
 	agent.attackEndTime = now + lockDuration
 	agent.slashSkillCooldownUntil = now + skillCfg.COOLDOWN / FRAME_RATE
+	agent.slashSkillSuperArmorEndAt = now + hitCfg.ACTIVE_START / FRAME_RATE
 
 	agent.model:SetAttribute("IsSlashing", true)
 	agent.model:SetAttribute("IsSlashSkilling", true)
+	agent.model:SetAttribute("IsSlashSkillSuperArmor", true)
 	agent.model:SetAttribute("IsJumpSlashing", false)
 	agent.model:SetAttribute("IsKicking", false)
 	agent.model:SetAttribute("IsParrying", false)
@@ -1269,6 +1360,17 @@ local function startNpcSlashSkill(agent: NpcAgent, faceDirXZ: Vector3, now: numb
 		end)
 	end
 
+	-- 攻撃判定発生（20F = ACTIVE_START）到達でスラッシュのスーパーアーマーを解除する
+	task.delay(hitCfg.ACTIVE_START / FRAME_RATE, function()
+		if not agent.dead and agent.attackToken == token and agent.slashSkillToken == mySkillToken then
+			agent.slashSkillSuperArmorEndAt = 0
+			if agent.model.Parent then
+				agent.model:SetAttribute("IsSlashSkillSuperArmor", false)
+	agent.model:SetAttribute("IsDashUppercutSuperArmor", false)
+			end
+		end
+	end)
+
 	startNpcLungeCustom(
 		agent,
 		faceDirXZ,
@@ -1287,6 +1389,156 @@ local function startNpcSlashSkill(agent: NpcAgent, faceDirXZ: Vector3, now: numb
 		hooks.startNpcHitbox(agent.model, skillCfg.HIT_KEY, token)
 		if hooks.broadcastNpcSlashSkill then
 			hooks.broadcastNpcSlashSkill(agent.model)
+		end
+	end
+end
+
+-- 格闘スキル「タックル」（盾を前に掲げ 50 スタッド疾走・20ダメージ＋吹っ飛び＋3倍ガードバック・走り切り後 60F 歩き）
+local function startNpcTackle(agent: NpcAgent, faceDirXZ: Vector3, now: number)
+	local tackleCfg = CombatConfig.TACKLE_SKILL
+	local aiCfg = CombatConfig.NPC_AI_SETTINGS
+	local runDuration = CombatConfig.getTackleRunDuration()
+	local fadeTime = tackleCfg.FADE_TIME / FRAME_RATE
+	local token: number
+	local att: Attachment
+	local lv: LinearVelocity
+
+	setNpcGunShieldStance(agent, false)
+	setNpcGuard(agent, false)
+	stopNpcLocomotion(agent, fadeTime)
+	stopNpcLunge(agent)
+	stopNpcTackleMove(agent)
+	if hooks and hooks.stopHitReaction then
+		hooks.stopHitReaction(agent.model, fadeTime)
+	end
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
+
+	agent.attackToken += 1
+	token = agent.attackToken
+	agent.dodgeToken += 1
+	agent.invincibleUntil = 0
+	agent.dodgeEndTime = 0
+	agent.plannedDashAttackAt = 0
+	agent.state = "Tackling"
+	agent.comboStep = 0
+	agent.isSuddenMidCombo = false
+	agent.comboLandedHit = false
+	agent.slashWindowEndAt = 0
+	agent.plannedSlashCancelAt = 0
+	agent.plannedSkillCancelAt = 0
+	agent.plannedRecoilSkillCancelAt = 0
+	agent.skillCancelUntil = 0
+	agent.tackleDirXZ = faceDirXZ
+	agent.tackleEndAt = now + runDuration
+	agent.tacklePostWalkEndAt = 0
+	agent.tackleCooldownUntil = now + tackleCfg.COOLDOWN / FRAME_RATE
+	agent.tackleWantDropKick = (math.random() < aiCfg.TACKLE_DROPKICK_CHANCE)
+
+	agent.model:SetAttribute("IsSlashing", false)
+	agent.model:SetAttribute("IsSlashSkilling", false)
+	agent.model:SetAttribute("IsTackling", true)
+	agent.model:SetAttribute("IsTacklePostWalking", false)
+	agent.model:SetAttribute("IsDropKicking", false)
+	agent.model:SetAttribute("IsKicking", false)
+	agent.model:SetAttribute("IsParrying", false)
+	agent.model:SetAttribute("IsDodging", false)
+	agent.model:SetAttribute("IsInvincible", false)
+	agent.model:SetAttribute("IsRetreating", false)
+	agent.model:SetAttribute("ComboStep", 0)
+	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
+
+	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+		agent.activeAttackTrack:Stop(fadeTime)
+	end
+	if agent.tackleTrack then
+		agent.tackleTrack:Play(fadeTime, 1, tackleCfg.PLAYBACK_SPEED)
+		agent.tackleTrack:AdjustSpeed(tackleCfg.PLAYBACK_SPEED)
+		agent.activeAttackTrack = agent.tackleTrack
+	end
+
+	att = Instance.new("Attachment")
+	att.Name = "NpcTackleAttachment"
+	att.Parent = agent.rootPart
+	lv = Instance.new("LinearVelocity")
+	lv.Name = "NpcTackleVelocity"
+	lv.Attachment0 = att
+	lv.RelativeTo = Enum.ActuatorRelativeTo.World
+	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+	lv.PrimaryTangentAxis = Vector3.new(1, 0, 0)
+	lv.SecondaryTangentAxis = Vector3.new(0, 0, 1)
+	lv.MaxForce = math.huge
+	lv.PlaneVelocity = Vector2.new(faceDirXZ.X * tackleCfg.RUN_SPEED, faceDirXZ.Z * tackleCfg.RUN_SPEED)
+	lv.Parent = agent.rootPart
+	agent.tackleMoveAtt = att
+	agent.tackleMoveVel = lv
+
+	if hooks then
+		if hooks.startNpcTackleHitbox then
+			hooks.startNpcTackleHitbox(agent.model, token)
+		end
+		if hooks.broadcastNpcTackle then
+			hooks.broadcastNpcTackle(agent.model)
+		end
+	end
+end
+
+-- タックル派生「ドロップキック」（50ダメージ＋吹っ飛び＋3倍ガードバック＋同一相手ヒット可）
+local function startNpcDropKick(agent: NpcAgent, faceDirXZ: Vector3, now: number)
+	local dropCfg = CombatConfig.DROP_KICK
+	local lockDuration = CombatConfig.getDropKickMoveLockDuration()
+	local fadeTime = dropCfg.FADE_TIME / FRAME_RATE
+	local token: number
+
+	stopNpcTackleMove(agent)
+	setNpcGunShieldStance(agent, false)
+	setNpcGuard(agent, false)
+	stopNpcLocomotion(agent, fadeTime)
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
+
+	agent.attackToken += 1
+	token = agent.attackToken
+	agent.state = "DropKicking"
+	agent.tackleEndAt = 0
+	agent.tacklePostWalkEndAt = 0
+	agent.tackleWantDropKick = false
+	agent.dropKickSuperArmorEndAt = now + CombatConfig.getDropKickSuperArmorDuration()
+	agent.attackEndTime = now + lockDuration
+
+	agent.model:SetAttribute("IsTackling", false)
+	agent.model:SetAttribute("IsTacklePostWalking", false)
+	agent.model:SetAttribute("IsDropKicking", true)
+	agent.model:SetAttribute("IsDropKickSuperArmor", true)
+	agent.model:SetAttribute("IsKicking", true)
+	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
+
+	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+		agent.activeAttackTrack:Stop(fadeTime)
+	end
+	if agent.dropKickTrack then
+		agent.dropKickTrack:Play(fadeTime, 1, 1)
+		agent.dropKickTrack:AdjustSpeed(1)
+		agent.activeAttackTrack = agent.dropKickTrack
+	end
+
+	startNpcLungeCustom(
+		agent,
+		faceDirXZ,
+		now,
+		dropCfg.LUNGE_START_DELAY / FRAME_RATE,
+		CombatConfig.getDropKickLungeDuration(),
+		lockDuration,
+		dropCfg.LUNGE_DISTANCE,
+		dropCfg.LUNGE_EASING_STYLE,
+		dropCfg.LUNGE_EASING_DIRECTION,
+		false
+	)
+
+	if hooks then
+		hooks.startNpcHitbox(agent.model, dropCfg.HIT_KEY, token)
+		if hooks.broadcastNpcDropKick then
+			hooks.broadcastNpcDropKick(agent.model)
 		end
 	end
 end
@@ -1380,6 +1632,8 @@ local function startNpcDodge(agent: NpcAgent, dirKey: string, faceDirXZ: Vector3
 	myDodgeToken = agent.dodgeToken
 	agent.state = "Dodging"
 	agent.dodgeDirKey = dirKey
+	agent.dodgeStartPos = agent.rootPart.Position
+	agent.dodgeMoveDirXZ = stepDirXZ
 	agent.dodgeEndTime = now + dodgeDuration
 	agent.invincibleUntil = now + invincibleDuration
 	agent.dodgeCooldownUntil = now + (dodgeCfg.COOLDOWN + aiCfg.DODGE_COOLDOWN_EXTRA) / FRAME_RATE
@@ -1421,7 +1675,12 @@ local function startNpcDodge(agent: NpcAgent, dirKey: string, faceDirXZ: Vector3
 	end
 	dodgeTrack = agent.dodgeTracks[dirKey] or agent.dodgeTracks.Forward
 	if dodgeTrack then
-		dodgeTrack:Play(fadeTime, 1, 1)
+		local trackLen = dodgeTrack.Length
+		local playSpeed = if trackLen > 0 and dodgeDuration > 0
+			then math.clamp(trackLen / dodgeDuration, 0.35, 1.5)
+			else 1
+		dodgeTrack:Play(fadeTime, 1, playSpeed)
+		dodgeTrack:AdjustSpeed(playSpeed)
 		agent.activeAttackTrack = dodgeTrack
 	end
 
@@ -1435,7 +1694,7 @@ local function startNpcDodge(agent: NpcAgent, dirKey: string, faceDirXZ: Vector3
 		dodgeCfg.DISTANCE,
 		dodgeCfg.EASING_STYLE,
 		dodgeCfg.EASING_DIRECTION,
-		true
+		false
 	)
 
 	if hooks and hooks.broadcastNpcDodge then
@@ -1456,8 +1715,19 @@ local function startNpcDashAttack(agent: NpcAgent, dirKey: string, faceDirXZ: Ve
 	local hitCfg = CombatConfig.getHitboxConfig(dashCfg.HIT_KEY)
 	local lockDuration = CombatConfig.getDashAttackMoveLockDuration(dirKey)
 	local fadeTime = dashCfg.FADE_TIME / FRAME_RATE
+	local lungeDistance = dashCfg.LUNGE_DISTANCE
 	local token: number
 	local dashTrack: AnimationTrack?
+
+	if dashCfg.DODGE_RETURN_BONUS_DISTANCE ~= nil then
+		local deltaXZ = Vector3.new(
+			agent.rootPart.Position.X - agent.dodgeStartPos.X,
+			0,
+			agent.rootPart.Position.Z - agent.dodgeStartPos.Z
+		)
+		local dodgeTravelled = math.max(0, deltaXZ:Dot(agent.dodgeMoveDirXZ))
+		lungeDistance = dodgeTravelled + dashCfg.DODGE_RETURN_BONUS_DISTANCE
+	end
 
 	setNpcGunShieldStance(agent, false)
 	setNpcGuard(agent, false)
@@ -1489,10 +1759,19 @@ local function startNpcDashAttack(agent: NpcAgent, dirKey: string, faceDirXZ: Ve
 	agent.attackEndTime = now + lockDuration
 
 	agent.model:SetAttribute("IsSlashing", true)
+	agent.model:SetAttribute("IsDashUppercutSuperArmor", dirKey == "Backward")
 	agent.model:SetAttribute("IsKicking", false)
 	agent.model:SetAttribute("IsRetreating", false)
 	agent.model:SetAttribute("ComboStep", 0)
 	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
+
+	if dirKey == "Backward" then
+		task.delay(hitCfg.ACTIVE_START / FRAME_RATE, function()
+			if agent.attackToken == token and agent.model.Parent then
+				agent.model:SetAttribute("IsDashUppercutSuperArmor", false)
+			end
+		end)
+	end
 
 	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
 		agent.activeAttackTrack:Stop(fadeTime)
@@ -1516,7 +1795,7 @@ local function startNpcDashAttack(agent: NpcAgent, dirKey: string, faceDirXZ: Ve
 		dashCfg.LUNGE_START_DELAY / FRAME_RATE,
 		CombatConfig.getDashAttackLungeDuration(dirKey),
 		lockDuration,
-		dashCfg.LUNGE_DISTANCE,
+		lungeDistance,
 		dashCfg.LUNGE_EASING_STYLE,
 		dashCfg.LUNGE_EASING_DIRECTION,
 		false
@@ -1700,6 +1979,84 @@ local function pickNewFootwork(agent: NpcAgent, now: number)
 	end
 end
 
+-- 格闘投げ技スキル「ボディスラム」（剣＋盾非表示→ガード不能・ドッジ無敵貫通掴み→放物線ジャンプ→38F叩きつけ＆衝撃波・CT 900F）
+local function startNpcBodySlam(agent: NpcAgent, faceDirXZ: Vector3, now: number)
+	local slamCfg = CombatConfig.BODY_SLAM_SKILL
+	local grabDuration = CombatConfig.getBodySlamGrabDuration()
+	local fadeTime = slamCfg.FADE_TIME / FRAME_RATE
+	local token: number
+
+	setNpcGunShieldStance(agent, false)
+	setNpcGuard(agent, false)
+	stopNpcLocomotion(agent, fadeTime)
+	stopNpcLunge(agent)
+	stopNpcTackleMove(agent)
+	if hooks and hooks.stopHitReaction then
+		hooks.stopHitReaction(agent.model, fadeTime)
+	end
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
+
+	agent.attackToken += 1
+	token = agent.attackToken
+	agent.dodgeToken += 1
+	agent.invincibleUntil = 0
+	agent.dodgeEndTime = 0
+	agent.plannedDashAttackAt = 0
+	agent.state = "BodySlamming"
+	agent.bodySlamThrowing = false
+	agent.comboStep = 0
+	agent.isSuddenMidCombo = false
+	agent.comboLandedHit = false
+	agent.slashWindowEndAt = 0
+	agent.plannedSlashCancelAt = 0
+	agent.plannedSkillCancelAt = 0
+	agent.plannedRecoilSkillCancelAt = 0
+	agent.skillCancelUntil = 0
+	agent.attackEndTime = now + grabDuration
+	agent.bodySlamCooldownUntil = now + slamCfg.COOLDOWN / FRAME_RATE
+
+	agent.model:SetAttribute("IsSlashing", false)
+	agent.model:SetAttribute("IsSlashSkilling", false)
+	agent.model:SetAttribute("IsSlashSkillSuperArmor", false)
+	agent.model:SetAttribute("IsDashUppercutSuperArmor", false)
+	agent.model:SetAttribute("IsTackling", false)
+	agent.model:SetAttribute("IsTacklePostWalking", false)
+	agent.model:SetAttribute("IsDropKicking", false)
+	agent.model:SetAttribute("IsDropKickSuperArmor", false)
+	agent.model:SetAttribute("IsBodySlamming", true)
+	agent.model:SetAttribute("IsGrabSuperArmor", false)
+	agent.model:SetAttribute("IsKicking", false)
+	agent.model:SetAttribute("IsParrying", false)
+	agent.model:SetAttribute("IsDodging", false)
+	agent.model:SetAttribute("IsInvincible", false)
+	agent.model:SetAttribute("IsRetreating", false)
+	agent.model:SetAttribute("ComboStep", 0)
+	agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDirXZ)
+
+	if hooks then
+		if hooks.setNpcSwordVisible then
+			hooks.setNpcSwordVisible(agent.model, false)
+		end
+		if hooks.setNpcShieldVisible then
+			hooks.setNpcShieldVisible(agent.model, false)
+		end
+	end
+
+	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+		agent.activeAttackTrack:Stop(fadeTime)
+	end
+	if agent.bodySlamGrabTrack then
+		agent.bodySlamGrabTrack:Play(fadeTime, 1, 1)
+		agent.bodySlamGrabTrack:AdjustSpeed(1)
+		agent.activeAttackTrack = agent.bodySlamGrabTrack
+	end
+
+	if hooks and hooks.startNpcBodySlamGrab then
+		hooks.startNpcBodySlamGrab(agent.model, token)
+	end
+end
+
 local function cleanupAgent(model: Model)
 	local agent = agents[model]
 	if not agent then
@@ -1709,8 +2066,20 @@ local function cleanupAgent(model: Model)
 	agent.attackToken += 1
 	agent.slashSkillToken += 1
 	agent.slashWindowEndAt = 0
+	agent.slashSkillSuperArmorEndAt = 0
+	agent.bodySlamThrowing = false
+	if model.Parent then
+		model:SetAttribute("IsSlashSkillSuperArmor", false)
+	model:SetAttribute("IsDashUppercutSuperArmor", false)
+		model:SetAttribute("IsBodySlamming", false)
+		model:SetAttribute("IsGrabSuperArmor", false)
+	end
+	if hooks and hooks.cleanupNpcBodySlam then
+		hooks.cleanupNpcBodySlam(model, true)
+	end
 	setNpcGunShieldStance(agent, false)
 	stopNpcLunge(agent)
+	stopNpcTackleMove(agent)
 	if agent.heartbeatConn then
 		agent.heartbeatConn:Disconnect()
 		agent.heartbeatConn = nil
@@ -1937,14 +2306,39 @@ function CombatNpcAI.notifyPlayerSlash3(playerChar: Model)
 end
 
 -- プレイヤーの攻撃が敵 NPC にヒットしたときに戦闘 AI を起動する
--- （一度起動したら、その後のリスポーン・増員された敵も即座に行動を開始する）
-function CombatNpcAI.notifyPlayerHitNpc(_npcModel: Model?)
+-- ・3レーンマップのタワー配属敵: 同一 TowerId の敵全員を即座に攻撃態勢へ移行する（他タワー・練習場には影響しない）
+-- ・練習場の「敵」: 一度起動したらリスポーン・増員個体も即座に行動を開始する
+function CombatNpcAI.notifyPlayerHitNpc(npcModel: Model?)
+	if npcModel and npcModel:GetAttribute("IsThreeLaneMapEnemy") == true then
+		if npcModel:GetAttribute("IsKingBoss") == true then
+			if npcModel:GetAttribute("KingSealed") == true then
+				return
+			end
+			local kingAgent = agents[npcModel]
+			if kingAgent and not kingAgent.dead then
+				kingAgent.isActivated = true
+				kingAgent.model:SetAttribute("NpcActivated", true)
+			end
+			return
+		end
+		local towerId = npcModel:GetAttribute("TowerId")
+		for _, agent in agents do
+			if not agent.dead and agent.model.Parent and agent.isMapEnemy and not agent.isKingBoss then
+				if (towerId ~= nil and agent.towerId == towerId) or agent.model == npcModel then
+					agent.isActivated = true
+					agent.model:SetAttribute("NpcActivated", true)
+				end
+			end
+		end
+		return
+	end
+
 	if combatEngaged then
 		return
 	end
 	combatEngaged = true
 	for _, agent in agents do
-		if not agent.dead and agent.model.Parent then
+		if not agent.dead and agent.model.Parent and not agent.isMapEnemy then
 			agent.isActivated = true
 			agent.model:SetAttribute("NpcActivated", true)
 		end
@@ -2030,9 +2424,39 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 	if not agent or agent.dead then
 		return
 	end
+	-- ボディスラム投げ中のスーパーアーマー：中断させない
+	if model:GetAttribute("IsGrabSuperArmor") == true then
+		return
+	end
+	-- タックル疾走中・ドロップキック着地前・スラッシュ判定発生前（0F〜20F）・後方ダッシュ攻撃判定発生前（0F〜22F）のスーパーアーマー：JG弾かれ以外は中断させない
+	if
+		(
+			model:GetAttribute("IsTackling") == true
+			or model:GetAttribute("IsDropKickSuperArmor") == true
+			or model:GetAttribute("IsSlashSkillSuperArmor") == true
+			or model:GetAttribute("IsDashUppercutSuperArmor") == true
+		)
+		and hitKey ~= "JustRecoil"
+	then
+		return
+	end
 	-- ブレイクショット発動中は吹っ飛び以外の通常反撃で中断させない（スーパーアーマー）
 	if agent.state == "BreakShotting" and hitKey ~= "BreakShot" and hitKey ~= "BackFollowup" then
 		return
+	end
+	-- ボディスラム掴み空振り中に中断された場合は武器・盾を再表示する
+	if agent.state == "BodySlamming" then
+		agent.bodySlamThrowing = false
+		agent.alignOrientation.Enabled = true
+		model:SetAttribute("IsBodySlamming", false)
+		if hooks then
+			if hooks.setNpcSwordVisible then
+				hooks.setNpcSwordVisible(model, true)
+			end
+			if hooks.setNpcShieldVisible then
+				hooks.setNpcShieldVisible(model, true)
+			end
+		end
 	end
 
 	local now = os.clock()
@@ -2043,11 +2467,16 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 	agent.attackToken += 1 -- 実行中の当たり判定を即座に中断
 	agent.dodgeToken += 1
 	agent.slashSkillToken += 1
+	agent.slashSkillSuperArmorEndAt = 0
 	agent.stunToken += 1
 	local myStunToken = agent.stunToken
-	-- 被弾側で設定された吹っ飛び向き（仰向け／うつ伏せ）を AlignOrientation が元の向きへ引き戻さないよう同期する
+	-- 被弾側で設定された吹っ飛び向き（仰向け／うつ伏せ）を AlignOrientation が元の向きへ引き戻さないよう水平（Yawのみ）で同期する
 	if agent.rootPart.Parent then
-		agent.alignOrientation.CFrame = agent.rootPart.CFrame.Rotation
+		local look = agent.rootPart.CFrame.LookVector
+		local flatLook = Vector3.new(look.X, 0, look.Z)
+		if flatLook.Magnitude > 1e-4 then
+			agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, flatLook.Unit)
+		end
 	end
 	agent.invincibleUntil = 0
 	agent.dodgeEndTime = 0
@@ -2063,6 +2492,7 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 	agent.jumpSlashEndAt = 0
 	agent.jumpSlashHolding = false
 	stopNpcLunge(agent)
+	stopNpcTackleMove(agent)
 	setNpcGunShieldStance(agent, false)
 	setNpcGuard(agent, false)
 	stopNpcLocomotion(agent, 5 / FRAME_RATE)
@@ -2121,6 +2551,14 @@ function CombatNpcAI.onStunned(model: Model, stunDuration: number, hitKey: strin
 	agent.stunEndTime = now + stunDuration
 	agent.model:SetAttribute("IsSlashing", false)
 	agent.model:SetAttribute("IsSlashSkilling", false)
+	agent.model:SetAttribute("IsSlashSkillSuperArmor", false)
+	agent.model:SetAttribute("IsDashUppercutSuperArmor", false)
+	agent.model:SetAttribute("IsTackling", false)
+	agent.model:SetAttribute("IsTacklePostWalking", false)
+	agent.model:SetAttribute("IsDropKicking", false)
+	agent.model:SetAttribute("IsDropKickSuperArmor", false)
+	agent.model:SetAttribute("IsBodySlamming", false)
+	agent.model:SetAttribute("IsGrabSuperArmor", false)
 	agent.model:SetAttribute("IsJumpSlashing", false)
 	agent.model:SetAttribute("IsKicking", false)
 	agent.model:SetAttribute("IsParrying", false)
@@ -2239,6 +2677,7 @@ function CombatNpcAI.extendStunForBreakShot(model: Model, holdDuration: number)
 	agent.stunEndTime = math.max(agent.stunEndTime, now + holdDuration)
 
 	stopNpcLunge(agent)
+	stopNpcTackleMove(agent)
 	setNpcGunShieldStance(agent, false)
 	setNpcGuard(agent, false)
 	stopNpcLocomotion(agent, 0)
@@ -2250,6 +2689,10 @@ function CombatNpcAI.extendStunForBreakShot(model: Model, holdDuration: number)
 	end
 	agent.model:SetAttribute("IsSlashing", false)
 	agent.model:SetAttribute("IsSlashSkilling", false)
+	agent.model:SetAttribute("IsTackling", false)
+	agent.model:SetAttribute("IsTacklePostWalking", false)
+	agent.model:SetAttribute("IsDropKicking", false)
+	agent.model:SetAttribute("IsDropKickSuperArmor", false)
 	agent.model:SetAttribute("IsJumpSlashing", false)
 	agent.model:SetAttribute("IsKicking", false)
 	agent.model:SetAttribute("IsParrying", false)
@@ -2262,6 +2705,157 @@ function CombatNpcAI.extendStunForBreakShot(model: Model, holdDuration: number)
 	end
 	agent.humanoid:Move(Vector3.zero, false)
 	agent.humanoid.WalkSpeed = 0
+end
+
+-- ボディスラム等で相手が掴まれた際に、AI の移動・攻撃・ガード・向き補間（AlignOrientation）を完全に一時停止する
+function CombatNpcAI.onGrabbed(model: Model, holdDuration: number)
+	local agent = agents[model]
+	if not agent or agent.dead then
+		return
+	end
+
+	local now = os.clock()
+	agent.attackToken += 1
+	agent.dodgeToken += 1
+	agent.invincibleUntil = 0
+	agent.dodgeEndTime = 0
+	agent.plannedDashAttackAt = 0
+	agent.plannedSlashCancelAt = 0
+	agent.plannedSkillCancelAt = 0
+	agent.plannedRecoilSkillCancelAt = 0
+	agent.skillCancelUntil = 0
+	agent.slashWindowEndAt = 0
+	agent.jumpSlashEndAt = 0
+	agent.jumpSlashHolding = false
+	agent.isRecoilStunned = false
+	agent.plannedRecoilCancelAt = 0
+	agent.pendingCounterSlash = false
+	agent.pendingFollowupCombo3 = false
+	agent.pendingCounterCombo3 = false
+	agent.pendingCounterCombo3Guard = false
+	agent.pendingAfterSlash2 = false
+	agent.pendingAfterRecoil = false
+	agent.pendingSlash3Guard = nil
+	agent.forcedGuardUntil = 0
+	agent.forcedNoGuardUntil = 0
+	agent.comboStep = 0
+	agent.isSuddenMidCombo = false
+	agent.comboLandedHit = false
+	agent.state = "Stunned"
+	agent.stunEndTime = math.max(agent.stunEndTime, now + holdDuration)
+
+	stopNpcLunge(agent)
+	stopNpcTackleMove(agent)
+	setNpcGunShieldStance(agent, false)
+	setNpcGuard(agent, false)
+	stopNpcLocomotion(agent, 0)
+	if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+		agent.activeAttackTrack:Stop(0)
+	end
+	if agent.jumpTrack and agent.jumpTrack.IsPlaying then
+		agent.jumpTrack:Stop(0)
+	end
+	agent.alignOrientation.Enabled = false
+	agent.slashSkillSuperArmorEndAt = 0
+	agent.bodySlamThrowing = false
+	agent.model:SetAttribute("IsSlashing", false)
+	agent.model:SetAttribute("IsSlashSkilling", false)
+	agent.model:SetAttribute("IsSlashSkillSuperArmor", false)
+	agent.model:SetAttribute("IsDashUppercutSuperArmor", false)
+	agent.model:SetAttribute("IsTackling", false)
+	agent.model:SetAttribute("IsTacklePostWalking", false)
+	agent.model:SetAttribute("IsDropKicking", false)
+	agent.model:SetAttribute("IsDropKickSuperArmor", false)
+	agent.model:SetAttribute("IsBodySlamming", false)
+	agent.model:SetAttribute("IsGrabSuperArmor", false)
+	agent.model:SetAttribute("IsJumpSlashing", false)
+	agent.model:SetAttribute("IsKicking", false)
+	agent.model:SetAttribute("IsParrying", false)
+	agent.model:SetAttribute("IsDodging", false)
+	agent.model:SetAttribute("IsInvincible", false)
+	agent.model:SetAttribute("IsRetreating", false)
+	agent.model:SetAttribute("IsGuardStunned", false)
+	agent.model:SetAttribute("ComboStep", 0)
+	if hooks and hooks.broadcastNpcDodgeEnd then
+		hooks.broadcastNpcDodgeEnd(agent.model)
+	end
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
+end
+
+-- ボディスラムの異常中断・解放時に残りダウン硬直時間を再設定し、硬直終了後に AlignOrientation を復帰させる
+function CombatNpcAI.onGrabReleased(model: Model, remainingStunDuration: number)
+	local agent = agents[model]
+	if not agent or agent.dead then
+		return
+	end
+
+	local now = os.clock()
+	if remainingStunDuration > 0 then
+		agent.state = "Stunned"
+		agent.stunEndTime = now + remainingStunDuration
+		agent.alignOrientation.Enabled = false
+		agent.humanoid:Move(Vector3.zero, false)
+		agent.humanoid.WalkSpeed = 0
+	else
+		agent.stunEndTime = 0
+		agent.alignOrientation.Enabled = true
+	end
+end
+
+-- 敵 NPC のボディスラム掴み判定がまだ有効かどうかを返す
+function CombatNpcAI.isNpcBodySlamGrabActive(model: Model, expectedToken: number): boolean
+	local agent = agents[model]
+	if not agent or agent.dead then
+		return false
+	end
+	return agent.state == "BodySlamming" and (not agent.bodySlamThrowing) and agent.attackToken == expectedToken
+end
+
+-- 敵 NPC のボディスラム掴み成立：投げモーション（64F）へ切り替え、サーバー側放物線移動のため向き補間を一時停止する
+function CombatNpcAI.onNpcBodySlamConnected(model: Model, expectedToken: number, throwDuration: number)
+	local agent = agents[model]
+	if not agent or agent.dead or agent.attackToken ~= expectedToken then
+		return
+	end
+	agent.state = "BodySlamming"
+	agent.bodySlamThrowing = true
+	agent.attackEndTime = os.clock() + throwDuration
+	agent.alignOrientation.Enabled = false
+	agent.humanoid:Move(Vector3.zero, false)
+	agent.humanoid.WalkSpeed = 0
+	if agent.bodySlamGrabTrack and agent.bodySlamGrabTrack.IsPlaying then
+		agent.bodySlamGrabTrack:Stop(2 / FRAME_RATE)
+	end
+	if agent.bodySlamThrowTrack then
+		agent.bodySlamThrowTrack:Play(2 / FRAME_RATE, 1, 1)
+		agent.bodySlamThrowTrack:AdjustSpeed(1)
+		agent.activeAttackTrack = agent.bodySlamThrowTrack
+	end
+end
+
+-- 敵 NPC のボディスラム投げ完了・中断時に通常行動へ復帰させる
+function CombatNpcAI.onNpcBodySlamFinished(model: Model, _aborted: boolean)
+	local agent = agents[model]
+	if not agent or agent.dead then
+		return
+	end
+	local fadeTime = CombatConfig.BODY_SLAM_SKILL.FADE_TIME / FRAME_RATE
+	agent.bodySlamThrowing = false
+	agent.alignOrientation.Enabled = true
+	if agent.bodySlamGrabTrack and agent.bodySlamGrabTrack.IsPlaying then
+		agent.bodySlamGrabTrack:Stop(fadeTime)
+	end
+	if agent.bodySlamThrowTrack and agent.bodySlamThrowTrack.IsPlaying then
+		agent.bodySlamThrowTrack:Stop(fadeTime)
+	end
+	if agent.state == "BodySlamming" then
+		local curNow = os.clock()
+		local cfg = CombatConfig.NPC_AI_SETTINGS
+		agent.state = "ApproachGuard"
+		agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX) / FRAME_RATE
+		pickNewFootwork(agent, curNow)
+	end
 end
 
 function CombatNpcAI.register(model: Model)
@@ -2315,6 +2909,10 @@ function CombatNpcAI.register(model: Model)
 	local parryTrack = loadTrack(animator, CombatConfig.PARRY_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local breakShotTrack = loadTrack(animator, CombatConfig.BREAK_SHOT.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local slashSkillTrack = loadTrack(animator, CombatConfig.SLASH_SKILL.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local tackleTrack = loadTrack(animator, CombatConfig.TACKLE_SKILL.ANIMATION_ID, Enum.AnimationPriority.Action3, true)
+	local dropKickTrack = loadTrack(animator, CombatConfig.DROP_KICK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local bodySlamGrabTrack = loadTrack(animator, CombatConfig.BODY_SLAM_SKILL.GRAB_ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local bodySlamThrowTrack = loadTrack(animator, CombatConfig.BODY_SLAM_SKILL.THROW_ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local jumpSlashTrack = loadTrack(animator, CombatConfig.JUMP_SLASH_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local dodgeTracks: { [string]: AnimationTrack } = {}
 	for dirKey, animId in CombatConfig.DODGE_SETTINGS.ANIMATION_IDS do
@@ -2331,6 +2929,17 @@ function CombatNpcAI.register(model: Model)
 		end
 	end
 
+	-- テンプレート複製等で古い向き制御が残っていた場合は必ず除去してから 1 つだけ生成する
+	for _, existing in rootPart:GetChildren() do
+		if existing.Name == "NpcFaceOrientation" or existing.Name == "NpcFaceAttachment" or existing:IsA("AlignOrientation") then
+			existing:Destroy()
+		end
+	end
+
+	local initLook = rootPart.CFrame.LookVector
+	local initFlatLook = Vector3.new(initLook.X, 0, initLook.Z)
+	local initRot = if initFlatLook.Magnitude > 1e-4 then CFrame.lookAt(Vector3.zero, initFlatLook.Unit) else CFrame.identity
+
 	local alignAtt = Instance.new("Attachment")
 	alignAtt.Name = "NpcFaceAttachment"
 	alignAtt.Parent = rootPart
@@ -2341,12 +2950,30 @@ function CombatNpcAI.register(model: Model)
 	alignOri.Attachment0 = alignAtt
 	alignOri.MaxTorque = 100000
 	alignOri.Responsiveness = aiCfg.TURN_RESPONSIVENESS
-	alignOri.CFrame = rootPart.CFrame.Rotation
+	alignOri.CFrame = initRot
 	alignOri.Parent = rootPart
 
 	local now = os.clock()
 	local isPurpleRanged = (not isCounterCombo3Dummy) and (model:GetAttribute("NpcArchetype") == "RangedPurple")
-	local startActivated = if isCounterCombo3Dummy then true else ((not aiCfg.WAIT_FOR_PLAYER_HIT_TO_START) or combatEngaged)
+	local isMapEnemy = (model:GetAttribute("IsThreeLaneMapEnemy") == true)
+	local isKingBoss = (model:GetAttribute("IsKingBoss") == true)
+	local rawTowerId = model:GetAttribute("TowerId")
+	local towerId: string? = if typeof(rawTowerId) == "string" then rawTowerId else nil
+	local skillAttr = model:GetAttribute("NpcSkill")
+	local assignedSkill: "None" | "Tackle" | "SlashSkill" | "BodySlam" | "All" = "None"
+	if not isCounterCombo3Dummy and not isPurpleRanged then
+		if skillAttr == "Tackle" or skillAttr == "SlashSkill" or skillAttr == "BodySlam" or skillAttr == "All" then
+			assignedSkill = skillAttr
+		end
+	end
+	local startActivated: boolean
+	if isCounterCombo3Dummy then
+		startActivated = true
+	elseif isMapEnemy then
+		startActivated = (model:GetAttribute("ForceActivated") == true)
+	else
+		startActivated = (not aiCfg.WAIT_FOR_PLAYER_HIT_TO_START) or combatEngaged
+	end
 	if not startActivated or isCounterCombo3Dummy then
 		humanoid.WalkSpeed = 0
 	end
@@ -2369,6 +2996,10 @@ function CombatNpcAI.register(model: Model)
 		parryTrack = parryTrack,
 		breakShotTrack = breakShotTrack,
 		slashSkillTrack = slashSkillTrack,
+		tackleTrack = tackleTrack,
+		dropKickTrack = dropKickTrack,
+		bodySlamGrabTrack = bodySlamGrabTrack,
+		bodySlamThrowTrack = bodySlamThrowTrack,
 		jumpSlashTrack = jumpSlashTrack,
 		slashTracks = slashTracks,
 		dodgeTracks = dodgeTracks,
@@ -2381,6 +3012,10 @@ function CombatNpcAI.register(model: Model)
 		isActivated = startActivated,
 		isCounterCombo3Dummy = isCounterCombo3Dummy,
 		isPurpleRanged = isPurpleRanged,
+		isMapEnemy = isMapEnemy,
+		isKingBoss = isKingBoss,
+		towerId = towerId,
+		assignedSkill = assignedSkill,
 		purpleInMeleeMode = false,
 		purplePhase = "Fire",
 		purplePhaseUntil = now + randRange(aiCfg.PURPLE_RANGED_FIRE_PHASE_MIN, aiCfg.PURPLE_RANGED_FIRE_PHASE_MAX) / FRAME_RATE,
@@ -2402,6 +3037,17 @@ function CombatNpcAI.register(model: Model)
 		slashDodgeCancelUntil = 0,
 		plannedSlashCancelAt = 0,
 		slashSkillCooldownUntil = 0,
+		slashSkillSuperArmorEndAt = 0,
+		tackleCooldownUntil = 0,
+		tackleEndAt = 0,
+		tacklePostWalkEndAt = 0,
+		tackleDirXZ = Vector3.new(0, 0, -1),
+		tackleWantDropKick = false,
+		tackleMoveAtt = nil,
+		tackleMoveVel = nil,
+		dropKickSuperArmorEndAt = 0,
+		bodySlamCooldownUntil = 0,
+		bodySlamThrowing = false,
 		plannedSkillCancelAt = 0,
 		plannedRecoilSkillCancelAt = 0,
 		skillCancelUntil = 0,
@@ -2427,6 +3073,8 @@ function CombatNpcAI.register(model: Model)
 		isRecoilStunned = false,
 		plannedRecoilCancelAt = 0,
 		dodgeDirKey = "Forward",
+		dodgeStartPos = Vector3.zero,
+		dodgeMoveDirXZ = Vector3.new(0, 0, -1),
 		dodgeEndTime = 0,
 		dodgeCooldownUntil = 0,
 		invincibleUntil = 0,
@@ -2467,6 +3115,10 @@ function CombatNpcAI.register(model: Model)
 	model:SetAttribute("GunShieldAimPitch", 0)
 	model:SetAttribute("IsSlashing", false)
 	model:SetAttribute("IsSlashSkilling", false)
+	model:SetAttribute("IsTackling", false)
+	model:SetAttribute("IsTacklePostWalking", false)
+	model:SetAttribute("IsDropKicking", false)
+	model:SetAttribute("IsDropKickSuperArmor", false)
 	model:SetAttribute("IsJumpSlashing", false)
 	model:SetAttribute("IsKicking", false)
 	model:SetAttribute("IsParrying", false)
@@ -2477,6 +3129,15 @@ function CombatNpcAI.register(model: Model)
 	model:SetAttribute("Stamina", CombatConfig.STAMINA_SETTINGS.INITIAL_STAMINA)
 	model:SetAttribute("IsBurnout", false)
 	model:SetAttribute("ComboStep", 0)
+
+	if isMapEnemy then
+		model:GetAttributeChangedSignal("ForceActivated"):Connect(function()
+			if not agent.dead and model:GetAttribute("ForceActivated") == true then
+				agent.isActivated = true
+				model:SetAttribute("NpcActivated", true)
+			end
+		end)
+	end
 
 	humanoid.Died:Connect(function()
 		cleanupAgent(model)
@@ -2496,13 +3157,37 @@ function CombatNpcAI.register(model: Model)
 		local curNow = os.clock()
 		local cfg = CombatConfig.NPC_AI_SETTINGS
 
-		-- 0. ゲーム開始直後の待機状態（プレイヤーが攻撃をヒットさせるまで行動しない）
+		-- 0. 初期待機状態：
+		-- ・3レーンマップのタワー敵: プレイヤーが 40 スタッド以内に入ったら攻撃態勢へ移行（キングは赤城解放まで待機）
+		-- ・練習場の敵: プレイヤーが攻撃をヒットさせるまで待機
 		if not agent.isActivated and agent.state ~= "Stunned" then
-			setNpcGuard(agent, false)
-			setWalkAnimPlaying(agent, false)
-			agent.humanoid:Move(Vector3.zero, false)
-			agent.humanoid.WalkSpeed = 0
-			return
+			if agent.isMapEnemy and not agent.isKingBoss then
+				local aggroRange = CombatConfig.THREE_LANE_MATCH.TOWER_AGGRO_RANGE
+				local myPos = agent.rootPart.Position
+				for _, player in Players:GetPlayers() do
+					if player:GetAttribute("IsLoggedIn") ~= true then
+						continue
+					end
+					local pChar = player.Character
+					local pHum = pChar and pChar:FindFirstChildOfClass("Humanoid")
+					local pRoot = pChar and pChar:FindFirstChild("HumanoidRootPart")
+					if pHum and pHum.Health > 0 and pRoot and pRoot:IsA("BasePart") then
+						local horizDist = Vector3.new(pRoot.Position.X - myPos.X, 0, pRoot.Position.Z - myPos.Z).Magnitude
+						if horizDist <= aggroRange then
+							agent.isActivated = true
+							agent.model:SetAttribute("NpcActivated", true)
+							break
+						end
+					end
+				end
+			end
+			if not agent.isActivated then
+				setNpcGuard(agent, false)
+				setWalkAnimPlaying(agent, false)
+				agent.humanoid:Move(Vector3.zero, false)
+				agent.humanoid.WalkSpeed = 0
+				return
+			end
 		end
 
 		-- 0.5. NPC_3連撃（CounterCombo3Dummy）専用ループ：
@@ -2526,6 +3211,14 @@ function CombatNpcAI.register(model: Model)
 
 			if agent.state == "Stunned" then
 				if curNow < agent.stunEndTime then
+					if agent.model:GetAttribute("IsKnockdownInvincible") == true then
+						local _, tRoot = findNearestPlayerTarget(agent)
+						if tRoot then
+							local fDir = getCounterDummyFaceDir(tRoot)
+							agent.alignOrientation.Enabled = true
+							agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, fDir)
+						end
+					end
 					agent.humanoid:Move(Vector3.zero, false)
 					agent.humanoid.WalkSpeed = 0
 					return
@@ -2645,6 +3338,17 @@ function CombatNpcAI.register(model: Model)
 				end
 			end
 			if curNow < agent.stunEndTime then
+				-- ダウンからの立ち上がり無敵時間中は、起き上がりながらターゲット（プレイヤー）の方へ向き直す
+				if agent.model:GetAttribute("IsKnockdownInvincible") == true then
+					local _, tRoot = findNearestPlayerTarget(agent)
+					if tRoot then
+						local toT = Vector3.new(tRoot.Position.X - rootPart.Position.X, 0, tRoot.Position.Z - rootPart.Position.Z)
+						if toT.Magnitude > 1e-4 then
+							agent.alignOrientation.Enabled = true
+							agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, toT.Unit)
+						end
+					end
+				end
 				agent.humanoid:Move(Vector3.zero, false)
 				agent.humanoid.WalkSpeed = 0
 				return
@@ -2653,6 +3357,7 @@ function CombatNpcAI.register(model: Model)
 			agent.plannedRecoilCancelAt = 0
 			agent.slashDodgeCancelStartAt = 0
 			agent.slashDodgeCancelUntil = 0
+			agent.alignOrientation.Enabled = true
 
 			-- 硬直解除：再生中のひるみ・よろけ・やられモーションを停止し、3撃目（Slash3）への 80% ガード試行を最優先で処理
 			if hooks and hooks.stopHitReaction then
@@ -2822,6 +3527,11 @@ function CombatNpcAI.register(model: Model)
 
 		-- 2.6. ダッシュ攻撃 / ブレイクショット / スラッシュスキル中
 		if agent.state == "DashAttacking" or agent.state == "BreakShotting" or agent.state == "SlashSkilling" then
+			if agent.state == "SlashSkilling" and agent.slashSkillSuperArmorEndAt > 0 and curNow >= agent.slashSkillSuperArmorEndAt then
+				agent.slashSkillSuperArmorEndAt = 0
+				agent.model:SetAttribute("IsSlashSkillSuperArmor", false)
+	agent.model:SetAttribute("IsDashUppercutSuperArmor", false)
+			end
 			updateNpcLunge(agent, curNow, dt, targetRoot)
 			if
 				agent.state == "DashAttacking"
@@ -2838,10 +3548,13 @@ function CombatNpcAI.register(model: Model)
 				local wasSkill = (agent.state == "SlashSkilling")
 				stopNpcLunge(agent)
 				agent.slashWindowEndAt = 0
+				agent.slashSkillSuperArmorEndAt = 0
 				agent.plannedSkillCancelAt = 0
 				agent.skillCancelUntil = 0
 				agent.model:SetAttribute("IsSlashing", false)
 				agent.model:SetAttribute("IsSlashSkilling", false)
+				agent.model:SetAttribute("IsSlashSkillSuperArmor", false)
+	agent.model:SetAttribute("IsDashUppercutSuperArmor", false)
 				agent.model:SetAttribute("ComboStep", 0)
 				if wasSkill and targetIsRanged then
 					agent.antiRangedNextSwitchAt = 0
@@ -2849,6 +3562,114 @@ function CombatNpcAI.register(model: Model)
 				agent.state = if dist <= cfg.OPEN_STRAIGHT_RANGE then "ApproachGuard" else "ApproachOpen"
 				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX) / FRAME_RATE
 				agent.nextMidSuddenAt = curNow + randRange(cfg.MID_SUDDEN_COMBO_INTERVAL_MIN, cfg.MID_SUDDEN_COMBO_INTERVAL_MAX) / FRAME_RATE
+				pickNewFootwork(agent, curNow)
+			end
+			return
+		end
+
+		-- 2.62. ボディスラム（掴み・投げ）中
+		if agent.state == "BodySlamming" then
+			agent.humanoid:Move(Vector3.zero, false)
+			agent.humanoid.WalkSpeed = 0
+			if not agent.bodySlamThrowing and curNow >= agent.attackEndTime then
+				-- 掴み空振り終了：武器・盾を再表示して通常行動へ復帰
+				agent.model:SetAttribute("IsBodySlamming", false)
+				agent.model:SetAttribute("IsGrabSuperArmor", false)
+				if hooks then
+					if hooks.setNpcSwordVisible then
+						hooks.setNpcSwordVisible(agent.model, true)
+					end
+					if hooks.setNpcShieldVisible then
+						hooks.setNpcShieldVisible(agent.model, true)
+					end
+				end
+				agent.state = if dist <= cfg.OPEN_STRAIGHT_RANGE then "ApproachGuard" else "ApproachOpen"
+				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX) / FRAME_RATE
+				pickNewFootwork(agent, curNow)
+			end
+			return
+		end
+
+		-- 2.65. タックル走行中／後隙歩き中（60F）／ドロップキック中
+		if agent.state == "Tackling" then
+			local tackleCfg = CombatConfig.TACKLE_SKILL
+			local blend = math.clamp(dt * 5.0, 0, 1)
+			local nextDir = agent.tackleDirXZ:Lerp(faceDir, blend)
+			if nextDir.Magnitude > 1e-4 then
+				agent.tackleDirXZ = nextDir.Unit
+			end
+			agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, agent.tackleDirXZ)
+			if agent.tackleMoveVel then
+				agent.tackleMoveVel.PlaneVelocity = Vector2.new(
+					agent.tackleDirXZ.X * tackleCfg.RUN_SPEED,
+					agent.tackleDirXZ.Z * tackleCfg.RUN_SPEED
+				)
+			end
+			-- 間合い内なら確率予約に応じてドロップキックへ派生
+			if agent.tackleWantDropKick and dist <= cfg.TACKLE_DROPKICK_RANGE then
+				startNpcDropKick(agent, faceDir, curNow)
+				return
+			end
+			-- 50スタッド走り切ったら後隙の代わりに 60F 歩きへ移行
+			if curNow >= agent.tackleEndAt then
+				if agent.activeAttackTrack and agent.activeAttackTrack.IsPlaying then
+					agent.activeAttackTrack:Stop(tackleCfg.FADE_TIME / FRAME_RATE)
+				end
+				agent.state = "TacklePostWalking"
+				agent.tacklePostWalkEndAt = curNow + CombatConfig.getTacklePostWalkDuration()
+				agent.model:SetAttribute("IsTackling", false)
+				agent.model:SetAttribute("IsTacklePostWalking", true)
+				updateNpcLocomotion(agent, agent.tackleDirXZ, agent.tackleDirXZ, false, false)
+			end
+			return
+		end
+
+		if agent.state == "TacklePostWalking" then
+			local tackleCfg = CombatConfig.TACKLE_SKILL
+			local blend = math.clamp(dt * 4.5, 0, 1)
+			local nextDir = agent.tackleDirXZ:Lerp(faceDir, blend)
+			if nextDir.Magnitude > 1e-4 then
+				agent.tackleDirXZ = nextDir.Unit
+			end
+			agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, agent.tackleDirXZ)
+			if agent.tackleMoveVel then
+				agent.tackleMoveVel.PlaneVelocity = Vector2.new(
+					agent.tackleDirXZ.X * tackleCfg.POST_WALK_SPEED,
+					agent.tackleDirXZ.Z * tackleCfg.POST_WALK_SPEED
+				)
+			end
+			updateNpcLocomotion(agent, agent.tackleDirXZ, agent.tackleDirXZ, false, false)
+			if curNow >= agent.tacklePostWalkEndAt then
+				stopNpcTackleMove(agent)
+				stopNpcLocomotion(agent, LOCO_FADE_TIME)
+				agent.model:SetAttribute("IsTacklePostWalking", false)
+				if targetIsRanged then
+					agent.antiRangedNextSwitchAt = 0
+				end
+				agent.state = if dist <= cfg.OPEN_STRAIGHT_RANGE then "ApproachGuard" else "ApproachOpen"
+				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX) / FRAME_RATE
+				pickNewFootwork(agent, curNow)
+			end
+			return
+		end
+
+		if agent.state == "DropKicking" then
+			if agent.dropKickSuperArmorEndAt > 0 and curNow >= agent.dropKickSuperArmorEndAt then
+				agent.dropKickSuperArmorEndAt = 0
+				agent.model:SetAttribute("IsDropKickSuperArmor", false)
+			end
+			updateNpcLunge(agent, curNow, dt, targetRoot)
+			if curNow >= agent.attackEndTime then
+				stopNpcLunge(agent)
+				agent.dropKickSuperArmorEndAt = 0
+				agent.model:SetAttribute("IsDropKicking", false)
+				agent.model:SetAttribute("IsDropKickSuperArmor", false)
+				agent.model:SetAttribute("IsKicking", false)
+				if targetIsRanged then
+					agent.antiRangedNextSwitchAt = 0
+				end
+				agent.state = if dist <= cfg.OPEN_STRAIGHT_RANGE then "ApproachGuard" else "ApproachOpen"
+				agent.nextDecisionAt = curNow + randRange(cfg.DECISION_INTERVAL_MIN, cfg.DECISION_INTERVAL_MAX) / FRAME_RATE
 				pickNewFootwork(agent, curNow)
 			end
 			return
@@ -3073,7 +3894,11 @@ function CombatNpcAI.register(model: Model)
 			return
 		end
 
-		-- 常時プレイヤーの方へ滑らかに向き直す
+		-- 常時プレイヤーの方へ滑らかに向き直す（通常戦闘中は向き制御が必ず有効であることを保証）
+		if not agent.alignOrientation.Enabled then
+			agent.alignOrientation.Enabled = true
+		end
+		agent.humanoid.AutoRotate = false
 		agent.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, faceDir)
 
 		-- 4. ガード硬直中（プレイヤーの剣撃を受けた直後の短い硬直／ジャストガード後 5F 以内ならパリィ発動可）
@@ -3290,6 +4115,22 @@ function CombatNpcAI.register(model: Model)
 					end
 					return
 				end
+			elseif tactic == "RushTackle" then
+				setNpcGunShieldStance(agent, false)
+				if not canNpcUseTackle(agent, curNow) then
+					pickAntiRangedTactic(agent, curNow)
+				elseif dist <= cfg.TACKLE_ENGAGE_MAX_RANGE then
+					agent.antiRangedNextSwitchAt = 0
+					startNpcTackle(agent, faceDir, curNow)
+					return
+				else
+					agent.state = "ApproachOpen"
+					setNpcGuard(agent, false)
+					agent.humanoid.WalkSpeed = cfg.WALK_SPEED
+					agent.humanoid:Move(faceDir, false)
+					updateNpcLocomotion(agent, faceDir, faceDir, false, false)
+					return
+				end
 			elseif tactic == "RushDashAttack" then
 				setNpcGunShieldStance(agent, false)
 				if not canNpcUseDodge(agent, curNow) then
@@ -3449,6 +4290,15 @@ function CombatNpcAI.register(model: Model)
 					return
 				end
 				if
+					canNpcUseTackle(agent, curNow)
+					and dist >= cfg.TACKLE_ENGAGE_MIN_RANGE
+					and dist <= cfg.TACKLE_ENGAGE_MAX_RANGE
+					and math.random() < cfg.TACKLE_NEUTRAL_CHANCE
+				then
+					startNpcTackle(agent, faceDir, curNow)
+					return
+				end
+				if
 					curNow >= agent.jumpSlashCooldownUntil
 					and dist >= cfg.JUMP_SLASH_MIN_RANGE
 					and dist <= cfg.JUMP_SLASH_MAX_RANGE
@@ -3541,7 +4391,17 @@ function CombatNpcAI.register(model: Model)
 				end
 			end
 
-			-- プレイヤーがずっとガードし続けている場合は、たまに前蹴りを打つ
+			-- プレイヤーがずっとガードし続けている場合は、ボディスラム保持時はガード不能掴み、そうでなければ前蹴りを狙う
+			if
+				playerGuarding
+				and dist <= cfg.BODY_SLAM_ENGAGE_RANGE
+				and canNpcUseBodySlam(agent, curNow)
+				and curNow >= agent.nextDecisionAt
+				and math.random() < cfg.BODY_SLAM_GUARD_BREAK_CHANCE
+			then
+				startNpcBodySlam(agent, faceDir, curNow)
+				return
+			end
 			if
 				playerGuarding
 				and dist <= cfg.KICK_RANGE
@@ -3552,11 +4412,18 @@ function CombatNpcAI.register(model: Model)
 				return
 			end
 
-			-- 剣撃が届く間合いに入ったら一定間隔で通常剣撃やドッジ駆け引きを仕掛ける
+			-- 剣撃が届く間合いに入ったら一定間隔で通常剣撃・ボディスラム・ドッジ駆け引きを仕掛ける
 			local playerAttacking = targetChar:GetAttribute("IsSlashing") == true
 				or targetChar:GetAttribute("IsKicking") == true
 			if dist <= cfg.ENGAGE_RANGE and not playerAttacking and curNow >= agent.nextDecisionAt then
-				if canNpcUseDodge(agent, curNow) and math.random() < (cfg.DODGE_NEUTRAL_CHANCE * 0.6) then
+				if
+					dist <= cfg.BODY_SLAM_ENGAGE_RANGE
+					and canNpcUseBodySlam(agent, curNow)
+					and math.random() < cfg.BODY_SLAM_NEUTRAL_CHANCE
+				then
+					startNpcBodySlam(agent, faceDir, curNow)
+					return
+				elseif canNpcUseDodge(agent, curNow) and math.random() < (cfg.DODGE_NEUTRAL_CHANCE * 0.6) then
 					local dRoll = math.random()
 					local dKey = if dRoll < 0.35 then "Left" elseif dRoll < 0.70 then "Right" else "Backward"
 					startNpcDodge(agent, dKey, faceDir, curNow, true)
@@ -3597,6 +4464,24 @@ function CombatNpcAI.register(model: Model)
 			stopNpcLocomotion(agent, LOCO_FADE_TIME)
 		end
 	end)
+end
+
+-- 外部（CombatServer）から戦闘 NPC の攻撃ヒット回復・被弾減少を適用する（バーンアウト中は回復無効、被弾で 0 到達時はバーンアウト突入）
+function CombatNpcAI.modifyStamina(model: Model, delta: number)
+	local agent = agents[model]
+	if not agent or agent.dead or delta == 0 then
+		return
+	end
+	if agent.isBurnout then
+		return
+	end
+	local sCfg = CombatConfig.STAMINA_SETTINGS
+	if delta > 0 then
+		agent.stamina = math.min(sCfg.MAX_STAMINA, agent.stamina + delta)
+		agent.model:SetAttribute("Stamina", math.floor(agent.stamina))
+	else
+		consumeNpcStamina(agent, -delta, os.clock())
+	end
 end
 
 return CombatNpcAI

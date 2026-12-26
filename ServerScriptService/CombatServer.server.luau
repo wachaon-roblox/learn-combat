@@ -8,6 +8,7 @@ local Debris = game:GetService("Debris")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local ServerStorage = game:GetService("ServerStorage")
 
 -- モジュールスクリプトの取得
 local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
@@ -30,6 +31,14 @@ if not combatActionEvent or not combatActionEvent:IsA("RemoteEvent") then
 	combatActionEvent = remoteEvent
 end
 
+local staminaModifyEvent = ServerStorage:FindFirstChild("CombatStaminaModify") :: BindableEvent
+if not staminaModifyEvent or not staminaModifyEvent:IsA("BindableEvent") then
+	local bindable = Instance.new("BindableEvent")
+	bindable.Name = "CombatStaminaModify"
+	bindable.Parent = ServerStorage
+	staminaModifyEvent = bindable
+end
+
 -- 定数
 local FRAME_RATE = CombatConfig.FRAME_RATE
 local BREAK_SHOT_HEARTBREAK_GRACE_FRAMES = 6 -- [F]（ひるみ後半〜終了直後の通信遅延猶予）
@@ -48,6 +57,7 @@ local AUTO_GUARD_DUMMY_TURN_RESPONSIVENESS = 16
 local AUTO_GUARD_DUMMY_MAX_ANGULAR_VEL = 14
 local HIT_GUARD_DUMMY_DURATION = 120 -- [F]（喰らいガード NPC の被弾後ガード維持時間：2 秒）
 local PURPLE_RANGED_TORSO_COLOR = Color3.fromRGB(138, 43, 226) -- 増員時に 1/5 で出現する遠距離型「敵」の紫 Torso 色
+local NPC_ASSIGNABLE_SKILLS: { string } = { "Tackle", "SlashSkill", "BodySlam" } -- 敵 1 体に 1 つ抽選するスキル一覧
 local RAGDOLL_JOINT_LIMITS: { [string]: { upper: number, twistMin: number, twistMax: number } } = {
 	["Neck"] = { upper = 45, twistMin = -45, twistMax = 45 },
 	["Left Shoulder"] = { upper = 85, twistMin = -50, twistMax = 50 },
@@ -67,6 +77,15 @@ type PlayerCombatState = {
 	isJumpSlashing: boolean,
 	isBreakShotting: boolean,
 	isSlashSkilling: boolean,
+	isSlashSkillSuperArmor: boolean,
+	isDashUppercutSuperArmor: boolean,
+	isTackling: boolean,
+	isTacklePostWalking: boolean,
+	isDropKicking: boolean,
+	isDropKickSuperArmor: boolean,
+	isBodySlamming: boolean,
+	isGrabSuperArmor: boolean,
+	isGrabbed: boolean,
 	jumpSlashLanded: boolean,
 	jumpSlashLandedAt: number,
 	isKicking: boolean,
@@ -94,9 +113,17 @@ type PlayerCombatState = {
 	comboResetAt: number,
 	finishCooldownUntil: number,
 	currentAttackEndAt: number,
+	stunEndAt: number,
+	guardStunEndAt: number,
 	slashSkillCooldownUntil: number,
+	tackleCooldownUntil: number,
+	tackleRunEndAt: number,
+	bodySlamCooldownUntil: number,
+	bodySlamToken: number,
 	skillCancelStartAt: number,
 	skillCancelUntil: number,
+	breakShotCancelStartAt: number,
+	breakShotCancelUntil: number,
 	ammo: number,
 	lastShotTime: number,
 	rangedIdleTime: number,
@@ -137,6 +164,23 @@ type AutoGuardDummyState = {
 	heartbeatConn: RBXScriptConnection?,
 }
 
+type ActiveBodySlamSession = {
+	token: number,
+	attackerPlayer: Player?,
+	attackerChar: Model,
+	attackerRoot: BasePart,
+	attackerPrevAnchored: boolean,
+	victimModel: Model,
+	victimPlayer: Player?,
+	victimRoot: BasePart,
+	victimPrevAnchored: boolean,
+	victimTrack: AnimationTrack?,
+	noCollisions: { NoCollisionConstraint },
+	conns: { RBXScriptConnection },
+	impacted: boolean,
+	released: boolean,
+}
+
 -- ファイル内の変数
 local combatStates: { [Player]: PlayerCombatState } = {}
 local npcTrackCache: { [Model]: { [string]: AnimationTrack } } = {}
@@ -150,6 +194,7 @@ local extraCombatNpcCount = 0
 local lastHitDirection: { [Model]: Vector3 } = {}
 local ragdolledModels: { [Model]: boolean } = {}
 local npcKnockbackTokens: { [BasePart]: number } = {}
+local npcKnockbackConns: { [BasePart]: RBXScriptConnection } = {}
 local npcJustRecoilTokens: { [Model]: number } = {}
 local heartbreakTokens: { [Model]: number } = {}
 local heartbreakEndedAt: { [Model]: number } = {}
@@ -157,24 +202,83 @@ local knockdownInvincibleUntil: { [Model]: number } = {}
 local knockdownInvincibleTokens: { [Model]: number } = {}
 local playerBackFollowupTokens: { [Player]: number } = {}
 local activeServerBullets: { ServerBullet } = {}
+local activeBodySlamSessions: { [Model]: ActiveBodySlamSession } = {}
+local grabbedTargetToAttacker: { [Model]: Model } = {}
 local startActiveHitbox: (attackerPlayer: Player, attackerChar: Model, hitKey: string, attackToken: number, timeScale: number?) -> ()
+local cleanupBodySlamSession: (attackerChar: Model, aborted: boolean) -> ()
 
 local function isProtectedTrainingRig(model: Model): boolean
 	return model.Name == PROTECTED_TRAINING_RIG_NAME or model:GetAttribute("IsTrainingDummy") == true
 end
 
--- 「敵」が 2 体以上いる状態で復活する毎に 1/5 の確率で出現する遠距離型「敵」（紫 Torso）の見た目と属性を適用する
-local function applyPurpleRangedVariant(npcModel: Model)
+local function applyTorsoColor(npcModel: Model, color: Color3)
 	local bodyColors = npcModel:FindFirstChildOfClass("BodyColors")
-	npcModel:SetAttribute("NpcArchetype", "RangedPurple")
 	if bodyColors then
-		bodyColors.TorsoColor3 = PURPLE_RANGED_TORSO_COLOR
+		bodyColors.TorsoColor3 = color
 	end
 	for _, partName in { "Torso", "UpperTorso", "LowerTorso" } do
 		local torsoPart = npcModel:FindFirstChild(partName)
 		if torsoPart and torsoPart:IsA("BasePart") then
-			torsoPart.Color = PURPLE_RANGED_TORSO_COLOR
+			torsoPart.Color = color
 		end
+	end
+end
+
+-- 「敵」が 2 体以上いる状態で復活する毎に 1/5 の確率で出現する遠距離型「敵」（紫 Torso・スキルなし）の見た目と属性を適用する
+local function applyPurpleRangedVariant(npcModel: Model)
+	npcModel:SetAttribute("NpcArchetype", "RangedPurple")
+	npcModel:SetAttribute("NpcSkill", "None")
+	applyTorsoColor(npcModel, PURPLE_RANGED_TORSO_COLOR)
+end
+
+-- 戦闘 NPC「敵」の出現時ロードアウト抽選：
+-- 1) 先に紫（遠距離型）の抽選を行い、紫になった場合はスキルなし（Torso は紫）
+-- 2) 紫にならなかった場合はプレイヤーと同じ 3 スキルから 1 つを抽選し、そのスキルのゲージ色と同一の Torso 色にする
+local function rollAndApplyCombatNpcLoadout(npcModel: Model, allowPurpleRoll: boolean)
+	if npcModel:GetAttribute("IsCombatNPC") ~= true or npcModel:GetAttribute("CounterCombo3Dummy") == true then
+		return
+	end
+	if allowPurpleRoll and math.random() < CombatConfig.NPC_AI_SETTINGS.PURPLE_RANGED_SPAWN_CHANCE then
+		applyPurpleRangedVariant(npcModel)
+		return
+	end
+	local chosenSkill = NPC_ASSIGNABLE_SKILLS[math.random(1, #NPC_ASSIGNABLE_SKILLS)]
+	local gaugeColor = CombatConfig.SKILL_GAUGE_COLORS[chosenSkill]
+	npcModel:SetAttribute("NpcArchetype", "Standard")
+	npcModel:SetAttribute("NpcSkill", chosenSkill)
+	if gaugeColor then
+		applyTorsoColor(npcModel, gaugeColor)
+	end
+end
+
+-- 戦闘 NPC「敵」を倒したプレイヤーの HP を回復する（全攻撃手段共通・二重発動防止のため prevHealth > 0 を確認）
+-- ※ 3レーンマップ戦の敵（IsThreeLaneMapEnemy=true）はタワー占領ポーションのみで回復するため対象外
+local function tryHealPlayerOnEnemyKill(
+	attackerPlayer: Player?,
+	targetModel: Model,
+	prevHealth: number,
+	targetHumanoid: Humanoid
+)
+	if not attackerPlayer or prevHealth <= 0 or targetHumanoid.Health > 0 then
+		return
+	end
+	if targetModel:GetAttribute("IsCombatNPC") ~= true then
+		return
+	end
+	if targetModel:GetAttribute("IsThreeLaneMapEnemy") == true then
+		return
+	end
+	local attackerChar = attackerPlayer.Character
+	if not attackerChar then
+		return
+	end
+	local attackerHum = attackerChar:FindFirstChildOfClass("Humanoid")
+	if not attackerHum or attackerHum.Health <= 0 then
+		return
+	end
+	local healAmount = CombatConfig.ENEMY_KILL_HEAL_AMOUNT
+	if healAmount > 0 then
+		attackerHum.Health = math.min(attackerHum.MaxHealth, attackerHum.Health + healAmount)
 	end
 end
 
@@ -202,12 +306,28 @@ local function updateMovementStats(player: Player)
 		return
 	end
 
-	if state.isStunned or state.isGuardStunned or state.isSlashing or state.isKicking or state.isParrying or state.isDodging then
+	if
+		state.isStunned
+		or state.isGuardStunned
+		or state.isSlashing
+		or state.isKicking
+		or state.isParrying
+		or state.isTackling
+		or state.isTacklePostWalking
+		or state.isDropKicking
+		or state.isBodySlamming
+		or state.isGrabbed
+	then
 		humanoid.WalkSpeed = 0
 		if CombatConfig.SLASH_LOCK_JUMP then
 			humanoid.JumpPower = 0
 			humanoid.JumpHeight = 0
 		end
+	elseif state.isDodging then
+		-- ドッジ中は地上移動をロックしつつ、ダッシュジャンプへ遅延ゼロで移行できるよう JumpPower / JumpHeight は維持する
+		humanoid.WalkSpeed = 0
+		humanoid.JumpPower = state.baseJumpPower
+		humanoid.JumpHeight = state.baseJumpHeight
 	elseif state.isGuarding or state.isSniperAiming then
 		humanoid.WalkSpeed = state.baseWalkSpeed * CombatConfig.GUARD_SPEED_MULTIPLIER
 		humanoid.JumpPower = state.baseJumpPower
@@ -223,11 +343,77 @@ local function updateMovementStats(player: Player)
 	end
 end
 
+-- 全アクション／スキル／スーパーアーマー／拘束フラグおよび対応する Character Attribute を一括で false へ戻す唯一の共通関数
+-- ※ 割り込み・キャンセル・スタン・死亡時の消し漏れを構造的に防止する
+local function clearAllCombatActionFlags(player: Player, character: Model?, preserveDodge: boolean?)
+	local state = combatStates[player]
+	if not state then
+		return
+	end
+	state.isSlashing = false
+	state.isJumpSlashing = false
+	state.isBreakShotting = false
+	state.isSlashSkilling = false
+	state.isSlashSkillSuperArmor = false
+	state.isDashUppercutSuperArmor = false
+	state.isTackling = false
+	state.isTacklePostWalking = false
+	state.isDropKicking = false
+	state.isDropKickSuperArmor = false
+	state.isBodySlamming = false
+	state.isGrabSuperArmor = false
+	state.isGrabbed = false
+	state.jumpSlashLanded = false
+	state.jumpSlashLandedAt = 0
+	state.isKicking = false
+	state.isParrying = false
+	state.isGuarding = false
+	state.isSprinting = false
+	state.tackleRunEndAt = 0
+	state.slashWindowEndAt = 0
+	state.currentAttackEndAt = 0
+	if not preserveDodge then
+		state.isDodging = false
+		state.dodgeEndAt = 0
+		state.invincibleUntil = 0
+	end
+
+	local char = character or player.Character
+	if char and char.Parent then
+		char:SetAttribute("IsGuarding", false)
+		char:SetAttribute("GuardStartedAt", 0)
+		char:SetAttribute("IsSprinting", false)
+		char:SetAttribute("IsSlashing", false)
+		char:SetAttribute("IsJumpSlashing", false)
+		char:SetAttribute("IsSlashSkilling", false)
+		char:SetAttribute("IsSlashSkillSuperArmor", false)
+		char:SetAttribute("IsDashUppercutSuperArmor", false)
+		char:SetAttribute("IsTackling", false)
+		char:SetAttribute("IsTacklePostWalking", false)
+		char:SetAttribute("IsDropKicking", false)
+		char:SetAttribute("IsDropKickSuperArmor", false)
+		char:SetAttribute("IsBodySlamming", false)
+		char:SetAttribute("IsGrabSuperArmor", false)
+		char:SetAttribute("IsGrabbed", false)
+		char:SetAttribute("IsKicking", false)
+		char:SetAttribute("IsParrying", false)
+		if not preserveDodge then
+			char:SetAttribute("IsDodging", false)
+			char:SetAttribute("IsInvincible", false)
+		end
+	end
+end
+
 local function canEnterGuard(state: PlayerCombatState): boolean
 	return not state.isStunned
 		and not state.isGuardStunned
 		and not state.isSlashing
 		and not state.isJumpSlashing
+		and not state.isTackling
+		and not state.isTacklePostWalking
+		and not state.isDropKicking
+		and not state.isBodySlamming
+		and not state.isGrabbed
 		and not state.isKicking
 		and not state.isParrying
 		and not state.isDodging
@@ -284,19 +470,19 @@ local function tryResumeHeldGuard(player: Player)
 	end
 end
 
--- ガンシールド構え中（腰撃ち／狙撃モード）は右手の剣を一時的に非表示にし、解除時に元の透明度へ戻す
-local function setCharacterSwordVisible(character: Model, visible: boolean)
-	local sword = character:FindFirstChild("EquippedMedievalSword")
+-- 装備モデル（剣・盾）の一時非表示／元透明度復元（OriginalTransparency 属性保存方式）
+local function setCharacterEquipmentVisible(character: Model, modelName: string, visible: boolean)
+	local equip = character:FindFirstChild(modelName)
 	local parts: { BasePart } = {}
 
-	if not sword then
+	if not equip then
 		return
 	end
 
-	if sword:IsA("BasePart") then
-		table.insert(parts, sword)
+	if equip:IsA("BasePart") then
+		table.insert(parts, equip)
 	else
-		for _, descendant in sword:GetDescendants() do
+		for _, descendant in equip:GetDescendants() do
 			if descendant:IsA("BasePart") then
 				table.insert(parts, descendant)
 			elseif not visible and descendant:IsA("Trail") then
@@ -322,6 +508,29 @@ local function setCharacterSwordVisible(character: Model, visible: boolean)
 	end
 end
 
+-- ガンシールド構え中（腰撃ち／狙撃モード）は右手の剣を一時的に非表示にし、解除時に元の透明度へ戻す
+local function setCharacterSwordVisible(character: Model, visible: boolean)
+	setCharacterEquipmentVisible(character, "EquippedMedievalSword", visible)
+end
+
+-- ボディスラム発動中は左手の盾も一時的に非表示にし、終了・中断時に元の透明度へ戻す
+local function setCharacterShieldVisible(character: Model, visible: boolean)
+	setCharacterEquipmentVisible(character, "EquippedMedievalShield", visible)
+end
+
+-- プレイヤーの現在状態（ガンシールド構え・ボディスラム）に応じて剣・盾の表示を競合なく再評価する
+local function syncPlayerWeaponVisibility(player: Player)
+	local state = combatStates[player]
+	local character = player.Character
+	if not state or not character then
+		return
+	end
+	local showSword = (not state.isGunShieldStance) and (not state.isBodySlamming)
+	local showShield = not state.isBodySlamming
+	setCharacterSwordVisible(character, showSword)
+	setCharacterShieldVisible(character, showShield)
+end
+
 -- ガンシールド構え状態（腰撃ち／狙撃カメラモード連動）のサーバー側同期
 local function setGunShieldStance(player: Player, active: boolean)
 	local state = combatStates[player]
@@ -343,7 +552,7 @@ local function setGunShieldStance(player: Player, active: boolean)
 		if not active then
 			character:SetAttribute("GunShieldAimPitch", 0)
 		end
-		setCharacterSwordVisible(character, not active)
+		syncPlayerWeaponVisibility(player)
 	end
 end
 
@@ -404,6 +613,25 @@ local function setRangedMode(player: Player, active: boolean)
 		state.isAmmoRegening = false
 		syncPlayerAmmoAttributes(player, state)
 	else
+		if state.isTackling or state.isTacklePostWalking or state.isDropKicking then
+			state.attackToken += 1
+			state.isTackling = false
+			state.isTacklePostWalking = false
+			state.isDropKicking = false
+			state.isDropKickSuperArmor = false
+			state.isKicking = false
+			state.tackleRunEndAt = 0
+			state.currentAttackEndAt = 0
+			state.finishCooldownUntil = 0
+			if character then
+				character:SetAttribute("IsTackling", false)
+				character:SetAttribute("IsTacklePostWalking", false)
+				character:SetAttribute("IsDropKicking", false)
+				character:SetAttribute("IsDropKickSuperArmor", false)
+				character:SetAttribute("IsKicking", false)
+			end
+			updateMovementStats(player)
+		end
 		state.rangedIdleTime = 0
 		state.ammoRegenAccum = 0
 		state.isAmmoRegening = false
@@ -417,6 +645,26 @@ local function syncSlashSkillCooldownAttributes(player: Player, cooldownRemainin
 	player:SetAttribute("SlashSkillCooldownDuration", totalSec)
 	player:SetAttribute(
 		"SlashSkillCooldownEndServerTime",
+		if cooldownRemainingSec > 0 then (workspace:GetServerTimeNow() + cooldownRemainingSec) else 0
+	)
+end
+
+-- タックルスキル（Rキー）のクールタイム（900F = 15秒）をサーバー時刻基準でクライアントへ同期する
+local function syncTackleSkillCooldownAttributes(player: Player, cooldownRemainingSec: number)
+	local totalSec = CombatConfig.TACKLE_SKILL.COOLDOWN / FRAME_RATE
+	player:SetAttribute("TackleSkillCooldownDuration", totalSec)
+	player:SetAttribute(
+		"TackleSkillCooldownEndServerTime",
+		if cooldownRemainingSec > 0 then (workspace:GetServerTimeNow() + cooldownRemainingSec) else 0
+	)
+end
+
+-- ボディスラムスキル（Gキー）のクールタイム（900F = 15秒）をサーバー時刻基準でクライアントへ同期する
+local function syncBodySlamSkillCooldownAttributes(player: Player, cooldownRemainingSec: number)
+	local totalSec = CombatConfig.BODY_SLAM_SKILL.COOLDOWN / FRAME_RATE
+	player:SetAttribute("BodySlamSkillCooldownDuration", totalSec)
+	player:SetAttribute(
+		"BodySlamSkillCooldownEndServerTime",
 		if cooldownRemainingSec > 0 then (workspace:GetServerTimeNow() + cooldownRemainingSec) else 0
 	)
 end
@@ -723,8 +971,81 @@ local function applyRagdollDeath(model: Model, isNpc: boolean)
 	end
 end
 
+-- プレイヤー出現（ログイン／死亡後リスポーン）毎に、3種スキルから重複なしランダムで2種を抽選し E / R スロットへ割り当てる
+local function rollPlayerTwoSkills(player: Player)
+	local pool = table.clone(NPC_ASSIGNABLE_SKILLS)
+	for i = #pool, 2, -1 do
+		local j = math.random(1, i)
+		pool[i], pool[j] = pool[j], pool[i]
+	end
+	player:SetAttribute("EquippedSkillE", pool[1])
+	player:SetAttribute("EquippedSkillR", pool[2])
+end
+
+local function isPlayerSkillEquipped(player: Player, skillName: string): boolean
+	return player:GetAttribute("EquippedSkillE") == skillName
+		or player:GetAttribute("EquippedSkillR") == skillName
+end
+
+-- 3レーンマップ戦の敵（タワー敵・キング）の初期設定＆死亡時ラグドール処理（自動復活・増殖なし）
+local function setupThreeLaneMapEnemy(model: Model)
+	if model:GetAttribute("IsThreeLaneMapEnemy") ~= true or trainingRigRespawnBound[model] then
+		return
+	end
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+	trainingRigRespawnBound[model] = true
+	humanoid.BreakJointsOnDeath = false
+	humanoid.AutoRotate = false
+
+	local customHpAttr = model:GetAttribute("CustomMaxHealth")
+	local targetMaxHp = if typeof(customHpAttr) == "number" and customHpAttr > 0
+		then customHpAttr
+		else CombatConfig.DEFAULT_MAX_HEALTH
+	humanoid.MaxHealth = targetMaxHp
+	humanoid.Health = targetMaxHp
+
+	for _, desc in model:GetDescendants() do
+		if desc:IsA("BasePart") then
+			desc.Anchored = false
+			pcall(function()
+				desc:SetNetworkOwner(nil)
+			end)
+		end
+	end
+
+	model.AncestryChanged:Connect(function(_, parent)
+		if not parent then
+			trainingRigRespawnBound[model] = nil
+		end
+	end)
+
+	local diedHandled = false
+	humanoid.Died:Connect(function()
+		if diedHandled then
+			return
+		end
+		diedHandled = true
+		model:SetAttribute("IsGuarding", false)
+		model:SetAttribute("GuardStartedAt", 0)
+		setHeartbreakState(model, false)
+		applyRagdollDeath(model, true)
+		task.delay(4, function()
+			if model.Parent then
+				model:Destroy()
+			end
+		end)
+	end)
+end
+
 -- 練習用ダミー（アニメーション再生 / IsTrainingDummy=true）が体力0で死亡したあと、RESPAWN_DELAY秒後に元位置へ復活させる
 local function setupTrainingRigRespawn(model: Model)
+	if model:GetAttribute("IsThreeLaneMapEnemy") == true then
+		setupThreeLaneMapEnemy(model)
+		return
+	end
 	if not isProtectedTrainingRig(model) or trainingRigRespawnBound[model] then
 		return
 	end
@@ -789,6 +1110,10 @@ local function setupTrainingRigRespawn(model: Model)
 		if model:GetAttribute("IsTrackedCombatNpcSlot") ~= true then
 			model:SetAttribute("IsTrackedCombatNpcSlot", true)
 			combatNpcTotalSlots += 1
+		end
+		-- 初回出現個体（NpcSkill 未設定）にもスキル 1 種抽選＆ゲージ色 Torso を適用（原型テンプレート保存後のため雛形は汚染しない）
+		if model:GetAttribute("NpcSkill") == nil then
+			rollAndApplyCombatNpcLoadout(model, false)
 		end
 	end
 	model.AncestryChanged:Connect(function(_, parent)
@@ -873,16 +1198,14 @@ local function setupTrainingRigRespawn(model: Model)
 			if isCombatNpc then
 				fresh:SetAttribute("IsTrackedCombatNpcSlot", true)
 				fresh:SetAttribute("NoDamageDeathStreak", nextStreak)
-				-- 「敵」が 2 体以上フィールドにいる状態で倒れて復活する毎に、1/5（20%）の確率で紫 Torso の遠距離型が出現する
-				if hadMultipleCombatNpcs and math.random() < CombatConfig.NPC_AI_SETTINGS.PURPLE_RANGED_SPAWN_CHANCE then
-					applyPurpleRangedVariant(fresh)
-				end
+				-- 先に紫抽選（2体以上時の復活毎に 1/5・紫ならスキルなし）、外れたら 3 スキルから 1 種抽選＆ゲージ色 Torso を適用
+				rollAndApplyCombatNpcLoadout(fresh, hadMultipleCombatNpcs)
 			end
 			rigSpawnCFrames[fresh] = mySpawnCFrame
 			fresh:PivotTo(mySpawnCFrame)
 			fresh.Parent = workspace
 
-			-- プレイヤーにダメージを与えられずに倒された場合は戦闘 NPC をさらに1体増やす（増員個体自体は通常個体）
+			-- プレイヤーにダメージを与えられずに倒された場合は戦闘 NPC をさらに1体増やす（増員個体にもスキル 1 種抽選＆ゲージ色 Torso を適用）
 			if extraSpawnIndex then
 				local extraNpc = entry.template:Clone()
 				local extraHum = extraNpc:FindFirstChildOfClass("Humanoid")
@@ -893,6 +1216,7 @@ local function setupTrainingRigRespawn(model: Model)
 				end
 				extraNpc:SetAttribute("IsTrackedCombatNpcSlot", true)
 				extraNpc:SetAttribute("NoDamageDeathStreak", 0)
+				rollAndApplyCombatNpcLoadout(extraNpc, false)
 				local extraCFrame = computeExtraNpcSpawnCFrame(entry.spawnCFrame, extraSpawnIndex)
 				rigSpawnCFrames[extraNpc] = extraCFrame
 				extraNpc:PivotTo(extraCFrame)
@@ -1167,21 +1491,123 @@ local function onAutoGuardDummyBulletHit(model: Model)
 	dummy.guardEndTime = 0
 end
 
--- NPC（サーバー所有オブジェクト）向けの水平押し戻し
-local function applyServerKnockback(targetRoot: BasePart, directionXZ: Vector3, speed: number, duration: number)
-	if targetRoot.Anchored or speed <= 0 or duration <= 0 then
+-- 技設定（DIRECTION_MODE / ANGLE_DEG）に基づいて水平押し出し方向ベクトルを算出する
+local function resolveMovePushDirection(
+	mode: CombatConfig.PushDirectionMode,
+	angleDeg: number,
+	fromOriginDir: Vector3,
+	attackerForwardDir: Vector3,
+	rawDiff: Vector3
+): Vector3
+	local baseDir = if mode == "AttackerForward" then attackerForwardDir else fromOriginDir
+	if baseDir.Magnitude <= 1e-4 then
+		baseDir = Vector3.new(0, 0, -1)
+	else
+		baseDir = Vector3.new(baseDir.X, 0, baseDir.Z).Unit
+	end
+
+	if mode == "LateralAngle" then
+		local fwd = if attackerForwardDir.Magnitude > 1e-4 then attackerForwardDir.Unit else baseDir
+		local rightFlat = fwd:Cross(Vector3.yAxis)
+		local rightUnit = if rightFlat.Magnitude > 1e-4 then rightFlat.Unit else Vector3.new(1, 0, 0)
+		local sideDot = rawDiff:Dot(rightUnit)
+		local sideSign = if math.abs(sideDot) > 0.05
+			then (if sideDot >= 0 then 1 else -1)
+			else (if math.random() < 0.5 then 1 else -1)
+		local rad = math.rad(angleDeg)
+		local combined = rightUnit * (sideSign * math.sin(rad)) + fwd * math.cos(rad)
+		return if combined.Magnitude > 1e-4 then combined.Unit else fwd
+	end
+
+	if math.abs(angleDeg) > 1e-4 then
+		local rotated = CFrame.Angles(0, math.rad(angleDeg), 0):VectorToWorldSpace(baseDir)
+		local flatRot = Vector3.new(rotated.X, 0, rotated.Z)
+		if flatRot.Magnitude > 1e-4 then
+			return flatRot.Unit
+		end
+	end
+	return baseDir
+end
+
+-- 浮かし／吹っ飛びの上昇中（0〜頂点）のみ「攻撃側 ↔ 浮かされた対象」ペア間の衝突を一時無効化する
+-- ※ 喰らった側の床・壁・他キャラクターとの衝突は通常通り維持される
+local function disablePairCollisionDuringAscent(attackerChar: Model, targetModel: Model, ascentDuration: number)
+	if ascentDuration <= 0 or not attackerChar.Parent or not targetModel.Parent or attackerChar == targetModel then
+		return
+	end
+
+	local existing = targetModel:FindFirstChild("LaunchAscentNoCollision")
+	if existing then
+		existing:Destroy()
+	end
+
+	local function collectCollidableBodyParts(model: Model): { BasePart }
+		local parts: { BasePart } = {}
+		for _, child in model:GetChildren() do
+			if child:IsA("BasePart") and (child.CanCollide or child.Name == "Torso" or child.Name == "Head" or child.Name == "HumanoidRootPart") then
+				table.insert(parts, child)
+			end
+		end
+		return parts
+	end
+
+	local attackerParts = collectCollidableBodyParts(attackerChar)
+	local targetParts = collectCollidableBodyParts(targetModel)
+	if #attackerParts == 0 or #targetParts == 0 then
+		return
+	end
+
+	local folder = Instance.new("Folder")
+	folder.Name = "LaunchAscentNoCollision"
+	for _, aPart in attackerParts do
+		for _, tPart in targetParts do
+			local ncc = Instance.new("NoCollisionConstraint")
+			ncc.Part0 = aPart
+			ncc.Part1 = tPart
+			ncc.Enabled = true
+			ncc.Parent = folder
+		end
+	end
+	folder.Parent = targetModel
+
+	task.delay(ascentDuration, function()
+		if folder.Parent then
+			folder:Destroy()
+		end
+	end)
+end
+
+-- NPC（サーバー所有オブジェクト）向けの押し戻し・放物線吹っ飛び／浮かし・叩きつけ（着地後バウンド対応）
+local function applyServerKnockback(
+	targetRoot: BasePart,
+	directionXZ: Vector3,
+	speed: number,
+	duration: number,
+	arcHeight: number?,
+	isSlam: boolean?
+)
+	local safeHeight = if arcHeight and arcHeight > 0 then arcHeight else 0
+	local slamMode = (isSlam == true)
+	local hasMotion = (speed > 0 and duration > 0) or (safeHeight > 0 and duration > 0)
+	if targetRoot.Anchored or (not hasMotion and not slamMode) then
 		return
 	end
 
 	local flat = Vector3.new(directionXZ.X, 0, directionXZ.Z)
-	if flat.Magnitude <= 1e-4 then
-		return
+	if flat.Magnitude > 1e-4 then
+		flat = flat.Unit
+	else
+		flat = Vector3.new(0, 0, -1)
 	end
-	flat = flat.Unit
 
 	local token = (npcKnockbackTokens[targetRoot] or 0) + 1
 	npcKnockbackTokens[targetRoot] = token
 
+	local oldConn = npcKnockbackConns[targetRoot]
+	if oldConn then
+		oldConn:Disconnect()
+		npcKnockbackConns[targetRoot] = nil
+	end
 	local oldVel = targetRoot:FindFirstChild("HitKnockbackVelocity")
 	if oldVel then
 		oldVel:Destroy()
@@ -1191,40 +1617,145 @@ local function applyServerKnockback(targetRoot: BasePart, directionXZ: Vector3, 
 		oldAtt:Destroy()
 	end
 
-	local att = Instance.new("Attachment")
-	att.Name = "HitKnockbackAttachment"
-	att.Parent = targetRoot
+	local parentModel = targetRoot.Parent
+	local targetHum = if parentModel and parentModel:IsA("Model") then parentModel:FindFirstChildOfClass("Humanoid") else nil
 
-	local v = flat * speed
-	local lv = Instance.new("LinearVelocity")
-	lv.Name = "HitKnockbackVelocity"
-	lv.Attachment0 = att
-	lv.RelativeTo = Enum.ActuatorRelativeTo.World
-	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
-	lv.PrimaryTangentAxis = Vector3.new(1, 0, 0)
-	lv.SecondaryTangentAxis = Vector3.new(0, 0, 1)
-	lv.MaxForce = math.huge
-	lv.PlaneVelocity = Vector2.new(v.X, v.Z)
-	lv.Parent = targetRoot
-
-	-- スリープ中の NPC アセンブリを即座に起こし、初動フレームから遅延なく押し戻す
-	local curVel = targetRoot.AssemblyLinearVelocity
-	targetRoot.AssemblyLinearVelocity = Vector3.new(v.X, curVel.Y, v.Z)
-
-	task.delay(duration, function()
-		if lv.Parent then
-			lv:Destroy()
+	local function cleanupKnockback(zeroHorizontal: boolean)
+		local c = npcKnockbackConns[targetRoot]
+		if c then
+			c:Disconnect()
+			npcKnockbackConns[targetRoot] = nil
 		end
-		if att.Parent then
-			att:Destroy()
-		end
-		if npcKnockbackTokens[targetRoot] == token then
-			npcKnockbackTokens[targetRoot] = nil
-			if targetRoot.Parent then
+		if targetRoot.Parent then
+			local vObj = targetRoot:FindFirstChild("HitKnockbackVelocity")
+			if vObj then
+				vObj:Destroy()
+			end
+			local aObj = targetRoot:FindFirstChild("HitKnockbackAttachment")
+			if aObj then
+				aObj:Destroy()
+			end
+			if zeroHorizontal and npcKnockbackTokens[targetRoot] == token then
 				local endVel = targetRoot.AssemblyLinearVelocity
 				targetRoot.AssemblyLinearVelocity = Vector3.new(0, endVel.Y, 0)
 			end
 		end
+		if npcKnockbackTokens[targetRoot] == token then
+			npcKnockbackTokens[targetRoot] = nil
+		end
+	end
+
+	-- 水平押し戻しのみ（高さ 0 かつ 非叩きつけ）：従来どおり最軽量の Plane モード
+	if safeHeight <= 0 and not slamMode then
+		if speed <= 0 or duration <= 0 then
+			return
+		end
+		local att = Instance.new("Attachment")
+		att.Name = "HitKnockbackAttachment"
+		att.Parent = targetRoot
+
+		local v = flat * speed
+		local lv = Instance.new("LinearVelocity")
+		lv.Name = "HitKnockbackVelocity"
+		lv.Attachment0 = att
+		lv.RelativeTo = Enum.ActuatorRelativeTo.World
+		lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+		lv.PrimaryTangentAxis = Vector3.new(1, 0, 0)
+		lv.SecondaryTangentAxis = Vector3.new(0, 0, 1)
+		lv.MaxForce = math.huge
+		lv.PlaneVelocity = Vector2.new(v.X, v.Z)
+		lv.Parent = targetRoot
+
+		local curVel = targetRoot.AssemblyLinearVelocity
+		targetRoot.AssemblyLinearVelocity = Vector3.new(v.X, curVel.Y, v.Z)
+
+		task.delay(duration, function()
+			if npcKnockbackTokens[targetRoot] == token then
+				cleanupKnockback(true)
+			end
+		end)
+		return
+	end
+
+	-- 放物線（吹っ飛び／浮かし）または叩きつけ（空中落下→着地後バウンド）
+	local att = Instance.new("Attachment")
+	att.Name = "HitKnockbackAttachment"
+	att.Parent = targetRoot
+
+	local lv = Instance.new("LinearVelocity")
+	lv.Name = "HitKnockbackVelocity"
+	lv.Attachment0 = att
+	lv.RelativeTo = Enum.ActuatorRelativeTo.World
+	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+	lv.MaxForce = math.huge
+	lv.VectorVelocity = Vector3.zero
+	lv.Parent = targetRoot
+
+	local slamDef = CombatConfig.SLAM_DEFAULTS
+	local maxFallSec = slamDef.MAX_FALL_FRAMES / FRAME_RATE
+	local isAirborneNow = (targetHum ~= nil) and (targetHum.FloorMaterial == Enum.Material.Air)
+	local phase: "SlamFall" | "Arc" = if slamMode and isAirborneNow then "SlamFall" else "Arc"
+	local phaseStart = os.clock()
+	local horizVel = flat * speed
+
+	local function beginArcPhase()
+		if not hasMotion then
+			targetRoot.AssemblyLinearVelocity = Vector3.zero
+			cleanupKnockback(true)
+			return
+		end
+		phase = "Arc"
+		phaseStart = os.clock()
+		local vy0 = if safeHeight > 0 then (4 * safeHeight / duration) else 0
+		if safeHeight > 0 and targetHum and targetHum.FloorMaterial ~= Enum.Material.Air then
+			targetHum:ChangeState(Enum.HumanoidStateType.Freefall)
+		end
+		local initVel = Vector3.new(horizVel.X, vy0, horizVel.Z)
+		lv.VectorVelocity = initVel
+		targetRoot.AssemblyLinearVelocity = initVel
+	end
+
+	if phase == "SlamFall" then
+		local fallVel = Vector3.new(0, -slamDef.DOWN_SPEED, 0)
+		lv.VectorVelocity = fallVel
+		targetRoot.AssemblyLinearVelocity = fallVel
+	else
+		beginArcPhase()
+		if npcKnockbackTokens[targetRoot] ~= token then
+			return
+		end
+	end
+
+	npcKnockbackConns[targetRoot] = RunService.Heartbeat:Connect(function()
+		if npcKnockbackTokens[targetRoot] ~= token or not targetRoot.Parent or targetRoot.Anchored or not lv.Parent then
+			cleanupKnockback(false)
+			return
+		end
+
+		local elapsed = os.clock() - phaseStart
+		if phase == "SlamFall" then
+			local landed = (targetHum ~= nil and targetHum.FloorMaterial ~= Enum.Material.Air)
+			if landed or elapsed >= maxFallSec then
+				beginArcPhase()
+			else
+				lv.VectorVelocity = Vector3.new(0, -slamDef.DOWN_SPEED, 0)
+			end
+			return
+		end
+
+		if elapsed >= duration then
+			cleanupKnockback(true)
+			return
+		end
+		if safeHeight > 0 and elapsed >= duration * 0.55 and targetHum and targetHum.FloorMaterial ~= Enum.Material.Air then
+			cleanupKnockback(true)
+			return
+		end
+
+		local vy = if safeHeight > 0
+			then (4 * safeHeight / duration) * (1 - 2 * (elapsed / duration))
+			else targetRoot.AssemblyLinearVelocity.Y
+		lv.VectorVelocity = Vector3.new(horizVel.X, vy, horizVel.Z)
 	end)
 end
 
@@ -1429,20 +1960,10 @@ local function schedulePlayerBackFollowup(player: Player, character: Model, targ
 		now = os.clock()
 
 		latest.dodgeToken += 1
-		latest.isDodging = false
-		latest.dodgeEndAt = 0
-		latest.invincibleUntil = 0
-
 		latest.attackToken += 1
 		currentToken = latest.attackToken
-		latest.isGuarding = false
-		latest.isSprinting = false
+		clearAllCombatActionFlags(player, character, false)
 		latest.isSlashing = true
-		latest.isJumpSlashing = false
-		latest.jumpSlashLanded = false
-		latest.jumpSlashLandedAt = 0
-		latest.isKicking = false
-		latest.isParrying = false
 		latest.lastAttackStartTime = now
 		latest.slashWindowEndAt = now + hitCfg.ACTIVE_END / (FRAME_RATE * speed)
 		latest.slashDodgeCancelStartAt = 0
@@ -1450,17 +1971,12 @@ local function schedulePlayerBackFollowup(player: Player, character: Model, targ
 		latest.comboStep = 0
 		latest.comboResetAt = 0
 		latest.canChainAt = now + moveLockDuration
+		latest.currentAttackEndAt = now + moveLockDuration
 		latest.finishCooldownUntil = now + moveLockDuration + followupCfg.COOLDOWN / FRAME_RATE
 
-		character:SetAttribute("IsGuarding", false)
-		character:SetAttribute("IsSprinting", false)
-		character:SetAttribute("IsDodging", false)
-		character:SetAttribute("IsInvincible", false)
 		character:SetAttribute("IsSlashing", true)
-		character:SetAttribute("IsJumpSlashing", false)
-		character:SetAttribute("IsKicking", false)
-		character:SetAttribute("IsParrying", false)
 		character:SetAttribute("ComboStep", 0)
+		syncPlayerWeaponVisibility(player)
 		updateMovementStats(player)
 
 		startActiveHitbox(player, character, followupCfg.HIT_KEY, currentToken, speed)
@@ -1500,7 +2016,9 @@ local function applyStunToPlayer(
 	pushDir: Vector3,
 	pushSpeed: number,
 	pushDuration: number,
-	eventName: string
+	eventName: string,
+	arcHeight: number?,
+	isSlam: boolean?
 )
 	local state = combatStates[player]
 	local now = os.clock()
@@ -1509,30 +2027,37 @@ local function applyStunToPlayer(
 	if not state then
 		return
 	end
+	-- ボディスラム投げ中のスーパーアーマー：HP 0 で死亡しない限り一切のスタン・ノックバックで中断させない
+	if state.isGrabSuperArmor then
+		return
+	end
+	-- タックル疾走中・ドロップキック着地前（28Fまで）・スラッシュ判定発生前（20Fまで）・後方ダッシュ攻撃判定発生前（22Fまで）のスーパーアーマー：ジャストガード弾かれ以外は中断させない
+	if (state.isTackling or state.isDropKickSuperArmor or state.isSlashSkillSuperArmor or state.isDashUppercutSuperArmor) and eventName ~= "JustAttackRecoil" then
+		return
+	end
 	-- ブレイクショット発動中は吹っ飛び以外の通常反撃で中断させない（スーパーアーマー）
 	if state.isBreakShotting and reactionKey ~= "Blowback" and reactionKey ~= "BlowbackProne" then
 		return
 	end
 
+	if state.isBodySlamming then
+		cleanupBodySlamSession(character, true)
+	end
+
 	state.stunToken += 1
 	myStunToken = state.stunToken
 	state.attackToken += 1 -- 実行中の攻撃・判定・連撃を即座に中断
-	state.isSlashing = false
-	state.isJumpSlashing = false
-	state.isBreakShotting = false
-	state.isSlashSkilling = false
-	state.jumpSlashLanded = false
-	state.jumpSlashLandedAt = 0
-	state.isKicking = false
-	state.isParrying = false
-	state.isGuarding = false
-	state.isSprinting = false
+	state.dodgeToken += 1
+	clearAllCombatActionFlags(player, character, false)
 	state.isGuardStunned = false
+	state.guardStunEndAt = 0
 	state.isStunned = true
+	state.stunEndAt = now + stunDuration
 	state.isRecoilStunned = isRecoil
-	state.slashWindowEndAt = 0
 	state.parryWindowUntil = 0
 	state.justGuardForceSlashUntil = 0
+	state.breakShotCancelStartAt = 0
+	state.breakShotCancelUntil = 0
 	if not isRecoil then
 		state.skillCancelStartAt = 0
 		state.skillCancelUntil = 0
@@ -1549,20 +2074,13 @@ local function applyStunToPlayer(
 	state.comboStep = 0
 	state.comboResetAt = 0
 
-	character:SetAttribute("IsGuarding", false)
-	character:SetAttribute("GuardStartedAt", 0)
-	character:SetAttribute("IsSprinting", false)
-	character:SetAttribute("IsSlashing", false)
-	character:SetAttribute("IsJumpSlashing", false)
-	character:SetAttribute("IsSlashSkilling", false)
-	character:SetAttribute("IsKicking", false)
-	character:SetAttribute("IsParrying", false)
 	character:SetAttribute("IsGuardStunned", false)
+	syncPlayerWeaponVisibility(player)
 	character:SetAttribute("IsStunned", true)
 	character:SetAttribute("ComboStep", 0)
 	updateMovementStats(player)
 
-	combatActionEvent:FireClient(player, eventName, reactionKey, stunDuration, pushDir, pushSpeed, pushDuration)
+	combatActionEvent:FireClient(player, eventName, reactionKey, stunDuration, pushDir, pushSpeed, pushDuration, arcHeight or 0, isSlam == true)
 
 	task.delay(stunDuration, function()
 		local latest = combatStates[player]
@@ -1601,22 +2119,12 @@ local function extendTargetStunForBreakShot(targetModel: Model, holdDuration: nu
 		myStunToken = targetState.stunToken
 		targetState.attackToken += 1
 		targetState.dodgeToken += 1
-		targetState.isSlashing = false
-		targetState.isJumpSlashing = false
-		targetState.isBreakShotting = false
-		targetState.isSlashSkilling = false
-		targetState.jumpSlashLanded = false
-		targetState.jumpSlashLandedAt = 0
-		targetState.isKicking = false
-		targetState.isParrying = false
-		targetState.isGuarding = false
-		targetState.isSprinting = false
-		targetState.isDodging = false
+		clearAllCombatActionFlags(targetPlayer, targetModel, false)
 		targetState.isGuardStunned = false
+		targetState.guardStunEndAt = 0
 		targetState.isStunned = true
+		targetState.stunEndAt = os.clock() + holdDuration
 		targetState.isRecoilStunned = false
-		targetState.invincibleUntil = 0
-		targetState.slashWindowEndAt = 0
 		targetState.slashDodgeCancelStartAt = 0
 		targetState.slashDodgeCancelUntil = 0
 		targetState.parryWindowUntil = 0
@@ -1624,18 +2132,10 @@ local function extendTargetStunForBreakShot(targetModel: Model, holdDuration: nu
 		targetState.comboStep = 0
 		targetState.comboResetAt = 0
 
-		targetModel:SetAttribute("IsGuarding", false)
-		targetModel:SetAttribute("GuardStartedAt", 0)
-		targetModel:SetAttribute("IsSprinting", false)
-		targetModel:SetAttribute("IsSlashing", false)
-		targetModel:SetAttribute("IsJumpSlashing", false)
-		targetModel:SetAttribute("IsKicking", false)
-		targetModel:SetAttribute("IsParrying", false)
-		targetModel:SetAttribute("IsDodging", false)
-		targetModel:SetAttribute("IsInvincible", false)
 		targetModel:SetAttribute("IsGuardStunned", false)
 		targetModel:SetAttribute("IsStunned", true)
 		targetModel:SetAttribute("ComboStep", 0)
+		syncPlayerWeaponVisibility(targetPlayer)
 		updateMovementStats(targetPlayer)
 
 		combatActionEvent:FireClient(targetPlayer, "HoldStunForBreakShot", holdDuration)
@@ -1667,17 +2167,32 @@ local function extendTargetStunForBreakShot(targetModel: Model, holdDuration: nu
 	end
 end
 
-local function setKnockdownInvincibility(targetModel: Model, duration: number)
+-- 起き上がり無敵の付与・予約（startDelay > 0 の場合は起き上がり開始フレーム到達時にのみ無敵化。空中・ダウン中の追撃時はトークン更新で予約自動解除）
+local function setKnockdownInvincibility(targetModel: Model, duration: number, startDelay: number?)
 	local token = (knockdownInvincibleTokens[targetModel] or 0) + 1
 	knockdownInvincibleTokens[targetModel] = token
 
-	if duration > 0 then
-		knockdownInvincibleUntil[targetModel] = os.clock() + duration
+	local function clearNow()
+		knockdownInvincibleUntil[targetModel] = nil
 		if targetModel.Parent then
-			targetModel:SetAttribute("IsKnockdownInvincible", true)
-			combatActionEvent:FireAllClients("KnockdownInvincible", targetModel, duration)
+			targetModel:SetAttribute("IsKnockdownInvincible", false)
+			combatActionEvent:FireAllClients("KnockdownInvincible", targetModel, 0)
 		end
-		task.delay(duration, function()
+	end
+
+	local function activateFor(invincSec: number)
+		if knockdownInvincibleTokens[targetModel] ~= token or not targetModel.Parent then
+			return
+		end
+		local hum = targetModel:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then
+			clearNow()
+			return
+		end
+		knockdownInvincibleUntil[targetModel] = os.clock() + invincSec
+		targetModel:SetAttribute("IsKnockdownInvincible", true)
+		combatActionEvent:FireAllClients("KnockdownInvincible", targetModel, invincSec)
+		task.delay(invincSec, function()
 			if knockdownInvincibleTokens[targetModel] ~= token then
 				return
 			end
@@ -1686,12 +2201,26 @@ local function setKnockdownInvincibility(targetModel: Model, duration: number)
 				targetModel:SetAttribute("IsKnockdownInvincible", false)
 			end
 		end)
-	else
+	end
+
+	if duration <= 0 then
+		clearNow()
+		return
+	end
+
+	local safeDelay = if startDelay and startDelay > 0 then startDelay else 0
+	if safeDelay > 0 then
+		-- 空中〜ダウン着地中は無敵にせず（追撃可能）、起き上がりモーション開始フレーム到達で無敵を付与する
 		knockdownInvincibleUntil[targetModel] = nil
 		if targetModel.Parent then
 			targetModel:SetAttribute("IsKnockdownInvincible", false)
 			combatActionEvent:FireAllClients("KnockdownInvincible", targetModel, 0)
 		end
+		task.delay(safeDelay, function()
+			activateFor(duration)
+		end)
+	else
+		activateFor(duration)
 	end
 end
 
@@ -1714,6 +2243,78 @@ local function isTargetInvincible(targetModel: Model): boolean
 	return targetModel:GetAttribute("IsInvincible") == true
 end
 
+-- スーパーアーマー判定：該当状態なら被ダメージ倍率を返し、非スーパーアーマー時は nil を返す
+-- ・ボディスラム投げ中（IsGrabSuperArmor）：0.5 倍
+-- ・タックル疾走中（IsTackling、後隙歩行 IsTacklePostWalking は対象外）：1.0 倍
+-- ・ドロップキック着地まで（IsDropKickSuperArmor、0F〜28F）：1.0 倍
+-- ・スラッシュ攻撃判定発生まで（IsSlashSkillSuperArmor、0F〜20F）：1.0 倍
+-- ・後方ダッシュ攻撃判定発生まで（IsDashUppercutSuperArmor、0F〜22F）：0.8 倍（ダメージ -20%）
+local function getSuperArmorDamageMultiplier(targetModel: Model): number?
+	local targetPlayer = Players:GetPlayerFromCharacter(targetModel)
+	if targetPlayer then
+		local targetState = combatStates[targetPlayer]
+		if targetState then
+			if targetState.isGrabSuperArmor then
+				return CombatConfig.BODY_SLAM_SKILL.SUPER_ARMOR_DAMAGE_MULTIPLIER
+			end
+			if targetState.isTackling then
+				return CombatConfig.TACKLE_SKILL.SUPER_ARMOR_DAMAGE_MULTIPLIER
+			end
+			if targetState.isDropKickSuperArmor then
+				return CombatConfig.DROP_KICK.SUPER_ARMOR_DAMAGE_MULTIPLIER
+			end
+			if targetState.isSlashSkillSuperArmor then
+				return CombatConfig.SLASH_SKILL.SUPER_ARMOR_DAMAGE_MULTIPLIER
+			end
+			if targetState.isDashUppercutSuperArmor then
+				return CombatConfig.DASH_ATTACKS.Backward.SUPER_ARMOR_DAMAGE_MULTIPLIER or 0.8
+			end
+		end
+	end
+	if targetModel:GetAttribute("IsGrabSuperArmor") == true then
+		return CombatConfig.BODY_SLAM_SKILL.SUPER_ARMOR_DAMAGE_MULTIPLIER
+	end
+	if targetModel:GetAttribute("IsTackling") == true then
+		return CombatConfig.TACKLE_SKILL.SUPER_ARMOR_DAMAGE_MULTIPLIER
+	end
+	if targetModel:GetAttribute("IsDropKickSuperArmor") == true then
+		return CombatConfig.DROP_KICK.SUPER_ARMOR_DAMAGE_MULTIPLIER
+	end
+	if targetModel:GetAttribute("IsSlashSkillSuperArmor") == true then
+		return CombatConfig.SLASH_SKILL.SUPER_ARMOR_DAMAGE_MULTIPLIER
+	end
+	if targetModel:GetAttribute("IsDashUppercutSuperArmor") == true then
+		return CombatConfig.DASH_ATTACKS.Backward.SUPER_ARMOR_DAMAGE_MULTIPLIER or 0.8
+	end
+	return nil
+end
+
+-- 攻撃ヒット時のスタミナ増減（攻撃側は STAMINA_GAIN 分回復、被弾側は回復分の半分・端数切り上げ分減少）
+local function applyCombatHitStaminaExchange(
+	attackerPlayer: Player?,
+	attackerChar: Model,
+	targetModel: Model,
+	gainAmount: number
+)
+	if gainAmount <= 0 then
+		return
+	end
+
+	local drainAmount = math.ceil(gainAmount / 2)
+	if attackerPlayer then
+		staminaModifyEvent:Fire(attackerPlayer, gainAmount)
+	else
+		CombatNpcAI.modifyStamina(attackerChar, gainAmount)
+	end
+
+	local targetPlayer = Players:GetPlayerFromCharacter(targetModel)
+	if targetPlayer then
+		staminaModifyEvent:Fire(targetPlayer, -drainAmount)
+	else
+		CombatNpcAI.modifyStamina(targetModel, -drainAmount)
+	end
+end
+
 local function applyHitToTarget(
 	attackerPlayer: Player?,
 	attackerChar: Model,
@@ -1721,7 +2322,8 @@ local function applyHitToTarget(
 	targetHumanoid: Humanoid,
 	hitCfg: CombatConfig.AttackHitboxConfig,
 	hitKey: string,
-	hitActiveOffset: number?
+	hitActiveOffset: number?,
+	overrideOriginPos: Vector3?
 )
 	if targetHumanoid.Health <= 0 then
 		return
@@ -1731,11 +2333,12 @@ local function applyHitToTarget(
 		then "BreakShot"
 		elseif hitKey == "Parry" then "Parry"
 		elseif hitKey == "SlashSkill" then "SlashSkill"
-		elseif hitKey == "Kick" or hitKey == "MmaKick" or hitKey == "SpinKick" then "Kick"
+		elseif hitKey == "BodySlamImpact" or hitKey == "BodySlamShockwave" then "BodySlam"
+		elseif hitKey == "Kick" or hitKey == "MmaKick" or hitKey == "SpinKick" or hitKey == "Tackle" or hitKey == "DropKick" then "Kick"
 		else "Slash"
 
-	-- 吹っ飛びダウン〜立ち上がり完了（行動可能）までの間はブレイクショット含め全攻撃を無効化する
-	if isTargetKnockdownInvincible(targetModel) then
+	-- 吹っ飛びダウン〜立ち上がり完了（行動可能）までの間は通常攻撃・スラッシュ等を無効化（タックル／ドロップキックは同一対象へ複数ヒット可）
+	if not hitCfg.ALLOW_KNOCKDOWN_HIT and isTargetKnockdownInvincible(targetModel) then
 		combatActionEvent:FireAllClients("HitEffect", targetModel, 0, "Small", "Dodged", attackKind)
 		return
 	end
@@ -1746,20 +2349,43 @@ local function applyHitToTarget(
 		return
 	end
 
+	-- スーパーアーマー（ボディスラム投げ中 0.5 倍／タックル疾走中・ドロップキック着地まで・スラッシュ判定発生前 1.0 倍）：中断・ノックバック完全無効
+	local superArmorDmgMult = getSuperArmorDamageMultiplier(targetModel)
+	if superArmorDmgMult ~= nil then
+		local saDamage = if hitCfg.DAMAGE > 0 then math.max(1, math.floor(hitCfg.DAMAGE * superArmorDmgMult + 0.5)) else 0
+		if saDamage > 0 then
+			local prevHealth = targetHumanoid.Health
+			targetHumanoid:TakeDamage(saDamage)
+			tryHealPlayerOnEnemyKill(attackerPlayer, targetModel, prevHealth, targetHumanoid)
+			local targetPlayerSa = Players:GetPlayerFromCharacter(targetModel)
+			if not attackerPlayer and targetPlayerSa and attackerChar:GetAttribute("IsCombatNPC") == true then
+				npcDamageDealtToPlayers[attackerChar] = (npcDamageDealtToPlayers[attackerChar] or 0) + saDamage
+			end
+		end
+		applyCombatHitStaminaExchange(attackerPlayer, attackerChar, targetModel, CombatConfig.getMoveStaminaGain(hitKey))
+		combatActionEvent:FireAllClients("HitEffect", targetModel, saDamage, "Small", "Hit", attackKind)
+		return
+	end
+
 	local guardCfg = CombatConfig.GUARD_SETTINGS
+	local moveGuard = CombatConfig.resolveMoveGuardConfig(hitKey)
 	local attackerRoot = attackerChar:FindFirstChild("HumanoidRootPart")
 	local targetRoot = targetModel:FindFirstChild("HumanoidRootPart") or targetModel.PrimaryPart
 	local pushDir = Vector3.new(0, 0, -1)
 	local hitPushDir = Vector3.new(0, 0, -1)
-	if attackerRoot and attackerRoot:IsA("BasePart") and targetRoot and targetRoot:IsA("BasePart") then
-		local diff = targetRoot.Position - attackerRoot.Position
+	local rawFlatDiff = Vector3.new(0, 0, -1)
+	if targetRoot and targetRoot:IsA("BasePart") and (overrideOriginPos or (attackerRoot and attackerRoot:IsA("BasePart"))) then
+		local originPos = if overrideOriginPos then overrideOriginPos else (attackerRoot :: BasePart).Position
+		local diff = targetRoot.Position - originPos
 		local flat = Vector3.new(diff.X, 0, diff.Z)
+		rawFlatDiff = flat
 		if flat.Magnitude > 1e-4 then
 			pushDir = flat.Unit
 		end
 
-		-- ヒットバックは攻撃側の正面方向へ揃えることで、斜めに当たっても連撃の延長線上に運べるようにする
-		local attackerLook = Vector3.new(attackerRoot.CFrame.LookVector.X, 0, attackerRoot.CFrame.LookVector.Z)
+		local attackerLook = if not overrideOriginPos and attackerRoot and attackerRoot:IsA("BasePart")
+			then Vector3.new(attackerRoot.CFrame.LookVector.X, 0, attackerRoot.CFrame.LookVector.Z)
+			else flat
 		if attackerLook.Magnitude > 1e-4 then
 			hitPushDir = attackerLook.Unit
 		else
@@ -1786,9 +2412,7 @@ local function applyHitToTarget(
 	local targetPlayer = Players:GetPlayerFromCharacter(targetModel)
 
 	-- =========================================================================
-	-- 剣撃を盾でガードした場合：ダメージ軽減（デフォルト0）、ガード側へ微量ガードバック＆短い硬直、
-	-- 攻撃側へ長い弾かれ硬直（＝ガード側が明確に有利！）
-	-- ガード開始から 5F 以内のガード成功時はジャストガードとなり、攻撃側へ 10F 振りかぶりヒットストップ＋通常弾かれ 33F（計 43F・ダッシュキャンセル不可）を適用
+	-- 技別ガード設定（moveGuard）＋共通 JG ボーナスによるガード処理
 	-- =========================================================================
 	if blocked then
 		local guardStartedAt = targetModel:GetAttribute("GuardStartedAt")
@@ -1797,35 +2421,44 @@ local function applyHitToTarget(
 			and (guardStartedAt > 0)
 			and ((os.clock() - guardStartedAt) <= justGuardWindow)
 		local defenderGuardStun = (
-			guardCfg.DEFENDER_GUARD_STUN
+			moveGuard.DEFENDER_STUN
 			+ (if isJustGuard then guardCfg.JUST_GUARD_DEFENDER_EXTRA_STUN else 0)
 		) / FRAME_RATE
-		local guardPushbackDuration = guardCfg.GUARD_PUSHBACK_DURATION / FRAME_RATE
+		local gbCfg = moveGuard.GUARD_BACK
+		local guardPushbackDuration = gbCfg.DURATION / FRAME_RATE
+		local defenderGuardPushSpeed = if guardPushbackDuration > 0 and gbCfg.DISTANCE > 0
+			then (gbCfg.DISTANCE / guardPushbackDuration)
+			else 0
+		local defenderGuardPushDir = resolveMovePushDirection(
+			gbCfg.DIRECTION_MODE,
+			gbCfg.ANGLE_DEG,
+			pushDir,
+			hitPushDir,
+			rawFlatDiff
+		)
 		local hitstopDuration = if isJustGuard
 			then (guardCfg.JUST_GUARD_HITSTOP_FRAMES / FRAME_RATE)
 			else 0
-		local isSlashSkillNormalGuard = (hitKey == "SlashSkill") and (not isJustGuard)
 		local skillCfg = CombatConfig.SLASH_SKILL
-		local baseRecoilStun = if isSlashSkillNormalGuard
-			then (skillCfg.GUARD_RECOIL_STUN / FRAME_RATE)
-			else (
-				guardCfg.ATTACKER_RECOIL_STUN
-				+ (if isJustGuard then guardCfg.JUST_GUARD_ATTACKER_EXTRA_STUN else 0)
-			) / FRAME_RATE
+		local baseRecoilStun = (
+			moveGuard.ATTACKER_RECOIL_STUN
+			+ (if isJustGuard then guardCfg.JUST_GUARD_ATTACKER_EXTRA_STUN else 0)
+		) / FRAME_RATE
 		local attackerRecoilStun = baseRecoilStun + hitstopDuration
-		local attackerRecoilPushbackSpeed = if isSlashSkillNormalGuard
-			then skillCfg.GUARD_RECOIL_PUSHBACK_SPEED
-			else guardCfg.ATTACKER_RECOIL_PUSHBACK_SPEED
-		local attackerRecoilPushbackDuration = (if isSlashSkillNormalGuard
-			then skillCfg.GUARD_RECOIL_PUSHBACK_DURATION
-			else guardCfg.ATTACKER_RECOIL_PUSHBACK_DURATION) / FRAME_RATE
+		local apCfg = moveGuard.ATTACKER_PUSHBACK
+		local attackerRecoilPushbackDuration = apCfg.DURATION / FRAME_RATE
+		local attackerRecoilPushbackSpeed = if attackerRecoilPushbackDuration > 0 and apCfg.DISTANCE > 0
+			then (apCfg.DISTANCE / attackerRecoilPushbackDuration)
+			else 0
 		local recoilEventName = if isJustGuard then "JustAttackRecoil" else "AttackRecoil"
 		local npcRecoilKey = if isJustGuard then "JustRecoil" else "Recoil"
 		local defenderHitKind = if isJustGuard then "JustBlocked" else "Blocked"
 		local attackerHitKind = if isJustGuard then "JustRecoil" else "Recoil"
 		local chipDamage = math.floor(hitCfg.DAMAGE * guardCfg.BLOCK_DAMAGE_MULTIPLIER + 0.5)
 		if chipDamage > 0 then
+			local prevHealth = targetHumanoid.Health
 			targetHumanoid:TakeDamage(chipDamage)
+			tryHealPlayerOnEnemyKill(attackerPlayer, targetModel, prevHealth, targetHumanoid)
 			if not attackerPlayer and targetPlayer and attackerChar:GetAttribute("IsCombatNPC") == true then
 				npcDamageDealtToPlayers[attackerChar] = (npcDamageDealtToPlayers[attackerChar] or 0) + chipDamage
 			end
@@ -1840,13 +2473,14 @@ local function applyHitToTarget(
 			end
 		end
 
-		-- 1. ガード側へ微量のガードバックと短いガード硬直を適用（ジャストガード成功時は 5F のパリィ受付を付与）
+		-- 1. ガード側へ技別のガードバックとガード硬直を適用（ジャストガード成功時は 5F のパリィ受付を付与）
 		if targetPlayer then
 			local targetState = combatStates[targetPlayer]
 			if targetState then
 				targetState.guardStunToken += 1
 				local myGuardToken = targetState.guardStunToken
 				targetState.isGuardStunned = true
+				targetState.guardStunEndAt = os.clock() + defenderGuardStun
 				targetState.parryWindowUntil = if isJustGuard
 					then (os.clock() + CombatConfig.PARRY_ATTACK.INPUT_WINDOW / FRAME_RATE)
 					else 0
@@ -1860,8 +2494,8 @@ local function applyHitToTarget(
 					targetPlayer,
 					"GuardBlocked",
 					defenderGuardStun,
-					pushDir,
-					guardCfg.GUARD_PUSHBACK_SPEED,
+					defenderGuardPushDir,
+					defenderGuardPushSpeed,
 					guardPushbackDuration,
 					isJustGuard
 				)
@@ -1878,13 +2512,16 @@ local function applyHitToTarget(
 				end)
 			end
 		elseif targetRoot and targetRoot:IsA("BasePart") then
-			applyServerKnockback(targetRoot, pushDir, guardCfg.GUARD_PUSHBACK_SPEED, guardPushbackDuration)
+			applyServerKnockback(targetRoot, defenderGuardPushDir, defenderGuardPushSpeed, guardPushbackDuration, gbCfg.HEIGHT, false)
 			CombatNpcAI.onGuardBlocked(targetModel, defenderGuardStun, isJustGuard)
 			onAutoGuardDummyBlocked(targetModel, defenderGuardStun)
 		end
 
-		-- 2. 攻撃側を弾き、硬直を適用（スラッシュ通常ガード時は専用 15F=-5F 不利、ジャストガード時は 10F 振りかぶり＋43F 弾かれ）
-		if attackerPlayer then
+		-- 2. 攻撃側を弾き、技別の弾かれ硬直を適用（NO_RECOIL の技は通常ガード時に弾かれず押し切り、JG のみ弾かれ）
+		local skipAttackerRecoil = (not isJustGuard) and moveGuard.NO_RECOIL
+		if skipAttackerRecoil then
+			-- 通常ガード時は防御側へガードバックを与えつつ攻撃側の突進・動作を継続する
+		elseif attackerPlayer then
 			applyStunToPlayer(
 				attackerPlayer,
 				attackerChar,
@@ -1893,9 +2530,11 @@ local function applyHitToTarget(
 				-pushDir,
 				attackerRecoilPushbackSpeed,
 				attackerRecoilPushbackDuration,
-				recoilEventName
+				recoilEventName,
+				0,
+				false
 			)
-			-- 対象剣撃が通常ガードされた場合のみ、弾かれ硬直を E キーでキャンセルできる受付を付与（ジャストガード時は不可）
+			-- 対象剣撃が通常ガードされた場合のみ、弾かれ硬直をスキルキャンセルできる受付を付与（ジャストガード時は不可）
 			if not isJustGuard and SKILL_CANCEL_ELIGIBLE_HIT_KEYS[hitKey] then
 				grantSkillCancelWindow(attackerPlayer, 0, skillCfg.SKILL_CANCEL_GUARD_WINDOW / FRAME_RATE)
 			end
@@ -1919,8 +2558,10 @@ local function applyHitToTarget(
 					applyServerKnockback(
 						attackerRoot,
 						-pushDir,
-						guardCfg.ATTACKER_RECOIL_PUSHBACK_SPEED,
-						attackerRecoilPushbackDuration
+						attackerRecoilPushbackSpeed,
+						attackerRecoilPushbackDuration,
+						0,
+						false
 					)
 				end
 				playNpcHitReaction(attackerChar, attackerHum, guardCfg.ATTACKER_RECOIL_REACTION, baseRecoilStun)
@@ -1939,7 +2580,7 @@ local function applyHitToTarget(
 	end
 
 	-- =========================================================================
-	-- 通常ヒット / カウンターヒット / ガード崩し（蹴り）ヒット / 背後攻撃（よろけ）
+	-- 技別ヒット設定（moveHit）による通常ヒット / カウンター / 吹っ飛び / 浮かし / 叩きつけ / 背後よろけ
 	-- =========================================================================
 	local backCfg = CombatConfig.BACK_ATTACK_SETTINGS
 	local isBackAttack = false
@@ -1951,40 +2592,86 @@ local function applyHitToTarget(
 	end
 
 	local isCounterHit = (attackKind == "Slash") and isTargetInSlashWindow(targetModel)
+	local moveHit = CombatConfig.resolveMoveHitConfig(hitKey, isCounterHit)
 	local wasFlinched = targetModel:GetAttribute("IsHeartbreak") == true
 	local finalDamage = hitCfg.DAMAGE
-	-- ひるみ（ハートブレイク）中の相手への蹴りは再度ひるみにならず、斬りと同じノーマルヒット扱い（Small）にしてひるみを解除する
-	-- 吹っ飛び属性（Blowback）は正面（背面以外）で喰らうと仰向け吹っ飛び（Blowback）、背面で喰らうとうつ伏せ吹っ飛び（BlowbackProne）になる
-	-- 背後から通常剣撃・ダッシュ攻撃（attackKind == "Slash"）を受けた場合は「よろけ（2歩の千鳥足）」へ変化させる
-	local reactionKey: CombatConfig.HitReactionKey = if hitCfg.REACTION == "Blowback"
-		then (if isBackAttack then "BlowbackProne" else "Blowback")
-		elseif hitCfg.REACTION == "FaceCrumple" and not wasFlinched then "FaceCrumple"
-		elseif hitCfg.REACTION == "FaceCrumple" and wasFlinched then "Small"
-		elseif isBackAttack and attackKind == "Slash" then "Stagger"
-		elseif guardBroken then "Large"
-		else hitCfg.REACTION
+	local isSlamHit = moveHit.SLAM ~= nil
+	local isBlowbackHit = moveHit.BLOWBACK
+	local reactionKey: CombatConfig.HitReactionKey
+	if isSlamHit then
+		if moveHit.SLAM == "Prone" then
+			reactionKey = "BlowbackProne"
+		elseif moveHit.SLAM == "Supine" then
+			reactionKey = "Blowback"
+		else
+			reactionKey = if isBackAttack then "BlowbackProne" else "Blowback"
+		end
+	elseif isBlowbackHit then
+		reactionKey = if moveHit.HEAD_TOWARD_ATTACKER then "Blowback" elseif isBackAttack then "BlowbackProne" else "Blowback"
+	elseif moveHit.REACTION == "FaceCrumple" and not wasFlinched then
+		reactionKey = "FaceCrumple"
+	elseif moveHit.REACTION == "FaceCrumple" and wasFlinched then
+		reactionKey = "Small"
+	elseif isBackAttack and attackKind == "Slash" then
+		reactionKey = "Stagger"
+	elseif guardBroken then
+		reactionKey = "Large"
+	else
+		reactionKey = moveHit.REACTION
+	end
+
+	-- 背後よろけ・ひるみ中追撃（Small 化）・ガード崩し変化時は変化先モーションの硬直／押し戻しを使用、それ以外は技側（moveHit）の値をそのまま使用
+	local usedOverrideReaction = (reactionKey == "Stagger")
+		or (moveHit.REACTION == "FaceCrumple" and wasFlinched)
+		or (guardBroken and moveHit.REACTION ~= "FaceCrumple" and not isBlowbackHit and not isSlamHit)
 	local reactionCfg = CombatConfig.getHitReactionConfig(reactionKey)
-	local appliedStunDuration = (if isCounterHit
-		then reactionCfg.COUNTER_STUN_DURATION
-		else reactionCfg.STUN_DURATION) / FRAME_RATE
+	local appliedStunDuration: number
+	local knockbackDuration: number
+	local appliedKnockbackSpeed: number
+	local appliedArcHeight: number
+	local appliedPushDir: Vector3
+
+	if usedOverrideReaction then
+		appliedStunDuration = (if isCounterHit
+			then reactionCfg.COUNTER_STUN_DURATION
+			else reactionCfg.STUN_DURATION) / FRAME_RATE
+		knockbackDuration = reactionCfg.KNOCKBACK_DURATION / FRAME_RATE
+		appliedKnockbackSpeed = reactionCfg.KNOCKBACK_SPEED
+		appliedArcHeight = 0
+		appliedPushDir = if reactionKey == "Stagger" then pushDir else hitPushDir
+	else
+		appliedStunDuration = (if isCounterHit then moveHit.COUNTER_STUN else moveHit.STUN) / FRAME_RATE
+		local kbCfg = moveHit.KNOCKBACK
+		knockbackDuration = kbCfg.DURATION / FRAME_RATE
+		appliedKnockbackSpeed = if knockbackDuration > 0 and kbCfg.DISTANCE > 0
+			then (kbCfg.DISTANCE / knockbackDuration)
+			else 0
+		appliedArcHeight = kbCfg.HEIGHT
+		appliedPushDir = resolveMovePushDirection(
+			kbCfg.DIRECTION_MODE,
+			kbCfg.ANGLE_DEG,
+			pushDir,
+			hitPushDir,
+			rawFlatDiff
+		)
+	end
+
 	-- 3連撃2発目（Slash2）の通常ヒット時は持続後半で当たっても硬直解除を 37F 基準へ揃え、
 	-- 最速3撃目（40F）に対して硬直明けガードが確実に 5F 以内（ジャストガード）になるよう補正する（背後よろけ時は適用しない）
 	if hitKey == "Slash2" and not isCounterHit and reactionKey ~= "Stagger" and hitActiveOffset and hitActiveOffset > 0 then
 		appliedStunDuration = math.max(12 / FRAME_RATE, appliedStunDuration - hitActiveOffset)
 	end
-	local knockbackDuration = reactionCfg.KNOCKBACK_DURATION / FRAME_RATE
-	-- ふっとび（仰向け／うつ伏せ）・背後よろけ（Stagger）は攻撃側HRP→被弾側HRPの直線方向（pushDir）を基準に押し出す
-	local appliedPushDir = if reactionKey == "Blowback" or reactionKey == "BlowbackProne" or reactionKey == "Stagger"
-		then pushDir
-		else hitPushDir
 
 	if finalDamage > 0 then
+		local prevHealth = targetHumanoid.Health
 		lastHitDirection[targetModel] = appliedPushDir
 		targetHumanoid:TakeDamage(finalDamage)
+		tryHealPlayerOnEnemyKill(attackerPlayer, targetModel, prevHealth, targetHumanoid)
 		if not attackerPlayer and targetPlayer and attackerChar:GetAttribute("IsCombatNPC") == true then
 			npcDamageDealtToPlayers[attackerChar] = (npcDamageDealtToPlayers[attackerChar] or 0) + finalDamage
 		end
 	end
+	applyCombatHitStaminaExchange(attackerPlayer, attackerChar, targetModel, CombatConfig.getMoveStaminaGain(hitKey))
 
 	local targetAlive = targetHumanoid.Health > 0
 	if targetAlive and reactionKey == "FaceCrumple" then
@@ -1995,22 +2682,38 @@ local function applyHitToTarget(
 		setHeartbreakState(targetModel, false)
 	end
 
-	-- 吹っ飛びダウン（Blowback / BlowbackProne）発生時：倒れてから立ち上がり完了（行動可能になる硬直終了 87F）まで無敵にする
-	if targetAlive and (reactionKey == "Blowback" or reactionKey == "BlowbackProne") then
-		setKnockdownInvincibility(targetModel, appliedStunDuration)
-	elseif not targetAlive then
+	-- 起き上がり無敵の制御：追撃を想定し、空中・ダウン中は追撃可能・起き上がりモーション中のみ無敵にする
+	-- （通常ヒットや空中追撃が当たった時点で、前のダウンの起き上がり無敵予約は即キャンセルされる）
+	if targetAlive and (isBlowbackHit or isSlamHit) and moveHit.GETUP_INVINCIBLE_START ~= nil then
+		local getupDelay = moveHit.GETUP_INVINCIBLE_START / FRAME_RATE
+		local invincDur = appliedStunDuration - getupDelay
+		if invincDur > 0 then
+			setKnockdownInvincibility(targetModel, invincDur, getupDelay)
+		else
+			setKnockdownInvincibility(targetModel, 0)
+		end
+	else
 		setKnockdownInvincibility(targetModel, 0)
 	end
 
-	-- 吹っ飛び姿勢の向き合わせ：
-	-- ・正面被弾（Blowback）：攻撃側方向へ向け、確実に「仰向け」姿勢で後方12スタッド吹き飛ばす
-	-- ・背面被弾（BlowbackProne）：吹き飛び方向（背中が攻撃側）へ向け、確実に「うつ伏せ」姿勢で前方12スタッド吹き飛ばす
-	if targetAlive and targetRoot and targetRoot:IsA("BasePart") and pushDir.Magnitude > 1e-4 then
+	-- 吹っ飛び・叩きつけ姿勢の向き合わせ：
+	-- ・仰向け（Blowback）：通常は攻撃者側向き（頭が奥・足が手前）、HEAD_TOWARD_ATTACKER 指定時は反転して仰向け（頭がこちら側・足が奥側）
+	-- ・うつ伏せ（BlowbackProne）：押し出し方向へ揃え、うつ伏せ姿勢で吹き飛ばす／叩きつける
+	if targetAlive and targetRoot and targetRoot:IsA("BasePart") and appliedPushDir.Magnitude > 1e-4 then
 		if reactionKey == "Blowback" then
-			targetRoot.CFrame = CFrame.lookAt(targetRoot.Position, targetRoot.Position - pushDir)
+			if moveHit.HEAD_TOWARD_ATTACKER then
+				targetRoot.CFrame = CFrame.lookAt(targetRoot.Position, targetRoot.Position + appliedPushDir)
+			else
+				targetRoot.CFrame = CFrame.lookAt(targetRoot.Position, targetRoot.Position - appliedPushDir)
+			end
 		elseif reactionKey == "BlowbackProne" then
-			targetRoot.CFrame = CFrame.lookAt(targetRoot.Position, targetRoot.Position + pushDir)
+			targetRoot.CFrame = CFrame.lookAt(targetRoot.Position, targetRoot.Position + appliedPushDir)
 		end
+	end
+
+	-- 浮かし／吹っ飛びの上昇中（0〜頂点）は「攻撃側 ↔ 浮かされた対象」ペア間の衝突を一時無効化し、攻撃側のすくい上げ跳ねを防ぐ
+	if targetAlive and appliedArcHeight > 0 and knockbackDuration > 0 then
+		disablePairCollisionDuringAscent(attackerChar, targetModel, knockbackDuration * 0.5)
 	end
 
 	if targetPlayer then
@@ -2021,9 +2724,11 @@ local function applyHitToTarget(
 				reactionKey,
 				appliedStunDuration,
 				appliedPushDir,
-				reactionCfg.KNOCKBACK_SPEED,
+				appliedKnockbackSpeed,
 				knockbackDuration,
-				"HitReact"
+				"HitReact",
+				appliedArcHeight,
+				isSlamHit
 			)
 			-- NPC の攻撃ヒットを NPC AI 側へ通知する（蹴り・パリィでひるみさせた→ブレイクショット/3連撃追撃、剣撃→ヒット確認分岐）
 			if not attackerPlayer then
@@ -2048,7 +2753,7 @@ local function applyHitToTarget(
 				if reactionKey == "Stagger" then
 					applyServerStaggerWalk(targetRoot, appliedPushDir)
 				else
-					applyServerKnockback(targetRoot, appliedPushDir, reactionCfg.KNOCKBACK_SPEED, knockbackDuration)
+					applyServerKnockback(targetRoot, appliedPushDir, appliedKnockbackSpeed, knockbackDuration, appliedArcHeight, isSlamHit)
 				end
 			end
 			playNpcHitReaction(targetModel, targetHumanoid, reactionKey, appliedStunDuration)
@@ -2665,12 +3370,765 @@ local function fireNpcRangedShot(attackerChar: Model, muzzlePos: Vector3, unitDi
 	combatActionEvent:FireAllClients("NpcBulletFired", attackerChar, muzzlePos, unitDir)
 end
 
+-- タックル専用サーバー権威多段ヒットボックス（プレイヤー／NPC 共通・同一対象へ MULTI_HIT_INTERVAL 間隔で複数ヒット可能）
+local function startTackleMultiHitbox(attackerPlayer: Player?, attackerChar: Model, attackToken: number)
+	local tackleCfg = CombatConfig.TACKLE_SKILL
+	local hitCfg = CombatConfig.getHitboxConfig(tackleCfg.HIT_KEY)
+	local activeStart = hitCfg.ACTIVE_START / FRAME_RATE
+	local activeEnd = CombatConfig.getTackleRunDuration()
+	local multiHitInterval = tackleCfg.MULTI_HIT_INTERVAL / FRAME_RATE
+	local startTime = os.clock()
+	local lastHitAt: { [Model]: number } = {}
+	local debugShown = false
+	local overlapParams = OverlapParams.new()
+	local conn: RBXScriptConnection? = nil
+
+	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+	overlapParams.FilterDescendantsInstances = { attackerChar }
+
+	conn = RunService.Heartbeat:Connect(function()
+		local now = os.clock()
+		local elapsed = now - startTime
+		local attackerHum: Humanoid?
+		local attackerRoot: Instance?
+		local boxCF: CFrame
+		local parts: { BasePart }
+
+		if attackerPlayer then
+			local state = combatStates[attackerPlayer]
+			if not state or state.attackToken ~= attackToken or not state.isTackling or not attackerChar.Parent then
+				if conn then
+					conn:Disconnect()
+				end
+				return
+			end
+		else
+			if CombatNpcAI.getAttackToken(attackerChar) ~= attackToken or not attackerChar.Parent then
+				if conn then
+					conn:Disconnect()
+				end
+				return
+			end
+		end
+
+		attackerHum = attackerChar:FindFirstChildOfClass("Humanoid")
+		attackerRoot = attackerChar:FindFirstChild("HumanoidRootPart")
+		if not attackerHum or attackerHum.Health <= 0 or not attackerRoot or not attackerRoot:IsA("BasePart") then
+			if conn then
+				conn:Disconnect()
+			end
+			return
+		end
+
+		if elapsed > activeEnd then
+			if conn then
+				conn:Disconnect()
+			end
+			return
+		end
+		if elapsed < activeStart then
+			return
+		end
+
+		boxCF = attackerRoot.CFrame * hitCfg.HITBOX_OFFSET
+		if not debugShown then
+			debugShown = true
+			spawnDebugHitboxVisual(boxCF, hitCfg.HITBOX_SIZE)
+		end
+
+		parts = workspace:GetPartBoundsInBox(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
+		for _, part in parts do
+			local model = part:FindFirstAncestorOfClass("Model")
+			if not model or model == attackerChar then
+				continue
+			end
+			if not attackerPlayer and not Players:GetPlayerFromCharacter(model) then
+				continue
+			end
+			local prevAt = lastHitAt[model]
+			if prevAt and (now - prevAt) < multiHitInterval then
+				continue
+			end
+			local targetHum = model:FindFirstChildOfClass("Humanoid")
+			if targetHum and targetHum.Health > 0 then
+				lastHitAt[model] = now
+				applyHitToTarget(attackerPlayer, attackerChar, model, targetHum, hitCfg, tackleCfg.HIT_KEY)
+				if attackerPlayer then
+					local latestState = combatStates[attackerPlayer]
+					if not latestState or latestState.attackToken ~= attackToken then
+						if conn then
+							conn:Disconnect()
+						end
+						return
+					end
+				elseif CombatNpcAI.getAttackToken(attackerChar) ~= attackToken then
+					if conn then
+						conn:Disconnect()
+					end
+					return
+				end
+			end
+		end
+	end)
+end
+
+local function startNpcTackleHitbox(attackerChar: Model, attackToken: number)
+	startTackleMultiHitbox(nil, attackerChar, attackToken)
+end
+
+-- ボディスラムの拘束・衝突無効化・スーパーアーマー・装備非表示を安全に解除する
+local function releaseBodySlamVictimConstraint(session: ActiveBodySlamSession)
+	if session.released then
+		return
+	end
+	session.released = true
+	for _, nc in ipairs(session.noCollisions) do
+		if nc.Parent then
+			nc:Destroy()
+		end
+	end
+	table.clear(session.noCollisions)
+	if session.victimRoot.Parent then
+		session.victimRoot.Anchored = session.victimPrevAnchored
+		session.victimRoot.AssemblyLinearVelocity = Vector3.zero
+		session.victimRoot.AssemblyAngularVelocity = Vector3.zero
+	end
+	if grabbedTargetToAttacker[session.victimModel] == session.attackerChar then
+		grabbedTargetToAttacker[session.victimModel] = nil
+	end
+	if session.victimModel.Parent then
+		session.victimModel:SetAttribute("IsGrabbed", false)
+	end
+end
+
+cleanupBodySlamSession = function(attackerChar: Model, aborted: boolean)
+	local session = activeBodySlamSessions[attackerChar]
+	local attackerPlayer = Players:GetPlayerFromCharacter(attackerChar)
+	local attackerState = if attackerPlayer then combatStates[attackerPlayer] else nil
+
+	if session then
+		activeBodySlamSessions[attackerChar] = nil
+		for _, conn in ipairs(session.conns) do
+			conn:Disconnect()
+		end
+		table.clear(session.conns)
+		releaseBodySlamVictimConstraint(session)
+		if not session.attackerPlayer and session.attackerRoot.Parent then
+			session.attackerRoot.Anchored = session.attackerPrevAnchored
+			session.attackerRoot.AssemblyLinearVelocity = Vector3.zero
+			session.attackerRoot.AssemblyAngularVelocity = Vector3.zero
+		end
+
+		if aborted and not session.impacted then
+			if session.victimTrack and session.victimTrack.IsPlaying then
+				session.victimTrack:Stop(4 / FRAME_RATE)
+			end
+			if session.victimPlayer then
+				local vState = combatStates[session.victimPlayer]
+				if vState then
+					vState.isGrabbed = false
+					vState.isStunned = false
+					vState.stunEndAt = 0
+					vState.stunToken += 1
+					if session.victimModel.Parent then
+						session.victimModel:SetAttribute("IsGrabbed", false)
+						session.victimModel:SetAttribute("IsStunned", false)
+					end
+					updateMovementStats(session.victimPlayer)
+				end
+				combatActionEvent:FireClient(session.victimPlayer, "BodySlamReleased")
+			else
+				CombatNpcAI.onGrabReleased(session.victimModel, 0)
+				local dummy = autoGuardDummies[session.victimModel]
+				if dummy then
+					dummy.stunEndTime = 0
+					dummy.alignOrientation.Enabled = true
+				end
+			end
+		end
+	end
+
+	if attackerState then
+		attackerState.isBodySlamming = false
+		attackerState.isGrabSuperArmor = false
+		if attackerChar.Parent then
+			attackerChar:SetAttribute("IsBodySlamming", false)
+			attackerChar:SetAttribute("IsGrabSuperArmor", false)
+		end
+		if attackerPlayer then
+			syncPlayerWeaponVisibility(attackerPlayer)
+			if aborted then
+				combatActionEvent:FireClient(attackerPlayer, "BodySlamCancelled")
+			end
+			tryResumeHeldGuard(attackerPlayer)
+		end
+	elseif attackerChar.Parent then
+		attackerChar:SetAttribute("IsBodySlamming", false)
+		attackerChar:SetAttribute("IsGrabSuperArmor", false)
+		setCharacterSwordVisible(attackerChar, true)
+		setCharacterShieldVisible(attackerChar, true)
+		CombatNpcAI.onNpcBodySlamFinished(attackerChar, aborted)
+	end
+end
+
+-- NPC の被投げ専用ペアアニメーションをサーバー側 Animator で再生する
+local function playNpcBodySlamVictimAnimation(victimModel: Model, victimHum: Humanoid): AnimationTrack?
+	local animator = victimHum:FindFirstChildOfClass("Animator")
+	local slamCfg = CombatConfig.BODY_SLAM_SKILL
+	local anim: Animation
+	local track: AnimationTrack? = nil
+
+	if not animator then
+		animator = Instance.new("Animator")
+		animator.Parent = victimHum
+	end
+	stopNpcHitReaction(victimModel, 0)
+	local ok, loaded = pcall(function()
+		anim = Instance.new("Animation")
+		anim.AnimationId = slamCfg.VICTIM_ANIMATION_ID
+		local t = (animator :: Animator):LoadAnimation(anim)
+		anim:Destroy()
+		return t
+	end)
+	if ok and loaded then
+		loaded.Priority = Enum.AnimationPriority.Action4
+		loaded.Looped = false
+		loaded:Play(slamCfg.FADE_TIME / FRAME_RATE, 1, 1)
+		track = loaded
+	end
+	return track
+end
+
+-- ボディスラム掴み成立：位置関係維持のまま正面拘束→スーパーアーマー付与→12F〜38F放物線ジャンプ→38F叩きつけ＆周囲巻き添え→64F投げ完了（プレイヤー／敵NPC共通）
+local function beginBodySlamThrow(
+	attackerPlayer: Player?,
+	attackerChar: Model,
+	victimModel: Model,
+	victimHum: Humanoid,
+	attackToken: number,
+	bodySlamToken: number
+)
+	local state = if attackerPlayer then combatStates[attackerPlayer] else nil
+	local slamCfg = CombatConfig.BODY_SLAM_SKILL
+	local attackerHum = attackerChar:FindFirstChildOfClass("Humanoid")
+	local attackerRoot = attackerChar:FindFirstChild("HumanoidRootPart")
+	local victimRoot = victimModel:FindFirstChild("HumanoidRootPart") or victimModel.PrimaryPart
+	local throwDuration = CombatConfig.getBodySlamThrowDuration()
+	local impactDelay = CombatConfig.getBodySlamImpactDelay()
+	local jumpStartDelay = CombatConfig.getBodySlamJumpStartDelay()
+	local victimTotalDuration = slamCfg.VICTIM_TOTAL_DURATION / FRAME_RATE
+	local victimDownDuration = CombatConfig.getBodySlamVictimDownDuration()
+	local now = os.clock()
+
+	if attackerPlayer then
+		if not state or state.attackToken ~= attackToken or state.bodySlamToken ~= bodySlamToken then
+			return
+		end
+	else
+		if attackerChar:GetAttribute("IsBodySlamming") ~= true or attackerChar:GetAttribute("IsGrabSuperArmor") == true then
+			return
+		end
+	end
+
+	if
+		not attackerHum
+		or attackerHum.Health <= 0
+		or not attackerRoot
+		or not attackerRoot:IsA("BasePart")
+		or not victimRoot
+		or not victimRoot:IsA("BasePart")
+		or victimHum.Health <= 0
+	then
+		return
+	end
+
+	-- 攻撃者の正面ベクトルを基準に、壁めり込み防止レイキャストで拘束距離・前方 4 スタッドジャンプ距離・着地高さを算出
+	local attackerStartPos = attackerRoot.Position
+	local fwdFlat = Vector3.new(attackerRoot.CFrame.LookVector.X, 0, attackerRoot.CFrame.LookVector.Z)
+	local fwdUnit = if fwdFlat.Magnitude > 1e-4 then fwdFlat.Unit else Vector3.new(0, 0, -1)
+	local frontOffset = slamCfg.GRAB_FRONT_OFFSET
+	local jumpForwardDist = slamCfg.JUMP_FORWARD_DISTANCE
+	local wallParams = RaycastParams.new()
+	wallParams.FilterType = Enum.RaycastFilterType.Exclude
+	wallParams.FilterDescendantsInstances = { attackerChar, victimModel }
+	local wallRay = workspace:Raycast(attackerStartPos + Vector3.new(0, 1.0, 0), fwdUnit * (frontOffset + jumpForwardDist + 1.4), wallParams)
+	if wallRay then
+		local usableReach = math.max(slamCfg.GRAB_MIN_WALL_OFFSET, wallRay.Distance - 1.2)
+		frontOffset = math.clamp(usableReach, slamCfg.GRAB_MIN_WALL_OFFSET, slamCfg.GRAB_FRONT_OFFSET)
+		jumpForwardDist = math.clamp(usableReach - frontOffset, 0, slamCfg.JUMP_FORWARD_DISTANCE)
+	end
+
+	-- 地形高低差への追従（開始地点と着地地点の床高差を加算）
+	local startFloorRay = workspace:Raycast(attackerStartPos + Vector3.new(0, 2.0, 0), Vector3.new(0, -14.0, 0), wallParams)
+	local attackerEndXZ = attackerStartPos + fwdUnit * jumpForwardDist
+	local endFloorRay = workspace:Raycast(Vector3.new(attackerEndXZ.X, attackerStartPos.Y + 6.0, attackerEndXZ.Z), Vector3.new(0, -20.0, 0), wallParams)
+	local floorDeltaY = if startFloorRay and endFloorRay then (endFloorRay.Position.Y - startFloorRay.Position.Y) else 0
+	local attackerEndPos = Vector3.new(attackerEndXZ.X, attackerStartPos.Y + floorDeltaY, attackerEndXZ.Z)
+
+	local victimPos = Vector3.new(
+		attackerStartPos.X + fwdUnit.X * frontOffset,
+		attackerStartPos.Y,
+		attackerStartPos.Z + fwdUnit.Z * frontOffset
+	)
+	local victimEndPos = Vector3.new(
+		attackerEndPos.X + fwdUnit.X * frontOffset,
+		attackerEndPos.Y,
+		attackerEndPos.Z + fwdUnit.Z * frontOffset
+	)
+	local victimTargetCFrame = CFrame.lookAt(victimPos, Vector3.new(attackerStartPos.X, victimPos.Y, attackerStartPos.Z))
+	local attackerArcData = {
+		startPos = attackerStartPos,
+		endPos = attackerEndPos,
+		fwdUnit = fwdUnit,
+		jumpStartDelay = jumpStartDelay,
+		jumpEndDelay = impactDelay,
+		peakHeight = slamCfg.JUMP_PEAK_HEIGHT,
+	}
+	local victimArcData = {
+		startPos = victimPos,
+		endPos = victimEndPos,
+		fwdUnit = -fwdUnit,
+		jumpStartDelay = jumpStartDelay,
+		jumpEndDelay = impactDelay,
+		peakHeight = slamCfg.JUMP_PEAK_HEIGHT,
+	}
+
+	-- 物理干渉防止用 NoCollisionConstraint（HRP／Torso 間）＋正面スナップ固定
+	local noCollisions: { NoCollisionConstraint } = {}
+	local attackerTorso = attackerChar:FindFirstChild("Torso")
+	local victimTorso = victimModel:FindFirstChild("Torso")
+	local pairsToDisable = {
+		{ attackerRoot, victimRoot },
+		{ attackerTorso, victimTorso },
+		{ attackerRoot, victimTorso },
+		{ attackerTorso, victimRoot },
+	}
+	for _, pair in ipairs(pairsToDisable) do
+		local p0 = pair[1]
+		local p1 = pair[2]
+		if p0 and p0:IsA("BasePart") and p1 and p1:IsA("BasePart") then
+			local nc = Instance.new("NoCollisionConstraint")
+			nc.Name = "BodySlamNoCollision"
+			nc.Part0 = p0
+			nc.Part1 = p1
+			nc.Parent = attackerRoot
+			table.insert(noCollisions, nc)
+		end
+	end
+
+	local attackerPrevAnchored = attackerRoot.Anchored
+	local victimPrevAnchored = victimRoot.Anchored
+	victimRoot.AssemblyLinearVelocity = Vector3.zero
+	victimRoot.AssemblyAngularVelocity = Vector3.zero
+	victimRoot.CFrame = victimTargetCFrame
+	victimRoot.Anchored = true
+	if not attackerPlayer then
+		attackerRoot.AssemblyLinearVelocity = Vector3.zero
+		attackerRoot.AssemblyAngularVelocity = Vector3.zero
+		attackerRoot.CFrame = CFrame.lookAt(attackerStartPos, attackerStartPos + fwdUnit)
+		attackerRoot.Anchored = true
+	end
+
+	-- 攻撃側へボディスラム専用スーパーアーマーを付与（中断・ノックバック無効＋ダメージ半減）
+	if state then
+		state.isGrabSuperArmor = true
+		state.currentAttackEndAt = now + throwDuration
+		state.canChainAt = now + throwDuration
+		state.finishCooldownUntil = now + throwDuration + slamCfg.FINISH_COOLDOWN / FRAME_RATE
+	else
+		CombatNpcAI.onNpcBodySlamConnected(attackerChar, attackToken, throwDuration)
+	end
+	attackerChar:SetAttribute("IsGrabSuperArmor", true)
+
+	-- 被掴み側を拘束状態にし、AI・アクションを完全停止
+	local victimPlayer = Players:GetPlayerFromCharacter(victimModel)
+	local victimTrack: AnimationTrack? = nil
+	grabbedTargetToAttacker[victimModel] = attackerChar
+	victimModel:SetAttribute("IsGrabbed", true)
+	setHeartbreakState(victimModel, false)
+
+	if victimPlayer then
+		local vState = combatStates[victimPlayer]
+		if vState then
+			vState.attackToken += 1
+			vState.stunToken += 1
+			vState.dodgeToken += 1
+			clearAllCombatActionFlags(victimPlayer, victimModel, false)
+			vState.isGuardStunned = false
+			vState.guardStunEndAt = 0
+			vState.isGrabbed = true
+			vState.isStunned = true
+			vState.stunEndAt = now + victimTotalDuration
+			victimModel:SetAttribute("IsGuardStunned", false)
+			victimModel:SetAttribute("IsGrabbed", true)
+			victimModel:SetAttribute("IsStunned", true)
+			syncPlayerWeaponVisibility(victimPlayer)
+			updateMovementStats(victimPlayer)
+		end
+		combatActionEvent:FireClient(victimPlayer, "BodySlamGrabbed", victimTargetCFrame, victimTotalDuration, victimArcData)
+	else
+		npcJustRecoilTokens[victimModel] = (npcJustRecoilTokens[victimModel] or 0) + 1
+		CombatNpcAI.onGrabbed(victimModel, victimTotalDuration)
+		onAutoGuardDummyStunned(victimModel, victimTotalDuration)
+		victimTrack = playNpcBodySlamVictimAnimation(victimModel, victimHum)
+	end
+
+	local session: ActiveBodySlamSession = {
+		token = bodySlamToken,
+		attackerPlayer = attackerPlayer,
+		attackerChar = attackerChar,
+		attackerRoot = attackerRoot,
+		attackerPrevAnchored = attackerPrevAnchored,
+		victimModel = victimModel,
+		victimPlayer = victimPlayer,
+		victimRoot = victimRoot,
+		victimPrevAnchored = victimPrevAnchored,
+		victimTrack = victimTrack,
+		noCollisions = noCollisions,
+		conns = {},
+		impacted = false,
+		released = false,
+	}
+	activeBodySlamSessions[attackerChar] = session
+
+	-- 異常終了（途中死亡・削除）時の安全クリーンアップ監視
+	table.insert(session.conns, attackerHum.Died:Connect(function()
+		if activeBodySlamSessions[attackerChar] == session then
+			cleanupBodySlamSession(attackerChar, true)
+		end
+	end))
+	table.insert(session.conns, victimHum.Died:Connect(function()
+		if activeBodySlamSessions[attackerChar] == session and not session.impacted then
+			cleanupBodySlamSession(attackerChar, true)
+		end
+	end))
+	table.insert(session.conns, victimModel.AncestryChanged:Connect(function(_, parent)
+		if not parent and activeBodySlamSessions[attackerChar] == session then
+			cleanupBodySlamSession(attackerChar, true)
+		end
+	end))
+	table.insert(session.conns, attackerChar.AncestryChanged:Connect(function(_, parent)
+		if not parent and activeBodySlamSessions[attackerChar] == session then
+			cleanupBodySlamSession(attackerChar, true)
+		end
+	end))
+
+	-- 12F〜38F の間、被投げ側（および NPC 投げ手）を前方 4 スタッド・高さ 3 スタッドの放物線軌道で同期移動させる
+	local throwStartTime = os.clock()
+	local jumpSpan = math.max(1 / FRAME_RATE, impactDelay - jumpStartDelay)
+	table.insert(session.conns, RunService.Heartbeat:Connect(function()
+		if activeBodySlamSessions[attackerChar] ~= session or session.impacted or session.released or not victimRoot.Parent then
+			return
+		end
+		local elapsed = os.clock() - throwStartTime
+		if elapsed < jumpStartDelay then
+			victimRoot.CFrame = victimTargetCFrame
+			if not attackerPlayer and attackerRoot.Parent then
+				attackerRoot.CFrame = CFrame.lookAt(attackerStartPos, attackerStartPos + fwdUnit)
+			end
+			return
+		end
+		local u = math.clamp((elapsed - jumpStartDelay) / jumpSpan, 0, 1)
+		local arcY = 4 * slamCfg.JUMP_PEAK_HEIGHT * u * (1 - u)
+		local curVictimPos = victimPos:Lerp(victimEndPos, u) + Vector3.new(0, arcY, 0)
+		victimRoot.CFrame = CFrame.lookAt(curVictimPos, curVictimPos - fwdUnit)
+		if not attackerPlayer and attackerRoot.Parent then
+			local curAttackerPos = attackerStartPos:Lerp(attackerEndPos, u) + Vector3.new(0, arcY, 0)
+			attackerRoot.CFrame = CFrame.lookAt(curAttackerPos, curAttackerPos + fwdUnit)
+		end
+	end))
+
+	-- 攻撃側クライアント＆全クライアントへ投げ開始（＋放物線ジャンプ軌道データ）を通知
+	if attackerPlayer then
+		combatActionEvent:FireClient(attackerPlayer, "BodySlamThrowStart", victimTargetCFrame, throwDuration, attackerArcData)
+		for _, otherPlayer in Players:GetPlayers() do
+			if otherPlayer ~= attackerPlayer and otherPlayer ~= victimPlayer then
+				combatActionEvent:FireClient(otherPlayer, "BodySlamThrowOther", attackerPlayer)
+			end
+		end
+	end
+
+	-- 叩きつけインパクトフレーム（38F）：着地位置へスナップ→拘束解除→本人60ダメ＆その場ダウン（立ち上がり無敵）→周囲巻き添え30ダメ＋吹っ飛び＋衝撃波演出
+	task.delay(impactDelay, function()
+		if activeBodySlamSessions[attackerChar] ~= session or session.token ~= bodySlamToken then
+			return
+		end
+		if not attackerChar.Parent or attackerHum.Health <= 0 then
+			cleanupBodySlamSession(attackerChar, true)
+			return
+		end
+
+		session.impacted = true
+		if victimRoot.Parent then
+			victimRoot.CFrame = CFrame.lookAt(victimEndPos, victimEndPos - fwdUnit)
+		end
+		if not attackerPlayer and attackerRoot.Parent then
+			attackerRoot.CFrame = CFrame.lookAt(attackerEndPos, attackerEndPos + fwdUnit)
+		end
+		local slamCenter = victimEndPos
+		releaseBodySlamVictimConstraint(session)
+
+		-- 7.1 投げられた本人への大ダメージ（60）＆その場ダウン＋立ち上がり無敵（74F）
+		local impactHitCfg = CombatConfig.getHitboxConfig(slamCfg.IMPACT_HIT_KEY)
+		if victimModel.Parent and victimHum.Health > 0 then
+			local prevVictimHealth = victimHum.Health
+			lastHitDirection[victimModel] = fwdUnit
+			victimHum:TakeDamage(impactHitCfg.DAMAGE)
+			tryHealPlayerOnEnemyKill(attackerPlayer, victimModel, prevVictimHealth, victimHum)
+			if not attackerPlayer and victimPlayer and attackerChar:GetAttribute("IsCombatNPC") == true then
+				npcDamageDealtToPlayers[attackerChar] = (npcDamageDealtToPlayers[attackerChar] or 0) + impactHitCfg.DAMAGE
+			end
+			applyCombatHitStaminaExchange(attackerPlayer, attackerChar, victimModel, CombatConfig.getMoveStaminaGain(slamCfg.IMPACT_HIT_KEY))
+			setHeartbreakState(victimModel, false)
+			combatActionEvent:FireAllClients("HitEffect", victimModel, impactHitCfg.DAMAGE, "Blowback", "Hit", "BodySlam")
+
+			if victimHum.Health > 0 then
+				local impactMoveHit = CombatConfig.resolveMoveHitConfig(slamCfg.IMPACT_HIT_KEY)
+				local impactGetupDelay = if impactMoveHit.GETUP_INVINCIBLE_START ~= nil
+					then (impactMoveHit.GETUP_INVINCIBLE_START / FRAME_RATE)
+					else 0
+				local impactInvincDur = math.max(0, victimDownDuration - impactGetupDelay)
+				if impactInvincDur > 0 then
+					setKnockdownInvincibility(victimModel, impactInvincDur, impactGetupDelay)
+				else
+					setKnockdownInvincibility(victimModel, 0)
+				end
+				if victimRoot.Parent then
+					victimRoot.AssemblyLinearVelocity = Vector3.zero
+				end
+				-- BodySlamImpact の叩きつけ設定に跳ね返り（HEIGHT / DISTANCE）が設定されている場合はバウンドさせる
+				local impactKb = impactMoveHit.KNOCKBACK
+				if impactKb.HEIGHT > 0 or impactKb.DISTANCE > 0 then
+					local bounceDur = math.max(1 / FRAME_RATE, impactKb.DURATION / FRAME_RATE)
+					local bounceSpeed = impactKb.DISTANCE / bounceDur
+					if victimPlayer then
+						combatActionEvent:FireClient(victimPlayer, "BodySlamBounce", fwdUnit, bounceSpeed, bounceDur, impactKb.HEIGHT)
+					elseif victimRoot.Parent then
+						applyServerKnockback(victimRoot, fwdUnit, bounceSpeed, bounceDur, impactKb.HEIGHT, true)
+					end
+				end
+				if victimPlayer then
+					local vState = combatStates[victimPlayer]
+					if vState then
+						vState.isGrabbed = false
+						vState.stunToken += 1
+						local downToken = vState.stunToken
+						vState.isStunned = true
+						vState.stunEndAt = os.clock() + victimDownDuration
+						victimModel:SetAttribute("IsGrabbed", false)
+						victimModel:SetAttribute("IsStunned", true)
+						updateMovementStats(victimPlayer)
+						task.delay(victimDownDuration, function()
+							local latestV = combatStates[victimPlayer]
+							if latestV and latestV.stunToken == downToken then
+								latestV.isStunned = false
+								latestV.stunEndAt = 0
+								if victimModel.Parent then
+									victimModel:SetAttribute("IsStunned", false)
+								end
+								tryResumeHeldGuard(victimPlayer)
+							end
+						end)
+					end
+				else
+					if victimModel:GetAttribute("IsCombatNPC") == true then
+						CombatNpcAI.notifyPlayerHitNpc(victimModel)
+					end
+					CombatNpcAI.onGrabReleased(victimModel, victimDownDuration)
+					onAutoGuardDummyStunned(victimModel, victimDownDuration)
+				end
+			else
+				setKnockdownInvincibility(victimModel, 0)
+				if victimModel.Parent then
+					victimModel:SetAttribute("IsGrabbed", false)
+				end
+				if victimPlayer then
+					local vState = combatStates[victimPlayer]
+					if vState then
+						vState.isGrabbed = false
+					end
+				end
+			end
+		end
+
+		-- 7.2 叩きつけ地点中心の周囲巻き添え攻撃（30ダメージ＋外側へ吹っ飛び）＆地面衝撃波演出
+		combatActionEvent:FireAllClients("BodySlamImpact", attackerChar, slamCenter, slamCfg.SHOCKWAVE_RADIUS)
+
+		local shockwaveHitCfg = CombatConfig.getHitboxConfig(slamCfg.SHOCKWAVE_HIT_KEY)
+		local aoeParams = OverlapParams.new()
+		aoeParams.FilterType = Enum.RaycastFilterType.Exclude
+		aoeParams.FilterDescendantsInstances = { attackerChar, victimModel }
+		local aoeParts = workspace:GetPartBoundsInRadius(slamCenter, slamCfg.SHOCKWAVE_RADIUS, aoeParams)
+		local hitAoeModels: { [Model]: boolean } = {}
+		for _, part in aoeParts do
+			local aoeModel = part:FindFirstAncestorOfClass("Model")
+			if not aoeModel or aoeModel == attackerChar or aoeModel == victimModel or hitAoeModels[aoeModel] then
+				continue
+			end
+			local aoeHum = aoeModel:FindFirstChildOfClass("Humanoid")
+			if aoeHum and aoeHum.Health > 0 then
+				hitAoeModels[aoeModel] = true
+				applyHitToTarget(
+					attackerPlayer,
+					attackerChar,
+					aoeModel,
+					aoeHum,
+					shockwaveHitCfg,
+					slamCfg.SHOCKWAVE_HIT_KEY,
+					nil,
+					slamCenter
+				)
+			end
+		end
+	end)
+
+	-- 投げ完了（64F）：スーパーアーマー＆装備非表示を解除して行動可能へ復帰
+	task.delay(throwDuration, function()
+		if activeBodySlamSessions[attackerChar] == session and session.token == bodySlamToken then
+			cleanupBodySlamSession(attackerChar, false)
+		end
+	end)
+end
+
+-- ボディスラム掴み判定ループ（10F〜18F・前蹴りより短いリーチ・ガード不能＆ドッジ無敵貫通・最近接 1 体を選択・プレイヤー／敵NPC共通）
+local function startBodySlamGrabHitbox(
+	attackerPlayer: Player?,
+	attackerChar: Model,
+	attackToken: number,
+	bodySlamToken: number
+)
+	local slamCfg = CombatConfig.BODY_SLAM_SKILL
+	local hitCfg = CombatConfig.getHitboxConfig(slamCfg.GRAB_HIT_KEY)
+	local activeStart = hitCfg.ACTIVE_START / FRAME_RATE
+	local activeEnd = hitCfg.ACTIVE_END / FRAME_RATE
+	local startTime = os.clock()
+	local debugShown = false
+	local overlapParams = OverlapParams.new()
+	local conn: RBXScriptConnection? = nil
+
+	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+	overlapParams.FilterDescendantsInstances = { attackerChar }
+
+	conn = RunService.Heartbeat:Connect(function()
+		if attackerPlayer then
+			local state = combatStates[attackerPlayer]
+			if
+				not state
+				or state.attackToken ~= attackToken
+				or state.bodySlamToken ~= bodySlamToken
+				or not state.isBodySlamming
+				or state.isGrabSuperArmor
+				or not attackerChar.Parent
+			then
+				if conn then
+					conn:Disconnect()
+				end
+				return
+			end
+		else
+			if
+				not attackerChar.Parent
+				or attackerChar:GetAttribute("IsBodySlamming") ~= true
+				or attackerChar:GetAttribute("IsGrabSuperArmor") == true
+				or not CombatNpcAI.isNpcBodySlamGrabActive(attackerChar, attackToken)
+			then
+				if conn then
+					conn:Disconnect()
+				end
+				return
+			end
+		end
+
+		local attackerHum = attackerChar:FindFirstChildOfClass("Humanoid")
+		local attackerRoot = attackerChar:FindFirstChild("HumanoidRootPart")
+		if not attackerHum or attackerHum.Health <= 0 or not attackerRoot or not attackerRoot:IsA("BasePart") then
+			if conn then
+				conn:Disconnect()
+			end
+			return
+		end
+
+		local elapsed = os.clock() - startTime
+		if elapsed > activeEnd then
+			if conn then
+				conn:Disconnect()
+			end
+			return
+		end
+		if elapsed < activeStart then
+			return
+		end
+
+		local boxCF = attackerRoot.CFrame * hitCfg.HITBOX_OFFSET
+		if not debugShown then
+			debugShown = true
+			spawnDebugHitboxVisual(boxCF, hitCfg.HITBOX_SIZE)
+		end
+
+		local parts = workspace:GetPartBoundsInBox(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
+		local checked: { [Model]: boolean } = {}
+		local bestModel: Model? = nil
+		local bestHum: Humanoid? = nil
+		local bestDistSq = math.huge
+
+		for _, part in parts do
+			local model = part:FindFirstAncestorOfClass("Model")
+			if not model or model == attackerChar or checked[model] then
+				continue
+			end
+			checked[model] = true
+			-- NPC からの掴みはプレイヤーのみを対象とする（敵同士の掴み合いを防止）
+			if not attackerPlayer and Players:GetPlayerFromCharacter(model) == nil then
+				continue
+			end
+
+			local targetHum = model:FindFirstChildOfClass("Humanoid")
+			local targetRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+			if not targetHum or targetHum.Health <= 0 or not targetRoot or not targetRoot:IsA("BasePart") then
+				continue
+			end
+			-- 起き上がり無敵中・既に掴まれている対象・投げ実行中の対象は二重掴み防止のため除外
+			if
+				isTargetKnockdownInvincible(model)
+				or model:GetAttribute("IsGrabbed") == true
+				or model:GetAttribute("IsBodySlamming") == true
+				or grabbedTargetToAttacker[model] ~= nil
+			then
+				continue
+			end
+			local dx = targetRoot.Position.X - attackerRoot.Position.X
+			local dz = targetRoot.Position.Z - attackerRoot.Position.Z
+			local distSq = dx * dx + dz * dz
+			if distSq < bestDistSq then
+				bestDistSq = distSq
+				bestModel = model
+				bestHum = targetHum
+			end
+		end
+
+		if bestModel and bestHum then
+			if conn then
+				conn:Disconnect()
+			end
+			beginBodySlamThrow(attackerPlayer, attackerChar, bestModel, bestHum, attackToken, bodySlamToken)
+		end
+	end)
+end
+
+local function startNpcBodySlamGrab(npcModel: Model, attackToken: number)
+	startBodySlamGrabHitbox(nil, npcModel, attackToken, attackToken)
+end
+
 CombatNpcAI.init({
 	startNpcHitbox = startNpcActiveHitbox,
 	startNpcBreakShotHitbox = startNpcBreakShotHitbox,
 	startNpcJumpSlashHitbox = startNpcJumpSlashHitbox,
+	startNpcTackleHitbox = startNpcTackleHitbox,
+	startNpcBodySlamGrab = startNpcBodySlamGrab,
+	cleanupNpcBodySlam = cleanupBodySlamSession,
 	fireNpcRangedShot = fireNpcRangedShot,
 	setNpcSwordVisible = setCharacterSwordVisible,
+	setNpcShieldVisible = setCharacterShieldVisible,
 	consumeHeartbreak = function(targetModel: Model)
 		setHeartbreakState(targetModel, false)
 	end,
@@ -2686,6 +4144,12 @@ CombatNpcAI.init({
 	end,
 	broadcastNpcSlashSkill = function(npcModel: Model)
 		combatActionEvent:FireAllClients("NpcSlashSkill", npcModel)
+	end,
+	broadcastNpcTackle = function(npcModel: Model)
+		combatActionEvent:FireAllClients("NpcTackle", npcModel)
+	end,
+	broadcastNpcDropKick = function(npcModel: Model)
+		combatActionEvent:FireAllClients("NpcDropKick", npcModel)
 	end,
 	broadcastNpcJumpSlashStart = function(npcModel: Model)
 		combatActionEvent:FireAllClients("NpcJumpSlashStart", npcModel)
@@ -2801,8 +4265,10 @@ local function applyServerBulletHit(
 		if targetLook.Magnitude > 1e-4 and targetLook.Unit:Dot(-pushDir) >= guardCfg.GUARD_ANGLE_DOT then
 			local blockedDamage = math.floor(rawDamage * rangedCfg.SHIELD_BLOCK_DAMAGE_MULTIPLIER + 0.5)
 			if blockedDamage > 0 then
+				local prevHealth = targetHumanoid.Health
 				lastHitDirection[targetModel] = pushDir
 				targetHumanoid:TakeDamage(blockedDamage)
+				tryHealPlayerOnEnemyKill(attackerPlayer, targetModel, prevHealth, targetHumanoid)
 				if not attackerPlayer and targetPlayer and attackerChar:GetAttribute("IsCombatNPC") == true then
 					npcDamageDealtToPlayers[attackerChar] = (npcDamageDealtToPlayers[attackerChar] or 0) + blockedDamage
 				end
@@ -2815,12 +4281,19 @@ local function applyServerBulletHit(
 		end
 	end
 
-	-- 4. 通常ヒット／ヘッドショット適用（やられ硬直・ノックバックなし、死亡時はラグドール方向を設定）
+	-- 4. 通常ヒット／ヘッドショット適用（スーパーアーマー中のダメージ倍率を適用）
+	local bulletSuperArmorMult = getSuperArmorDamageMultiplier(targetModel)
+	if bulletSuperArmorMult ~= nil and bulletSuperArmorMult < 1 then
+		finalDamage = math.max(1, math.floor(finalDamage * bulletSuperArmorMult + 0.5))
+	end
+	local prevHealth = targetHumanoid.Health
 	lastHitDirection[targetModel] = pushDir
 	targetHumanoid:TakeDamage(finalDamage)
+	tryHealPlayerOnEnemyKill(attackerPlayer, targetModel, prevHealth, targetHumanoid)
 	if not attackerPlayer and targetPlayer and attackerChar:GetAttribute("IsCombatNPC") == true then
 		npcDamageDealtToPlayers[attackerChar] = (npcDamageDealtToPlayers[attackerChar] or 0) + finalDamage
 	end
+	applyCombatHitStaminaExchange(attackerPlayer, attackerChar, targetModel, CombatConfig.RANGED_COMBAT.HIT_STAMINA_GAIN)
 
 	if targetHumanoid.Health > 0 then
 		onAutoGuardDummyBulletHit(targetModel)
@@ -2842,14 +4315,103 @@ RunService.Heartbeat:Connect(function(dt: number)
 	local gravity = rangedCfg.BULLET_GRAVITY
 	local i = #activeServerBullets
 
-	-- 1. 残弾自動回復（射撃モード滞在中の未射撃時間のみカウント）
+	-- 1. 残弾自動回復（射撃モード滞在中の未射撃時間のみカウント）＆期限ベース状態フラグ自動回収（ウォッチドッグ）
+	local now = os.clock()
+	local watchdogGrace = 10 / FRAME_RATE
 	for player, state in pairs(combatStates) do
 		if not player.Parent then
 			continue
 		end
+		local character = player.Character
 		local hum = getHumanoid(player)
 		local alive = (hum ~= nil and hum.Health > 0)
 		local loggedIn = (player:GetAttribute("IsLoggedIn") == true)
+
+		if loggedIn and alive and character and character.Parent then
+			local recovered = false
+			local hasActiveBodySlamSession = (activeBodySlamSessions[character] ~= nil)
+
+			-- (A) 攻撃・スキル系フラグの期限超過回収
+			local anyActionFlag = state.isSlashing
+				or state.isJumpSlashing
+				or state.isBreakShotting
+				or state.isSlashSkilling
+				or state.isSlashSkillSuperArmor
+				or state.isDashUppercutSuperArmor
+				or state.isTackling
+				or state.isTacklePostWalking
+				or state.isDropKicking
+				or state.isDropKickSuperArmor
+				or state.isBodySlamming
+				or state.isGrabSuperArmor
+				or state.isKicking
+				or state.isParrying
+			if anyActionFlag and not hasActiveBodySlamSession and now > (state.currentAttackEndAt + watchdogGrace) then
+				clearAllCombatActionFlags(player, character, true)
+				syncPlayerWeaponVisibility(player)
+				recovered = true
+				warn(string.format("[CombatServer][Watchdog] Recovered leaked action flags for %s", player.Name))
+			end
+
+			-- (B) スタン硬直フラグの期限超過回収
+			if state.isStunned and not state.isGrabbed and now > (state.stunEndAt + watchdogGrace) then
+				state.isStunned = false
+				state.isRecoilStunned = false
+				state.stunEndAt = 0
+				character:SetAttribute("IsStunned", false)
+				recovered = true
+				warn(string.format("[CombatServer][Watchdog] Recovered leaked stun flag for %s", player.Name))
+			end
+
+			-- (C) ガード硬直フラグの期限超過回収
+			if state.isGuardStunned and now > (state.guardStunEndAt + watchdogGrace) then
+				state.isGuardStunned = false
+				state.guardStunEndAt = 0
+				character:SetAttribute("IsGuardStunned", false)
+				recovered = true
+				warn(string.format("[CombatServer][Watchdog] Recovered leaked guard-stun flag for %s", player.Name))
+			end
+
+			-- (D) ドッジフラグの期限超過回収
+			if state.isDodging and now > (state.dodgeEndAt + watchdogGrace) then
+				state.isDodging = false
+				state.dodgeEndAt = 0
+				state.invincibleUntil = 0
+				character:SetAttribute("IsDodging", false)
+				character:SetAttribute("IsInvincible", false)
+				recovered = true
+				warn(string.format("[CombatServer][Watchdog] Recovered leaked dodge flag for %s", player.Name))
+			end
+
+			-- (E) 被掴みフラグの孤立状態回収（対応する拘束セッションが存在しない場合）
+			if (state.isGrabbed or character:GetAttribute("IsGrabbed") == true) and grabbedTargetToAttacker[character] == nil then
+				state.isGrabbed = false
+				character:SetAttribute("IsGrabbed", false)
+				recovered = true
+				warn(string.format("[CombatServer][Watchdog] Recovered orphaned grabbed flag for %s", player.Name))
+			end
+
+			if recovered then
+				tryResumeHeldGuard(player)
+				updateMovementStats(player)
+			else
+				-- (F) 全ロックフラグが false なのに WalkSpeed が 0 のまま残留していた場合は即座に復帰
+				local anyMovementLock = state.isStunned
+					or state.isGuardStunned
+					or state.isSlashing
+					or state.isKicking
+					or state.isParrying
+					or state.isTackling
+					or state.isTacklePostWalking
+					or state.isDropKicking
+					or state.isBodySlamming
+					or state.isGrabbed
+					or state.isDodging
+				if not anyMovementLock and hum and hum.WalkSpeed <= 0.01 then
+					updateMovementStats(player)
+				end
+			end
+		end
 
 		if loggedIn and alive and state.isRangedMode and state.ammo < maxAmmo then
 			state.rangedIdleTime += dt
@@ -2959,6 +4521,15 @@ local function setupPlayer(player: Player)
 		isJumpSlashing = false,
 		isBreakShotting = false,
 		isSlashSkilling = false,
+		isSlashSkillSuperArmor = false,
+		isDashUppercutSuperArmor = false,
+		isTackling = false,
+		isTacklePostWalking = false,
+		isDropKicking = false,
+		isDropKickSuperArmor = false,
+		isBodySlamming = false,
+		isGrabSuperArmor = false,
+		isGrabbed = false,
 		jumpSlashLanded = false,
 		jumpSlashLandedAt = 0,
 		isKicking = false,
@@ -2986,9 +4557,17 @@ local function setupPlayer(player: Player)
 		comboResetAt = 0,
 		finishCooldownUntil = 0,
 		currentAttackEndAt = 0,
+		stunEndAt = 0,
+		guardStunEndAt = 0,
 		slashSkillCooldownUntil = 0,
+		tackleCooldownUntil = 0,
+		tackleRunEndAt = 0,
+		bodySlamCooldownUntil = 0,
+		bodySlamToken = 0,
 		skillCancelStartAt = 0,
 		skillCancelUntil = 0,
+		breakShotCancelStartAt = 0,
+		breakShotCancelUntil = 0,
 		ammo = maxAmmo,
 		lastShotTime = 0,
 		rangedIdleTime = 0,
@@ -3000,8 +4579,12 @@ local function setupPlayer(player: Player)
 	}
 	syncPlayerAmmoAttributes(player, combatStates[player])
 	syncSlashSkillCooldownAttributes(player, 0)
+	syncTackleSkillCooldownAttributes(player, 0)
+	syncBodySlamSkillCooldownAttributes(player, 0)
+	rollPlayerTwoSkills(player)
 
 	player.CharacterAdded:Connect(function(character: Model)
+		rollPlayerTwoSkills(player)
 		local state = combatStates[player]
 		if state then
 			state.isGuarding = false
@@ -3012,6 +4595,15 @@ local function setupPlayer(player: Player)
 			state.isJumpSlashing = false
 			state.isBreakShotting = false
 			state.isSlashSkilling = false
+			state.isSlashSkillSuperArmor = false
+	state.isDashUppercutSuperArmor = false
+			state.isTackling = false
+			state.isTacklePostWalking = false
+			state.isDropKicking = false
+			state.isDropKickSuperArmor = false
+			state.isBodySlamming = false
+			state.isGrabSuperArmor = false
+			state.isGrabbed = false
 			state.jumpSlashLanded = false
 			state.jumpSlashLandedAt = 0
 			state.isKicking = false
@@ -3039,9 +4631,17 @@ local function setupPlayer(player: Player)
 			state.comboResetAt = 0
 			state.finishCooldownUntil = 0
 			state.currentAttackEndAt = 0
+			state.stunEndAt = 0
+			state.guardStunEndAt = 0
 			state.slashSkillCooldownUntil = 0
+			state.tackleCooldownUntil = 0
+			state.tackleRunEndAt = 0
+			state.bodySlamCooldownUntil = 0
+			state.bodySlamToken += 1
 			state.skillCancelStartAt = 0
 			state.skillCancelUntil = 0
+			state.breakShotCancelStartAt = 0
+			state.breakShotCancelUntil = 0
 			state.ammo = CombatConfig.RANGED_COMBAT.MAX_AMMO
 			state.lastShotTime = 0
 			state.rangedIdleTime = 0
@@ -3049,6 +4649,8 @@ local function setupPlayer(player: Player)
 			state.isAmmoRegening = false
 			syncPlayerAmmoAttributes(player, state)
 			syncSlashSkillCooldownAttributes(player, 0)
+			syncTackleSkillCooldownAttributes(player, 0)
+			syncBodySlamSkillCooldownAttributes(player, 0)
 		end
 		character:SetAttribute("IsGuarding", false)
 		character:SetAttribute("GuardStartedAt", 0)
@@ -3059,6 +4661,15 @@ local function setupPlayer(player: Player)
 		character:SetAttribute("IsSlashing", false)
 		character:SetAttribute("IsJumpSlashing", false)
 		character:SetAttribute("IsSlashSkilling", false)
+		character:SetAttribute("IsSlashSkillSuperArmor", false)
+	character:SetAttribute("IsDashUppercutSuperArmor", false)
+		character:SetAttribute("IsTackling", false)
+		character:SetAttribute("IsTacklePostWalking", false)
+		character:SetAttribute("IsDropKicking", false)
+		character:SetAttribute("IsDropKickSuperArmor", false)
+		character:SetAttribute("IsBodySlamming", false)
+		character:SetAttribute("IsGrabSuperArmor", false)
+		character:SetAttribute("IsGrabbed", false)
 		character:SetAttribute("IsKicking", false)
 		character:SetAttribute("IsParrying", false)
 		character:SetAttribute("IsDodging", false)
@@ -3073,8 +4684,13 @@ local function setupPlayer(player: Player)
 		character.ChildAdded:Connect(function(child: Instance)
 			if child.Name == "EquippedMedievalSword" then
 				local latestState = combatStates[player]
-				if latestState and latestState.isGunShieldStance then
+				if latestState and (latestState.isGunShieldStance or latestState.isBodySlamming) then
 					setCharacterSwordVisible(character, false)
+				end
+			elseif child.Name == "EquippedMedievalShield" then
+				local latestState = combatStates[player]
+				if latestState and latestState.isBodySlamming then
+					setCharacterShieldVisible(character, false)
 				end
 			end
 		end)
@@ -3100,6 +4716,17 @@ local function setupPlayer(player: Player)
 					state.isJumpSlashing = false
 					state.isBreakShotting = false
 					state.isSlashSkilling = false
+					state.isSlashSkillSuperArmor = false
+	state.isDashUppercutSuperArmor = false
+					state.isTackling = false
+					state.isTacklePostWalking = false
+					state.isDropKicking = false
+					state.isDropKickSuperArmor = false
+					state.isBodySlamming = false
+					state.isGrabSuperArmor = false
+					state.isGrabbed = false
+					state.tackleRunEndAt = 0
+					state.bodySlamToken += 1
 					state.jumpSlashLanded = false
 					state.jumpSlashLandedAt = 0
 					state.isKicking = false
@@ -3127,18 +4754,35 @@ local function setupPlayer(player: Player)
 					state.isAmmoRegening = false
 					state.skillCancelStartAt = 0
 					state.skillCancelUntil = 0
+					state.breakShotCancelStartAt = 0
+					state.breakShotCancelUntil = 0
 					state.currentAttackEndAt = 0
 					syncPlayerAmmoAttributes(player, state)
 				end
 				character:SetAttribute("IsDodging", false)
 				character:SetAttribute("IsJumpSlashing", false)
 				character:SetAttribute("IsSlashSkilling", false)
+				character:SetAttribute("IsSlashSkillSuperArmor", false)
+	character:SetAttribute("IsDashUppercutSuperArmor", false)
+				character:SetAttribute("IsTackling", false)
+				character:SetAttribute("IsTacklePostWalking", false)
+				character:SetAttribute("IsDropKicking", false)
+				character:SetAttribute("IsDropKickSuperArmor", false)
+				character:SetAttribute("IsBodySlamming", false)
+				character:SetAttribute("IsGrabSuperArmor", false)
+				character:SetAttribute("IsGrabbed", false)
 				character:SetAttribute("IsGunShieldStance", false)
 				character:SetAttribute("IsSniperAiming", false)
 				character:SetAttribute("GunShieldAimPitch", 0)
 				character:SetAttribute("IsSprinting", false)
 				character:SetAttribute("IsInvincible", false)
+				cleanupBodySlamSession(character, true)
+				local grabberChar = grabbedTargetToAttacker[character]
+				if grabberChar then
+					cleanupBodySlamSession(grabberChar, true)
+				end
 				setCharacterSwordVisible(character, true)
+				setCharacterShieldVisible(character, true)
 				setHeartbreakState(character, false)
 				setGuarding(player, false)
 				applyRagdollDeath(character, false)
@@ -3154,6 +4798,14 @@ end
 Players.PlayerAdded:Connect(setupPlayer)
 
 Players.PlayerRemoving:Connect(function(player: Player)
+	local char = player.Character
+	if char then
+		cleanupBodySlamSession(char, true)
+		local grabberChar = grabbedTargetToAttacker[char]
+		if grabberChar then
+			cleanupBodySlamSession(grabberChar, true)
+		end
+	end
 	combatStates[player] = nil
 end)
 
@@ -3235,6 +4887,11 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 			or state.isParrying
 			or state.isDodging
 			or state.isGuarding
+			or state.isTackling
+			or state.isTacklePostWalking
+			or state.isDropKicking
+			or state.isBodySlamming
+			or state.isGrabbed
 			or state.isSniperAiming
 			or player:GetAttribute("IsBurnout") == true
 		then
@@ -3252,21 +4909,56 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 			updateMovementStats(player)
 		end
 		return
+	elseif action == "DodgeJump" then
+		-- ダッシュ（ドッジ）中にジャンプへ移行：ドッジの地上移動ロックを即時解除しつつ、残り無敵時間（最大 30F）はそのまま維持する
+		if state.isDodging then
+			state.isDodging = false
+			state.dodgeEndAt = 0
+			character:SetAttribute("IsDodging", false)
+			updateMovementStats(player)
+		end
+		return
 	end
 	local now = os.clock()
 	local latencyMargin = 3 / FRAME_RATE
+	local isSkillAction = (action == "SlashSkill" or action == "TackleStart" or action == "BodySlamStart")
 	local canCancelRecoilWithDodge = (action == "Dodge")
 		and state.isStunned
 		and state.isRecoilStunned
 		and state.slashDodgeCancelUntil > 0
 		and now <= state.slashDodgeCancelUntil + latencyMargin
-	local canCancelRecoilWithSkill = (action == "SlashSkill")
+	local canCancelRecoilWithSkill = isSkillAction
 		and state.isStunned
 		and state.isRecoilStunned
-		and state.skillCancelUntil > 0
-		and now <= state.skillCancelUntil + latencyMargin
+		and (
+			(state.skillCancelUntil > 0 and now <= state.skillCancelUntil + latencyMargin)
+			or (state.slashDodgeCancelUntil > 0 and now <= state.slashDodgeCancelUntil + latencyMargin)
+		)
 
 	if state.isStunned and not canCancelRecoilWithDodge and not canCancelRecoilWithSkill then
+		return
+	end
+	-- クライアント終了時刻とサーバー側 task.delay の数フレーム誤差を吸収し、直後のスラッシュ／剣撃が無言破棄されるのを防ぐ
+	if state.isTacklePostWalking and now + latencyMargin >= state.currentAttackEndAt then
+		state.isTacklePostWalking = false
+		character:SetAttribute("IsTacklePostWalking", false)
+		updateMovementStats(player)
+	end
+	if state.isDropKicking and now + latencyMargin >= state.currentAttackEndAt then
+		state.isDropKicking = false
+		state.isDropKickSuperArmor = false
+		state.isKicking = false
+		character:SetAttribute("IsDropKicking", false)
+		character:SetAttribute("IsDropKickSuperArmor", false)
+		character:SetAttribute("IsKicking", false)
+		updateMovementStats(player)
+	end
+	local canAcceptDropKickDuringTackle = (action == "DropKick")
+		and (state.isTackling or (state.isTacklePostWalking and now <= state.tackleRunEndAt + latencyMargin))
+	if state.isBodySlamming or state.isGrabbed then
+		return
+	end
+	if (state.isTackling or state.isTacklePostWalking or state.isDropKicking) and not canAcceptDropKickDuringTackle then
 		return
 	end
 
@@ -3323,7 +5015,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 
 		task.delay(dodgeDuration, function()
 			local latest = combatStates[player]
-			if latest and latest.dodgeToken == myDodgeToken then
+			if latest and latest.dodgeToken == myDodgeToken and latest.isDodging then
 				latest.isDodging = false
 				latest.dodgeEndAt = 0
 				if character.Parent then
@@ -3378,6 +5070,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.isGuarding = false
 		state.isSprinting = false
 		state.isSlashing = true
+		state.isDashUppercutSuperArmor = (dirKey == "Backward")
 		state.isKicking = false
 		state.lastAttackStartTime = now
 		state.slashWindowEndAt = now + hitCfg.ACTIVE_END / FRAME_RATE
@@ -3394,6 +5087,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		character:SetAttribute("IsDodging", false)
 		character:SetAttribute("IsInvincible", false)
 		character:SetAttribute("IsSlashing", true)
+		character:SetAttribute("IsDashUppercutSuperArmor", dirKey == "Backward")
 		character:SetAttribute("IsKicking", false)
 		character:SetAttribute("ComboStep", 0)
 		updateMovementStats(player)
@@ -3407,13 +5101,28 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 			end
 		end
 
+		-- 後方ダッシュ攻撃は攻撃判定発生（ACTIVE_START = 22F）までスーパーアーマーを付与する（ダメージ -20%）
+		if dirKey == "Backward" then
+			task.delay(hitCfg.ACTIVE_START / FRAME_RATE, function()
+				local saState = combatStates[player]
+				if saState and saState.attackToken == currentToken and saState.isDashUppercutSuperArmor then
+					saState.isDashUppercutSuperArmor = false
+					if character.Parent then
+						character:SetAttribute("IsDashUppercutSuperArmor", false)
+					end
+				end
+			end)
+		end
+
 		task.delay(moveLockDuration, function()
 			local currentState = combatStates[player]
 			if currentState and currentState.attackToken == currentToken then
 				currentState.isSlashing = false
+				currentState.isDashUppercutSuperArmor = false
 				currentState.slashWindowEndAt = 0
 				if character.Parent then
 					character:SetAttribute("IsSlashing", false)
+					character:SetAttribute("IsDashUppercutSuperArmor", false)
 				end
 				tryResumeHeldGuard(player)
 			end
@@ -3458,7 +5167,12 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.comboResetAt = 0
 		state.lastAttackStartTime = now
 		state.canChainAt = now + moveLockDuration
+		state.currentAttackEndAt = now + moveLockDuration
 		state.finishCooldownUntil = now + moveLockDuration + parryCfg.COOLDOWN / FRAME_RATE
+		local parrySpeed = if parryCfg.PLAYBACK_SPEED > 0 then parryCfg.PLAYBACK_SPEED else 1
+		local parryHitCfg = CombatConfig.getHitboxConfig(parryCfg.HIT_KEY)
+		state.breakShotCancelStartAt = now + parryHitCfg.ACTIVE_START / (FRAME_RATE * parrySpeed)
+		state.breakShotCancelUntil = state.finishCooldownUntil
 
 		character:SetAttribute("IsGuarding", false)
 		character:SetAttribute("GuardStartedAt", 0)
@@ -3623,6 +5337,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.slashDodgeCancelStartAt = now + hitConfig.ACTIVE_START / FRAME_RATE
 		state.slashDodgeCancelUntil = now + (hitConfig.ACTIVE_END + CombatConfig.DODGE_SETTINGS.SLASH_CANCEL_GRACE_FRAMES) / FRAME_RATE
 		state.canChainAt = now + attackConfig.CANCEL_TIME / FRAME_RATE
+		state.currentAttackEndAt = now + moveLockDuration
 		state.comboResetAt = state.canChainAt
 		state.finishCooldownUntil = now + moveLockDuration + CombatConfig.COMBO_FINISH_COOLDOWN / FRAME_RATE
 
@@ -3775,7 +5490,11 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.comboResetAt = 0
 		state.lastAttackStartTime = now
 		state.canChainAt = now + moveLockDuration
+		state.currentAttackEndAt = now + moveLockDuration
 		state.finishCooldownUntil = now + moveLockDuration + kickCfg.COOLDOWN / FRAME_RATE
+		local kickHitCfg = CombatConfig.getHitboxConfig(kickCfg.HIT_KEY)
+		state.breakShotCancelStartAt = now + kickHitCfg.ACTIVE_START / FRAME_RATE
+		state.breakShotCancelUntil = state.finishCooldownUntil
 
 		character:SetAttribute("IsGuarding", false)
 		character:SetAttribute("IsSprinting", false)
@@ -3828,7 +5547,12 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.comboResetAt = 0
 		state.lastAttackStartTime = now
 		state.canChainAt = now + moveLockDuration
+		state.currentAttackEndAt = now + moveLockDuration
 		state.finishCooldownUntil = now + moveLockDuration + mmaCfg.COOLDOWN / FRAME_RATE
+		local mmaSpeed = if mmaCfg.PLAYBACK_SPEED > 0 then mmaCfg.PLAYBACK_SPEED else 1
+		local mmaHitCfg = CombatConfig.getHitboxConfig(mmaCfg.HIT_KEY)
+		state.breakShotCancelStartAt = now + mmaHitCfg.ACTIVE_START / (FRAME_RATE * mmaSpeed)
+		state.breakShotCancelUntil = state.finishCooldownUntil
 
 		character:SetAttribute("IsGuarding", false)
 		character:SetAttribute("IsSprinting", false)
@@ -3881,7 +5605,12 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.comboResetAt = 0
 		state.lastAttackStartTime = now
 		state.canChainAt = now + moveLockDuration
+		state.currentAttackEndAt = now + moveLockDuration
 		state.finishCooldownUntil = now + moveLockDuration + spinCfg.COOLDOWN / FRAME_RATE
+		local spinSpeed = if spinCfg.PLAYBACK_SPEED > 0 then spinCfg.PLAYBACK_SPEED else 1
+		local spinHitCfg = CombatConfig.getHitboxConfig(spinCfg.HIT_KEY)
+		state.breakShotCancelStartAt = now + spinHitCfg.ACTIVE_START / (FRAME_RATE * spinSpeed)
+		state.breakShotCancelUntil = state.finishCooldownUntil
 
 		character:SetAttribute("IsGuarding", false)
 		character:SetAttribute("IsSprinting", false)
@@ -3988,42 +5717,62 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		return
 	elseif action == "SlashSkill" then
 		-- 格闘スキル「スラッシュ（Eキー）」：格闘モード専用・CT 900F・20F 予備動作→24 スタッド高速突進斬り（40ダメージ＋ひるみ）
-		-- ニュートラル発動に加え、対象剣撃のヒット後または通常ガード後からのキャンセル発動にも対応
+		-- ニュートラル発動に加え、剣撃（空振り／ヒット／通常ガード弾かれ）およびダッシュ（ドッジ）からのキャンセル発動にも対応
 		local skillCfg = CombatConfig.SLASH_SKILL
 		local hitCfg = CombatConfig.getHitboxConfig(skillCfg.HIT_KEY)
 		local moveLockDuration = CombatConfig.getSlashSkillMoveLockDuration()
 		local cooldownSec = skillCfg.COOLDOWN / FRAME_RATE
+		local canCancelDodge: boolean
 		local canCancelAttack: boolean
+		local waitingHitDelay: boolean
 		local currentToken: number
 
-		if state.isRangedMode then
+		if state.isRangedMode or not isPlayerSkillEquipped(player, "SlashSkill") then
 			return
 		end
-		if state.isKicking or state.isParrying or state.isDodging or state.isGuardStunned or state.isBreakShotting or state.isSlashSkilling then
+		if state.isKicking or state.isParrying or state.isGuardStunned or state.isBreakShotting or state.isSlashSkilling then
 			return
 		end
 		if now + latencyMargin < state.slashSkillCooldownUntil then
 			return
 		end
 
-		canCancelAttack = (state.isSlashing or state.isJumpSlashing)
+		canCancelDodge = state.isDodging
+		waitingHitDelay = state.skillCancelUntil > 0 and now + latencyMargin < state.skillCancelStartAt
+		canCancelAttack = (
+			(state.isSlashing or state.isJumpSlashing)
 			and state.skillCancelUntil > 0
 			and now + latencyMargin >= state.skillCancelStartAt
 			and now <= state.skillCancelUntil + latencyMargin
+		) or (
+			state.isSlashing
+			and not waitingHitDelay
+			and state.slashDodgeCancelUntil > 0
+			and now + latencyMargin >= state.slashDodgeCancelStartAt
+			and now <= state.slashDodgeCancelUntil + latencyMargin
+		)
 
-		if (state.isSlashing or state.isJumpSlashing) and not canCancelAttack then
+		if (state.isSlashing or state.isJumpSlashing) and not canCancelAttack and not canCancelDodge then
 			return
 		end
-		if not canCancelAttack and not canCancelRecoilWithSkill and now + latencyMargin < state.finishCooldownUntil then
+		if not canCancelAttack and not canCancelRecoilWithSkill and not canCancelDodge and now + latencyMargin < state.finishCooldownUntil then
 			return
 		end
 
-		-- キャンセル成立時は進行中の剣撃・通常ガード弾かれ硬直を即座にクリア
+		-- キャンセル成立時は進行中の剣撃・通常ガード弾かれ硬直・ドッジ無敵を即座にクリア
 		if canCancelAttack or canCancelRecoilWithSkill then
 			state.stunToken += 1
 			state.isStunned = false
 			state.isRecoilStunned = false
 			character:SetAttribute("IsStunned", false)
+		end
+		if canCancelDodge then
+			state.dodgeToken += 1
+			state.isDodging = false
+			state.dodgeEndAt = 0
+			state.invincibleUntil = 0
+			character:SetAttribute("IsDodging", false)
+			character:SetAttribute("IsInvincible", false)
 		end
 
 		state.attackToken += 1
@@ -4034,6 +5783,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.isJumpSlashing = false
 		state.isBreakShotting = false
 		state.isSlashSkilling = true
+		state.isSlashSkillSuperArmor = true
 		state.jumpSlashLanded = false
 		state.jumpSlashLandedAt = 0
 		state.isKicking = false
@@ -4049,15 +5799,20 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.canChainAt = now + moveLockDuration
 		state.currentAttackEndAt = now + moveLockDuration
 		state.finishCooldownUntil = now + moveLockDuration + skillCfg.FINISH_COOLDOWN / FRAME_RATE
+		state.breakShotCancelStartAt = now + hitCfg.ACTIVE_START / FRAME_RATE
+		state.breakShotCancelUntil = state.finishCooldownUntil
 		state.slashSkillCooldownUntil = now + cooldownSec
 		syncSlashSkillCooldownAttributes(player, cooldownSec)
 
 		character:SetAttribute("IsGuarding", false)
 		character:SetAttribute("GuardStartedAt", 0)
 		character:SetAttribute("IsSprinting", false)
+		character:SetAttribute("IsDodging", false)
+		character:SetAttribute("IsInvincible", false)
 		character:SetAttribute("IsSlashing", true)
 		character:SetAttribute("IsJumpSlashing", false)
 		character:SetAttribute("IsSlashSkilling", true)
+		character:SetAttribute("IsSlashSkillSuperArmor", true)
 		character:SetAttribute("IsKicking", false)
 		character:SetAttribute("IsParrying", false)
 		character:SetAttribute("ComboStep", 0)
@@ -4072,29 +5827,423 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 			end
 		end
 
+		-- 攻撃判定発生フレーム（20F = ACTIVE_START）到達でスラッシュのスーパーアーマーを解除
+		task.delay(hitCfg.ACTIVE_START / FRAME_RATE, function()
+			local saState = combatStates[player]
+			if saState and saState.attackToken == currentToken and saState.isSlashSkillSuperArmor then
+				saState.isSlashSkillSuperArmor = false
+				if character.Parent then
+					character:SetAttribute("IsSlashSkillSuperArmor", false)
+	character:SetAttribute("IsDashUppercutSuperArmor", false)
+				end
+			end
+		end)
+
 		task.delay(moveLockDuration, function()
 			local currentState = combatStates[player]
 			if currentState and currentState.attackToken == currentToken then
 				currentState.isSlashing = false
 				currentState.isSlashSkilling = false
+				currentState.isSlashSkillSuperArmor = false
 				currentState.slashWindowEndAt = 0
 				if character.Parent then
 					character:SetAttribute("IsSlashing", false)
 					character:SetAttribute("IsSlashSkilling", false)
+					character:SetAttribute("IsSlashSkillSuperArmor", false)
+	character:SetAttribute("IsDashUppercutSuperArmor", false)
 				end
+				tryResumeHeldGuard(player)
+			end
+		end)
+	elseif action == "TackleStart" then
+		-- 格闘専用スキル「タックル（Rキー）」：盾を前に掲げて 50 スタッド疾走（20ダメージ＋吹っ飛び＋3倍ガードバック＋同一相手複数ヒット可）
+		-- 走り切ると後隙として 60F 歩きへ移行（タックル中・後隙歩き中は WASD 不可・カメラ操作のみ有効）
+		-- ニュートラル発動に加え、剣撃およびダッシュ（ドッジ）からのキャンセル発動にも対応
+		local tackleCfg = CombatConfig.TACKLE_SKILL
+		local runDuration = CombatConfig.getTackleRunDuration()
+		local postWalkDuration = CombatConfig.getTacklePostWalkDuration()
+		local cooldownSec = tackleCfg.COOLDOWN / FRAME_RATE
+		local canCancelDodge: boolean
+		local canCancelAttack: boolean
+		local currentToken: number
+
+		if state.isRangedMode or not isPlayerSkillEquipped(player, "Tackle") then
+			return
+		end
+		if
+			state.isKicking
+			or state.isParrying
+			or state.isGuardStunned
+			or state.isBreakShotting
+			or state.isSlashSkilling
+		then
+			return
+		end
+		if now + latencyMargin < state.tackleCooldownUntil then
+			return
+		end
+
+		canCancelDodge = state.isDodging
+		canCancelAttack = (
+			(state.isSlashing or state.isJumpSlashing)
+			and state.skillCancelUntil > 0
+			and now + latencyMargin >= state.skillCancelStartAt
+			and now <= state.skillCancelUntil + latencyMargin
+		) or (
+			state.isSlashing
+			and state.slashDodgeCancelUntil > 0
+			and now + latencyMargin >= state.slashDodgeCancelStartAt
+			and now <= state.slashDodgeCancelUntil + latencyMargin
+		)
+
+		if (state.isSlashing or state.isJumpSlashing) and not canCancelAttack and not canCancelDodge then
+			return
+		end
+		if not canCancelAttack and not canCancelRecoilWithSkill and not canCancelDodge and now + latencyMargin < state.finishCooldownUntil then
+			return
+		end
+
+		if canCancelAttack or canCancelRecoilWithSkill then
+			state.stunToken += 1
+			state.isStunned = false
+			state.isRecoilStunned = false
+			character:SetAttribute("IsStunned", false)
+		end
+		if canCancelDodge then
+			state.dodgeToken += 1
+			state.isDodging = false
+			state.dodgeEndAt = 0
+			state.invincibleUntil = 0
+			character:SetAttribute("IsDodging", false)
+			character:SetAttribute("IsInvincible", false)
+		end
+
+		state.attackToken += 1
+		currentToken = state.attackToken
+		state.isGuarding = false
+		state.isSprinting = false
+		state.isSlashing = false
+		state.isJumpSlashing = false
+		state.isBreakShotting = false
+		state.isSlashSkilling = false
+		state.isSlashSkillSuperArmor = false
+	state.isDashUppercutSuperArmor = false
+		state.isTackling = true
+		state.isTacklePostWalking = false
+		state.isDropKicking = false
+		state.isKicking = false
+		state.isParrying = false
+		state.lastAttackStartTime = now
+		state.slashWindowEndAt = 0
+		state.slashDodgeCancelStartAt = 0
+		state.slashDodgeCancelUntil = 0
+		state.skillCancelStartAt = 0
+		state.skillCancelUntil = 0
+		state.breakShotCancelStartAt = 0
+		state.breakShotCancelUntil = 0
+		state.comboStep = 0
+		state.comboResetAt = 0
+		state.canChainAt = now + runDuration + postWalkDuration
+		state.currentAttackEndAt = now + runDuration + postWalkDuration
+		state.tackleRunEndAt = now + runDuration
+		state.finishCooldownUntil = now + runDuration + postWalkDuration + tackleCfg.FINISH_COOLDOWN / FRAME_RATE
+		state.tackleCooldownUntil = now + cooldownSec
+		syncTackleSkillCooldownAttributes(player, cooldownSec)
+
+		character:SetAttribute("IsGuarding", false)
+		character:SetAttribute("GuardStartedAt", 0)
+		character:SetAttribute("IsSprinting", false)
+		character:SetAttribute("IsDodging", false)
+		character:SetAttribute("IsInvincible", false)
+		character:SetAttribute("IsSlashing", false)
+		character:SetAttribute("IsJumpSlashing", false)
+		character:SetAttribute("IsSlashSkilling", false)
+		character:SetAttribute("IsSlashSkillSuperArmor", false)
+	character:SetAttribute("IsDashUppercutSuperArmor", false)
+		character:SetAttribute("IsTackling", true)
+		character:SetAttribute("IsTacklePostWalking", false)
+		character:SetAttribute("IsDropKicking", false)
+		character:SetAttribute("IsKicking", false)
+		character:SetAttribute("IsParrying", false)
+		character:SetAttribute("ComboStep", 0)
+		updateMovementStats(player)
+
+		startTackleMultiHitbox(player, character, currentToken)
+		CombatNpcAI.onPlayerAttackStarted(character, "Tackle")
+
+		for _, otherPlayer in Players:GetPlayers() do
+			if otherPlayer ~= player then
+				combatActionEvent:FireClient(otherPlayer, "TackleStart", player)
+			end
+		end
+
+		task.delay(runDuration, function()
+			local midState = combatStates[player]
+			if not midState or midState.attackToken ~= currentToken or not midState.isTackling then
+				return
+			end
+			midState.isTackling = false
+			midState.isTacklePostWalking = true
+			if character.Parent then
+				character:SetAttribute("IsTackling", false)
+				character:SetAttribute("IsTacklePostWalking", true)
+			end
+		end)
+		task.delay(runDuration + postWalkDuration, function()
+			local endState = combatStates[player]
+			if endState and endState.attackToken == currentToken and (endState.isTackling or endState.isTacklePostWalking) then
+				endState.isTackling = false
+				endState.isTacklePostWalking = false
+				endState.tackleRunEndAt = 0
+				if character.Parent then
+					character:SetAttribute("IsTackling", false)
+					character:SetAttribute("IsTacklePostWalking", false)
+				end
+				tryResumeHeldGuard(player)
+			end
+		end)
+	elseif action == "DropKick" then
+		-- タックル走行中に左クリックで派生するドロップキック（50ダメージ＋吹っ飛び＋3倍ガードバック＋着地28Fまでスーパーアーマー）
+		local dropCfg = CombatConfig.DROP_KICK
+		local moveLockDuration = CombatConfig.getDropKickMoveLockDuration()
+		local superArmorDuration = CombatConfig.getDropKickSuperArmorDuration()
+		local currentToken: number
+
+		if not canAcceptDropKickDuringTackle or state.isRangedMode then
+			return
+		end
+
+		state.attackToken += 1
+		currentToken = state.attackToken
+		state.isGuarding = false
+		state.isSprinting = false
+		state.isTackling = false
+		state.isTacklePostWalking = false
+		state.isDropKicking = true
+		state.isDropKickSuperArmor = true
+		state.isKicking = true
+		state.tackleRunEndAt = 0
+		state.lastAttackStartTime = now
+		state.slashWindowEndAt = 0
+		state.canChainAt = now + moveLockDuration
+		state.currentAttackEndAt = now + moveLockDuration
+		state.finishCooldownUntil = now + moveLockDuration + dropCfg.COOLDOWN / FRAME_RATE
+
+		character:SetAttribute("IsGuarding", false)
+		character:SetAttribute("GuardStartedAt", 0)
+		character:SetAttribute("IsSprinting", false)
+		character:SetAttribute("IsTackling", false)
+		character:SetAttribute("IsTacklePostWalking", false)
+		character:SetAttribute("IsDropKicking", true)
+		character:SetAttribute("IsDropKickSuperArmor", true)
+		character:SetAttribute("IsKicking", true)
+		updateMovementStats(player)
+
+		startActiveHitbox(player, character, dropCfg.HIT_KEY, currentToken, 1)
+		CombatNpcAI.onPlayerAttackStarted(character, "DropKick")
+
+		for _, otherPlayer in Players:GetPlayers() do
+			if otherPlayer ~= player then
+				combatActionEvent:FireClient(otherPlayer, "DropKick", player)
+			end
+		end
+
+		-- 着地フレーム（28F）到達でスーパーアーマーのみ先に解除する（28F〜42F の起き上がりは通常被弾）
+		task.delay(superArmorDuration, function()
+			local saState = combatStates[player]
+			if saState and saState.attackToken == currentToken and saState.isDropKickSuperArmor then
+				saState.isDropKickSuperArmor = false
+				if character.Parent then
+					character:SetAttribute("IsDropKickSuperArmor", false)
+				end
+			end
+		end)
+
+		task.delay(moveLockDuration, function()
+			local currentState = combatStates[player]
+			if currentState and currentState.attackToken == currentToken then
+				currentState.isDropKicking = false
+				currentState.isDropKickSuperArmor = false
+				currentState.isKicking = false
+				if character.Parent then
+					character:SetAttribute("IsDropKicking", false)
+					character:SetAttribute("IsDropKickSuperArmor", false)
+					character:SetAttribute("IsKicking", false)
+				end
+				tryResumeHeldGuard(player)
+			end
+		end)
+	elseif action == "BodySlamStart" then
+		-- 格闘投げ技スキル「ボディスラム（Gキー）」：剣＋盾非表示→前蹴りより短いリーチでガード不能・ドッジ無敵貫通の掴み判定
+		-- ニュートラル発動に加え、剣撃およびダッシュ（ドッジ）からのキャンセル発動にも対応
+		local slamCfg = CombatConfig.BODY_SLAM_SKILL
+		local grabDuration = CombatConfig.getBodySlamGrabDuration()
+		local cooldownSec = slamCfg.COOLDOWN / FRAME_RATE
+		local canCancelDodge: boolean
+		local canCancelAttack: boolean
+		local currentToken: number
+		local myBodySlamToken: number
+
+		if state.isRangedMode or not isPlayerSkillEquipped(player, "BodySlam") then
+			return
+		end
+		if
+			state.isKicking
+			or state.isParrying
+			or state.isGuardStunned
+			or state.isBreakShotting
+			or state.isSlashSkilling
+		then
+			return
+		end
+		if now + latencyMargin < state.bodySlamCooldownUntil then
+			return
+		end
+
+		canCancelDodge = state.isDodging
+		canCancelAttack = (
+			(state.isSlashing or state.isJumpSlashing)
+			and state.skillCancelUntil > 0
+			and now + latencyMargin >= state.skillCancelStartAt
+			and now <= state.skillCancelUntil + latencyMargin
+		) or (
+			state.isSlashing
+			and state.slashDodgeCancelUntil > 0
+			and now + latencyMargin >= state.slashDodgeCancelStartAt
+			and now <= state.slashDodgeCancelUntil + latencyMargin
+		)
+
+		if (state.isSlashing or state.isJumpSlashing) and not canCancelAttack and not canCancelDodge then
+			return
+		end
+		if not canCancelAttack and not canCancelRecoilWithSkill and not canCancelDodge and now + latencyMargin < state.finishCooldownUntil then
+			return
+		end
+
+		if canCancelAttack or canCancelRecoilWithSkill then
+			state.stunToken += 1
+			state.isStunned = false
+			state.isRecoilStunned = false
+			character:SetAttribute("IsStunned", false)
+		end
+		if canCancelDodge then
+			state.dodgeToken += 1
+			state.isDodging = false
+			state.dodgeEndAt = 0
+			state.invincibleUntil = 0
+			character:SetAttribute("IsDodging", false)
+			character:SetAttribute("IsInvincible", false)
+		end
+
+		state.attackToken += 1
+		currentToken = state.attackToken
+		state.bodySlamToken += 1
+		myBodySlamToken = state.bodySlamToken
+		state.isGuarding = false
+		state.isSprinting = false
+		state.isSlashing = false
+		state.isJumpSlashing = false
+		state.isBreakShotting = false
+		state.isSlashSkilling = false
+		state.isSlashSkillSuperArmor = false
+	state.isDashUppercutSuperArmor = false
+		state.isTackling = false
+		state.isTacklePostWalking = false
+		state.isDropKicking = false
+		state.isDropKickSuperArmor = false
+		state.isBodySlamming = true
+		state.isGrabSuperArmor = false
+		state.isKicking = false
+		state.isParrying = false
+		state.lastAttackStartTime = now
+		state.slashWindowEndAt = 0
+		state.slashDodgeCancelStartAt = 0
+		state.slashDodgeCancelUntil = 0
+		state.skillCancelStartAt = 0
+		state.skillCancelUntil = 0
+		state.breakShotCancelStartAt = 0
+		state.breakShotCancelUntil = 0
+		state.comboStep = 0
+		state.comboResetAt = 0
+		state.canChainAt = now + grabDuration
+		state.currentAttackEndAt = now + grabDuration
+		state.finishCooldownUntil = now + grabDuration + slamCfg.FINISH_COOLDOWN / FRAME_RATE
+		state.bodySlamCooldownUntil = now + cooldownSec
+		syncBodySlamSkillCooldownAttributes(player, cooldownSec)
+
+		character:SetAttribute("IsGuarding", false)
+		character:SetAttribute("GuardStartedAt", 0)
+		character:SetAttribute("IsSprinting", false)
+		character:SetAttribute("IsDodging", false)
+		character:SetAttribute("IsInvincible", false)
+		character:SetAttribute("IsSlashing", false)
+		character:SetAttribute("IsJumpSlashing", false)
+		character:SetAttribute("IsSlashSkilling", false)
+		character:SetAttribute("IsSlashSkillSuperArmor", false)
+	character:SetAttribute("IsDashUppercutSuperArmor", false)
+		character:SetAttribute("IsTackling", false)
+		character:SetAttribute("IsTacklePostWalking", false)
+		character:SetAttribute("IsDropKicking", false)
+		character:SetAttribute("IsDropKickSuperArmor", false)
+		character:SetAttribute("IsBodySlamming", true)
+		character:SetAttribute("IsGrabSuperArmor", false)
+		character:SetAttribute("IsKicking", false)
+		character:SetAttribute("IsParrying", false)
+		character:SetAttribute("ComboStep", 0)
+		syncPlayerWeaponVisibility(player)
+		updateMovementStats(player)
+
+		startBodySlamGrabHitbox(player, character, currentToken, myBodySlamToken)
+		CombatNpcAI.onPlayerAttackStarted(character, "BodySlam")
+
+		for _, otherPlayer in Players:GetPlayers() do
+			if otherPlayer ~= player then
+				combatActionEvent:FireClient(otherPlayer, "BodySlamGrabStart", player)
+			end
+		end
+
+		-- 空振り時の終了クリーンアップ（掴み成立時は isGrabSuperArmor = true になっており throwDuration 側で解除される）
+		task.delay(grabDuration, function()
+			local endState = combatStates[player]
+			if
+				endState
+				and endState.attackToken == currentToken
+				and endState.bodySlamToken == myBodySlamToken
+				and endState.isBodySlamming
+				and not endState.isGrabSuperArmor
+			then
+				endState.isBodySlamming = false
+				if character.Parent then
+					character:SetAttribute("IsBodySlamming", false)
+				end
+				syncPlayerWeaponVisibility(player)
 				tryResumeHeldGuard(player)
 			end
 		end)
 	elseif action == "BreakShot" then
 		-- ハートブレイク中のハートにクロスヘアを合わせて左クリックで発動するブレイクショット（回転袈裟斬り・100ダメージ・ガード不能＆無敵貫通）
-		if state.isKicking or state.isParrying or state.isDodging or state.isGuardStunned then
+		-- 蹴り（前蹴り／回転蹴り／飛び回し蹴り）・パリィ・スラッシュなどの怯み誘発技の後硬直中でも入力を受け付け、成立時は硬直をキャンセルして発動する
+		local canCancelHeartbreakInducer = state.breakShotCancelStartAt > 0
+			and now + latencyMargin >= state.breakShotCancelStartAt
+			and now <= state.breakShotCancelUntil + latencyMargin
+			and not state.isDropKicking
+			and not state.isTackling
+			and not state.isTacklePostWalking
+			and not state.isBodySlamming
+			and not state.isBreakShotting
+		if state.isDodging or state.isGuardStunned or state.isBreakShotting then
 			return
 		end
-		if state.isSlashing and now + latencyMargin < state.canChainAt then
-			return
-		end
-		if now + latencyMargin < state.finishCooldownUntil then
-			return
+		if not canCancelHeartbreakInducer then
+			if state.isKicking or state.isParrying then
+				return
+			end
+			if state.isSlashing and now + latencyMargin < state.canChainAt then
+				return
+			end
+			if now + latencyMargin < state.finishCooldownUntil then
+				return
+			end
 		end
 		if typeof(requestedStep) ~= "Instance" or not requestedStep:IsA("Model") or requestedStep == character then
 			return
@@ -4135,23 +6284,43 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.isSlashing = true
 		state.isJumpSlashing = false
 		state.isBreakShotting = true
+		state.isSlashSkilling = false
+		state.isSlashSkillSuperArmor = false
+	state.isDashUppercutSuperArmor = false
 		state.jumpSlashLanded = false
 		state.jumpSlashLandedAt = 0
 		state.isKicking = false
+		state.isParrying = false
 		state.lastAttackStartTime = now
 		state.slashWindowEndAt = now + hitCfg.ACTIVE_END / FRAME_RATE
 		state.slashDodgeCancelStartAt = 0
 		state.slashDodgeCancelUntil = 0
+		state.skillCancelStartAt = 0
+		state.skillCancelUntil = 0
+		state.breakShotCancelStartAt = 0
+		state.breakShotCancelUntil = 0
 		state.comboStep = 0
 		state.comboResetAt = 0
 		state.canChainAt = now + moveLockDuration
+		state.currentAttackEndAt = now + moveLockDuration
 		state.finishCooldownUntil = now + moveLockDuration + breakCfg.COOLDOWN / FRAME_RATE
 
 		character:SetAttribute("IsGuarding", false)
 		character:SetAttribute("IsSprinting", false)
 		character:SetAttribute("IsSlashing", true)
 		character:SetAttribute("IsJumpSlashing", false)
+		character:SetAttribute("IsSlashSkilling", false)
+		character:SetAttribute("IsSlashSkillSuperArmor", false)
+	character:SetAttribute("IsDashUppercutSuperArmor", false)
+		character:SetAttribute("IsTackling", false)
+		character:SetAttribute("IsTacklePostWalking", false)
+		character:SetAttribute("IsDropKicking", false)
+		character:SetAttribute("IsDropKickSuperArmor", false)
+		character:SetAttribute("IsBodySlamming", false)
+		character:SetAttribute("IsGrabSuperArmor", false)
+		character:SetAttribute("IsGrabbed", false)
 		character:SetAttribute("IsKicking", false)
+		character:SetAttribute("IsParrying", false)
 		character:SetAttribute("ComboStep", 0)
 		updateMovementStats(player)
 

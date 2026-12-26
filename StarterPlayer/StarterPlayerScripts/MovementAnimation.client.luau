@@ -94,9 +94,13 @@ local function isCombatActionBlockingMovement(character: Model, humanoid: Humano
 	if
 		character:GetAttribute("IsSlashing") == true
 		or character:GetAttribute("IsJumpSlashing") == true
+		or character:GetAttribute("IsTackling") == true
+		or character:GetAttribute("IsTacklePostWalking") == true
+		or character:GetAttribute("IsDropKicking") == true
+		or character:GetAttribute("IsBodySlamming") == true
+		or character:GetAttribute("IsGrabbed") == true
 		or character:GetAttribute("IsKicking") == true
 		or character:GetAttribute("IsParrying") == true
-		or character:GetAttribute("IsDodging") == true
 		or character:GetAttribute("IsStunned") == true
 		or character:GetAttribute("IsGuardStunned") == true
 	then
@@ -145,48 +149,32 @@ local function stopJumpAnim(fadeTime: number?)
 end
 
 local function resolveDirectionalAnimName(moveDir: Vector3, camera: Camera, shiftLocked: boolean, isRunning: boolean): string
+	-- スプリント中はキャラクターの体が進行方向を向くため、常に前方走行（RunForward）を再生する
+	if isRunning then
+		return "RunForward"
+	end
 	if not shiftLocked then
-		return if isRunning then "RunForward" else "WalkForward"
+		return "WalkForward"
 	end
 
 	local angle = getMoveAngle(moveDir, camera)
 
-	if isRunning then
-		if angle >= 337.5 or angle < 22.5 then
-			return "RunForward"
-		elseif angle < 67.5 then
-			return "RunForwardRight"
-		elseif angle < 112.5 then
-			return "RunRight"
-		elseif angle < 157.5 then
-			return "WalkBackwardRight"
-		elseif angle < 202.5 then
-			return "WalkBackward"
-		elseif angle < 247.5 then
-			return "WalkBackwardLeft"
-		elseif angle < 292.5 then
-			return "RunLeft"
-		else
-			return "RunForwardLeft"
-		end
+	if angle >= 337.5 or angle < 22.5 then
+		return "WalkForward"
+	elseif angle < 67.5 then
+		return "WalkForwardRight"
+	elseif angle < 112.5 then
+		return "WalkRight"
+	elseif angle < 157.5 then
+		return "WalkBackwardRight"
+	elseif angle < 202.5 then
+		return "WalkBackward"
+	elseif angle < 247.5 then
+		return "WalkBackwardLeft"
+	elseif angle < 292.5 then
+		return "WalkLeft"
 	else
-		if angle >= 337.5 or angle < 22.5 then
-			return "WalkForward"
-		elseif angle < 67.5 then
-			return "WalkForwardRight"
-		elseif angle < 112.5 then
-			return "WalkRight"
-		elseif angle < 157.5 then
-			return "WalkBackwardRight"
-		elseif angle < 202.5 then
-			return "WalkBackward"
-		elseif angle < 247.5 then
-			return "WalkBackwardLeft"
-		elseif angle < 292.5 then
-			return "WalkLeft"
-		else
-			return "WalkForwardLeft"
-		end
+		return "WalkForwardLeft"
 	end
 end
 

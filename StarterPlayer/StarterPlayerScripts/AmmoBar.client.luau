@@ -111,7 +111,7 @@ local function renderAmmo()
 	local ratio = math.clamp(ammo / maxAmmo, 0, 1)
 
 	countLabel.TextColor3 = activeColor
-	countLabel.Text = string.format("%03d / %03d", ammo, maxAmmo)
+	countLabel.Text = string.format("%02d / %02d", ammo, maxAmmo)
 	barFill.BackgroundColor3 = activeColor
 	barFill.Size = UDim2.fromScale(ratio, 1)
 	barFill.Visible = (ratio > 0)

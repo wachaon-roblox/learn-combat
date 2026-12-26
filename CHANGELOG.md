@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-26
+
+### Added
+
+- **格闘スキル「タックル」＆派生「ドロップキック」**
+  - 盾を前に掲げて `50` スタッド疾走（`25.344 studs/sec`・`118F`・疾走中スーパーアーマー・ダメージ `20`・左右 `60°/300°` 方向へ `36` スタッド吹っ飛び・ガード時左右 `8` スタッドガードバック）し、走り切り後は `60F` 後隙歩き（WASD 不可・カメラ旋回のみ）へ移行するスキル「タックル」と、疾走中左クリックで派生する「ドロップキック」（`42F`・着地 `28F` までスーパーアーマー・ダメージ `50`・ガードバック `5` スタッド）を実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`, `CombatNpcAI.luau`, `animations/タックル走り.rbxm`, `animations/ドロップキック.rbxm`）
+- **格闘投げ技スキル「ボディスラム」**
+  - ガード不能・ドッジ無敵貫通の掴み判定（リーチ `4.6` スタッド・空振り時 `30F` スカりモーション）から、前方 `4` スタッド／上 `3` スタッドの放物線ジャンプで相手を地面に叩きつけ（ダメージ `60`・投げ中スーパーアーマー被ダメ半減）、周囲へ衝撃波（半径 `8.5` スタッド・ダメージ `30`）を発生させるスキル「ボディスラム」を実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`, `CombatNpcAI.luau`, `animations/ボディスラム掴み.rbxm`, `animations/ボディスラム投げ.rbxm`, `animations/ボディスラム被投げ.rbxm`）
+- **3レーンマップ戦システム・回復ポーション・ボス「キング」・勝敗演出**
+  - 中央エリアから青城広場へ一方通行ワープするポータル処理（`MapPortalServer.server.luau`）および、全 6 タワー赤化・手前 3 タワー 1 体／奥 3 タワー 2 体の敵配置（`40` スタッド索敵＆射撃被弾時の同一タワー連携）・占領青化・占領時回復ポーション出現（`3600F`＝60 秒自動消滅・接触で固定 HP `+50`、HP 満タン時はスタミナ全回復＆バーンアウト即時解除）を実装（`ThreeLaneMatchServer.server.luau`, `StaminaServer.server.luau`, `CombatNpcAI.luau`）
+  - 全 6 タワー青化で赤城の木製両開きドアが開き、通常リグ `1.2` 倍・金の王冠装着・HP `600`・全スキル使用可能なボス「キング」が出撃するギミック、残機管理（`2` 回まで青拠点へ復活・`3` 回目死亡で敗北）、およびタワー／残機／キング HP バー・勝利ファンファーレ＆花火・紙吹雪演出・リトライ UI（`MatchHudClient.client.luau`, `LoginSpawnServer.server.luau`）を実装
+- **プレイヤー出現毎のスキル 2 種ランダム抽選（`E` / `R` 動的 2 スロット）**
+  - ログインおよび死亡リスポーン毎に 3 種スキルから重複なし 2 種をランダム抽選し、`E` / `R` キーと動的 2 スロット HUD で発動・表示する仕組みを実装（`CombatServer.server.luau`, `CombatClient.client.luau`, `SkillBar.client.luau`）
+- **技データ駆動のヒット／ガード／放物線吹っ飛び・浮かし・叩きつけ計算＆ロングジャンプ＆ヒット時スタミナ増減**
+  - 各技の `HIT` / `COUNTER_HIT` / `GUARD` テーブルに硬直・やられ・吹っ飛び距離／高さ／滞空フレーム／方角・叩きつけを集約し、スプリント／ドッジ中の水平ロングジャンプおよび攻撃命中時のスタミナ回復／被弾側減少（半分切り上げ）を実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`, `StaminaServer.server.luau`, `CombatNpcAI.luau`, `MovementAnimation.client.luau`）
+- **状態フラグ一括クリア関数＆期限ベース自動回収ウォッチドッグ**
+  - 割り込み・キャンセル時のフラグ消し漏れによる移動不能を防ぐため、サーバー側の一括クリア関数 `clearAllCombatActionFlags`＋`Heartbeat` 期限自動回収（`+10F` 猶予）と、クライアント側の残留物理拘束・`WalkSpeed=0` 自動回収ガードを実装（`CombatServer.server.luau`, `CombatClient.client.luau`）
+
+### Changed
+
+- **ガンシールド最大弾数 `30` 発化＆クロスヘア調整**
+  - `RANGED_COMBAT.MAX_AMMO` を `100 → 30` 発（自動回復 `6F`/発）へ変更し `AmmoBar` を 2 桁表示化。格闘モードのクロスヘアを中央ドットのみにし、射撃・狙撃モードの最大拡散幅を調整（`CombatConfig.luau`, `AmmoBar.client.luau`, `Crosshair.client.luau`）
+- **ドッジ `30F` 延長・後方ダッシュ攻撃強化・スタミナ回復待機短縮**
+  - ドッジを `30F`・`16` スタッドへ延長しダッシュ攻撃受付も `30F` へ拡大。後方ダッシュ攻撃を「実測移動距離＋`5` スタッド」の動的踏み込み・判定発生（`22F`）までスーパーアーマー（被ダメ `-20%`）・カウンターヒット時に高さ `10`／距離 `6` スタッド仰向け浮かし＆重打撃音へ強化（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`, `CombatNpcAI.luau`）
+  - スタミナ消費後の自然回復待機を `3.0` 秒 → `2.0` 秒へ短縮し、前蹴りリーチ `5.2` スタッド・スラッシュ発生前スーパーアーマー・怯み誘発技硬直中のブレイクショットキャンセル・剣撃／ダッシュからのスキルキャンセル受付 `+5F` 延長を反映（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+- **敵 AI ロードアウト・練習場撃破回復・立ち上がり振り向き・プレイヤー向き制御一元化**
+  - 練習場の敵撃破時 HP `+40` 回復（マップ戦敵はポーション回復のみ）、敵 1 体 1 スキル抽選＆ゲージ色 Torso、ダウン立ち上がり無敵時間中のターゲット振り向きを実装（`CombatServer.server.luau`, `CombatNpcAI.luau`）
+  - プレイヤーの通常歩行・スプリント時の向き制御を `CameraController` の `BindToRenderStep` へ一元化し、スプリント中は常に `RunForward` を再生するよう統一（`CameraController.client.luau`, `CombatClient.client.luau`, `MovementAnimation.client.luau`）
+
+### Fixed
+
+- **戦闘・物理・マップ敵の不具合修正**
+  - 3 連撃 2 発目ヒット後前ダッシュ時の相手乗り上げ防止、後方ダッシュ攻撃浮かし時の攻撃側跳ね上がり防止（上昇中ペア非衝突＆地上踏み込み Y 速度クランプ）、斬撃効果音の発音タイミング同期を修正（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+  - 3 レーンマップ敵の雛形複製時に `AlignOrientation` が二重化して横向き歩行になる不具合を修正し、`ModelStreamingMode = Atomic` を適用。スキル入力の変数名誤記（`localPlayer`）およびマップイベント音声 ID を修正（`ThreeLaneMatchServer.server.luau`, `CombatNpcAI.luau`, `CombatClient.client.luau`, `CombatConfig.luau`）
+
 ## [0.10.0] - 2026-12-25
 
 ### Added

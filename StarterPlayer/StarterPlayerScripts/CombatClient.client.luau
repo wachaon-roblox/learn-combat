@@ -45,6 +45,12 @@ type CharacterTrackBundle = {
 	parryTrack: AnimationTrack?,
 	breakShotTrack: AnimationTrack?,
 	slashSkillTrack: AnimationTrack?,
+	tackleTrack: AnimationTrack?,
+	dropKickTrack: AnimationTrack?,
+	tacklePostWalkTrack: AnimationTrack?,
+	bodySlamGrabTrack: AnimationTrack?,
+	bodySlamThrowTrack: AnimationTrack?,
+	bodySlamVictimTrack: AnimationTrack?,
 	guardTrack: AnimationTrack?,
 	gunShieldStanceTrack: AnimationTrack?,
 	dodgeTracks: { [string]: AnimationTrack },
@@ -106,11 +112,42 @@ type LungeParams = {
 	stopOnContactLock: boolean?,
 }
 
+type LocalTackleState = {
+	character: Model,
+	humanoid: Humanoid,
+	rootPart: BasePart,
+	phase: "Running" | "PostWalking",
+	startTime: number,
+	runEndTime: number,
+	postWalkEndTime: number,
+	dirXZ: Vector3,
+	attachment: Attachment,
+	linearVelocity: LinearVelocity,
+	alignOrientation: AlignOrientation,
+	prevAutoRotate: boolean,
+	prevJumpEnabled: boolean,
+}
+
+type LocalBodySlamArcState = {
+	character: Model,
+	rootPart: BasePart,
+	startTime: number,
+	startPos: Vector3,
+	endPos: Vector3,
+	fwdUnit: Vector3,
+	jumpStartDelay: number,
+	jumpEndDelay: number,
+	peakHeight: number,
+	anchoredActive: boolean,
+	prevAnchored: boolean,
+}
+
 type ActiveLungeState = {
 	character: Model,
 	rootPart: BasePart,
 	humanoid: Humanoid,
 	startTime: number,
+	startPos: Vector3,
 	startDelay: number,
 	lungeDuration: number,
 	lockDuration: number,
@@ -164,6 +201,18 @@ type VisualBullet = {
 	raycastParams: RaycastParams,
 }
 
+type LocalJumpBoostState = {
+	character: Model,
+	humanoid: Humanoid,
+	rootPart: BasePart,
+	dirXZ: Vector3,
+	speed: number,
+	startTime: number,
+	sawAirborne: boolean,
+	attachment: Attachment,
+	linearVelocity: LinearVelocity,
+}
+
 -- ファイル内の変数
 local localBundle: CharacterTrackBundle? = nil
 local activeTrails: { [Model]: TrailWindow } = {}
@@ -185,7 +234,10 @@ local lastGunShieldPitchSyncAt = 0
 local isLocalSprinting = false
 local sprintStaminaTimer = 0.0
 local activeLunge: ActiveLungeState? = nil
+local activeJumpBoost: LocalJumpBoostState? = nil
 local savedJumpEnabledBeforeLunge: boolean? = nil
+local localBaseJumpPower = 50
+local localBaseJumpHeight = 7.2
 
 local localComboStep = 0
 local localAttackStartTime = 0
@@ -196,6 +248,7 @@ local localFinishCooldownUntil = 0
 local localStunnedUntil = 0
 local localHitReactToken = 0
 local localPushbackToken = 0
+local localPushbackConn: RBXScriptConnection? = nil
 local isLocalRecoilStunned = false
 local localGuardStunnedUntil = 0
 local localParryWindowUntil = 0
@@ -206,14 +259,31 @@ local localSlashDodgeCancelStartAt = 0
 local localSlashDodgeCancelUntil = 0
 local localSkillCancelStartAt = 0
 local localSkillCancelUntil = 0
+local localBreakShotCancelStartAt = 0
+local localBreakShotCancelUntil = 0
 local localSlashSkillCooldownUntil = 0
 local localSlashSkillToken = 0
+local localTackleCooldownUntil = 0
+local activeTackle: LocalTackleState? = nil
+local localBodySlamCooldownUntil = 0
+local localBodySlamEndTime = 0
+local localBodySlamToken = 0
+local isLocalBodySlamming = false
+local bodySlamPrevAutoRotate = true
+local bodySlamPrevJumpEnabled = true
+local activeBodySlamArc: LocalBodySlamArcState? = nil
+local isLocalGrabbed = false
+local localGrabbedEndTime = 0
+local grabbedPrevAutoRotate = true
+local grabbedPrevJumpEnabled = true
+local activeGrabbedArc: LocalBodySlamArcState? = nil
 local queuedSlashSkill = false
 local isLocalKicking = false
 local queuedNextAttack: ("Slash" | "Kick" | "MmaKick" | "SpinKick")? = nil
 local queuedBreakShotTarget: Model? = nil
 local queuedJumpSlash = false
 local queuedLandingSlash3 = false
+local queuedLandingDodge = false
 local activeJumpSlash: LocalJumpSlashState? = nil
 local serverGroundAoeHandles: { [string]: GroundAoeTelegraph.TelegraphHandle } = {}
 
@@ -333,6 +403,17 @@ local function loadLocalCharacterTracks(character: Model)
 	local parryTrack = loadTrack(animator, CombatConfig.PARRY_ATTACK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local breakShotTrack = loadTrack(animator, CombatConfig.BREAK_SHOT.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
 	local slashSkillTrack = loadTrack(animator, CombatConfig.SLASH_SKILL.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local tackleTrack = loadTrack(animator, CombatConfig.TACKLE_SKILL.ANIMATION_ID, Enum.AnimationPriority.Action3, true)
+	local dropKickTrack = loadTrack(animator, CombatConfig.DROP_KICK.ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local tacklePostWalkTrack = loadTrack(
+		animator,
+		CombatConfig.MOVEMENT_ANIMATIONS.ANIMATION_IDS.WalkForward or "",
+		Enum.AnimationPriority.Action2,
+		true
+	)
+	local bodySlamGrabTrack = loadTrack(animator, CombatConfig.BODY_SLAM_SKILL.GRAB_ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local bodySlamThrowTrack = loadTrack(animator, CombatConfig.BODY_SLAM_SKILL.THROW_ANIMATION_ID, Enum.AnimationPriority.Action3, false)
+	local bodySlamVictimTrack = loadTrack(animator, CombatConfig.BODY_SLAM_SKILL.VICTIM_ANIMATION_ID, Enum.AnimationPriority.Action4, false)
 	local guardTrack = loadTrack(animator, CombatConfig.GUARD_ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 	local gunShieldStanceTrack = loadTrack(animator, CombatConfig.GUN_SHIELD_STANCE.ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 
@@ -378,6 +459,12 @@ local function loadLocalCharacterTracks(character: Model)
 		parryTrack = parryTrack,
 		breakShotTrack = breakShotTrack,
 		slashSkillTrack = slashSkillTrack,
+		tackleTrack = tackleTrack,
+		dropKickTrack = dropKickTrack,
+		tacklePostWalkTrack = tacklePostWalkTrack,
+		bodySlamGrabTrack = bodySlamGrabTrack,
+		bodySlamThrowTrack = bodySlamThrowTrack,
+		bodySlamVictimTrack = bodySlamVictimTrack,
 		guardTrack = guardTrack,
 		gunShieldStanceTrack = gunShieldStanceTrack,
 		dodgeTracks = dodgeTracks,
@@ -532,20 +619,20 @@ local function syncGunShieldStanceAnimation(active: boolean)
 	end
 end
 
--- クライアント側でも即時（遅延ゼロ）で右手の剣の表示／非表示を切り替える（サーバー側と同期）
-local function setLocalSwordVisible(visible: boolean)
+-- クライアント側でも即時（遅延ゼロ）で装備モデル（剣・盾）の表示／非表示を切り替える（サーバー側と同期）
+local function setLocalEquipmentVisible(modelName: string, visible: boolean)
 	local character = localPlayer.Character
-	local sword = character and character:FindFirstChild("EquippedMedievalSword")
+	local equip = character and character:FindFirstChild(modelName)
 	local parts: { BasePart } = {}
 
-	if not sword then
+	if not equip then
 		return
 	end
 
-	if sword:IsA("BasePart") then
-		table.insert(parts, sword)
+	if equip:IsA("BasePart") then
+		table.insert(parts, equip)
 	else
-		for _, descendant in sword:GetDescendants() do
+		for _, descendant in equip:GetDescendants() do
 			if descendant:IsA("BasePart") then
 				table.insert(parts, descendant)
 			elseif not visible and descendant:IsA("Trail") then
@@ -571,6 +658,19 @@ local function setLocalSwordVisible(visible: boolean)
 	end
 end
 
+local function setLocalSwordVisible(visible: boolean)
+	setLocalEquipmentVisible("EquippedMedievalSword", visible)
+end
+
+local function setLocalShieldVisible(visible: boolean)
+	setLocalEquipmentVisible("EquippedMedievalShield", visible)
+end
+
+local function syncLocalWeaponVisibility()
+	setLocalSwordVisible((not isLocalGunShieldStance) and (not isLocalBodySlamming))
+	setLocalShieldVisible(not isLocalBodySlamming)
+end
+
 local function setLocalGunShieldStance(wantStance: boolean, suppressServerNotify: boolean?)
 	if isLocalGunShieldStance == wantStance then
 		syncGunShieldStanceAnimation(wantStance)
@@ -586,7 +686,7 @@ local function setLocalGunShieldStance(wantStance: boolean, suppressServerNotify
 	end
 
 	syncGunShieldStanceAnimation(wantStance)
-	setLocalSwordVisible(not wantStance)
+	syncLocalWeaponVisibility()
 	if not wantStance then
 		lastSentGunShieldPitch = 0
 		lastGunShieldPitchSyncAt = 0
@@ -825,6 +925,9 @@ local function canPlayLocalGunShieldStance(now: number): boolean
 		or isLocalSprinting
 		or activeLunge ~= nil
 		or activeJumpSlash ~= nil
+		or activeTackle ~= nil
+		or isLocalBodySlamming
+		or isLocalGrabbed
 		or now < localAttackEndTime
 		or now < localDodgeEndTime
 		or now < localStunnedUntil
@@ -835,9 +938,16 @@ local function canPlayLocalGunShieldStance(now: number): boolean
 	return true
 end
 
--- クライアント側（ネットワークオーナー）での即時水平押し戻し（ガードバック／ノックバック）
-local function applyLocalPushback(directionXZ: Vector3, speed: number, duration: number)
+-- クライアント側（ネットワークオーナー）での即時押し戻し・放物線吹っ飛び／浮かし・叩きつけ（着地後バウンド対応）
+local function applyLocalPushback(
+	directionXZ: Vector3,
+	speed: number,
+	duration: number,
+	arcHeight: number?,
+	isSlam: boolean?
+)
 	local character: Model?
+	local humanoid: Humanoid?
 	local rootPart: Instance?
 	local myToken: number
 	local oldVel: Instance?
@@ -845,12 +955,15 @@ local function applyLocalPushback(directionXZ: Vector3, speed: number, duration:
 	local flat: Vector3
 	local att: Attachment
 	local lv: LinearVelocity
-	local v: Vector3
+	local safeHeight = if arcHeight and arcHeight > 0 then arcHeight else 0
+	local slamMode = (isSlam == true)
+	local hasMotion = (speed > 0 and duration > 0) or (safeHeight > 0 and duration > 0)
 
-	if speed <= 0 or duration <= 0 then
+	if not hasMotion and not slamMode then
 		return
 	end
 	character = localPlayer.Character
+	humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	rootPart = character and character:FindFirstChild("HumanoidRootPart")
 	if not rootPart or not rootPart:IsA("BasePart") or rootPart.Anchored then
 		return
@@ -858,6 +971,10 @@ local function applyLocalPushback(directionXZ: Vector3, speed: number, duration:
 
 	localPushbackToken += 1
 	myToken = localPushbackToken
+	if localPushbackConn then
+		localPushbackConn:Disconnect()
+		localPushbackConn = nil
+	end
 
 	oldVel = rootPart:FindFirstChild("LocalPushbackVelocity")
 	if oldVel then
@@ -869,11 +986,63 @@ local function applyLocalPushback(directionXZ: Vector3, speed: number, duration:
 	end
 
 	flat = Vector3.new(directionXZ.X, 0, directionXZ.Z)
-	if flat.Magnitude <= 1e-4 then
+	if flat.Magnitude > 1e-4 then
+		flat = flat.Unit
+	else
+		flat = Vector3.new(0, 0, -1)
+	end
+
+	local function cleanupLocalPushback(zeroHorizontal: boolean)
+		if localPushbackConn then
+			localPushbackConn:Disconnect()
+			localPushbackConn = nil
+		end
+		if rootPart and rootPart.Parent then
+			local vObj = rootPart:FindFirstChild("LocalPushbackVelocity")
+			if vObj then
+				vObj:Destroy()
+			end
+			local aObj = rootPart:FindFirstChild("LocalPushbackAttachment")
+			if aObj then
+				aObj:Destroy()
+			end
+			if zeroHorizontal and localPushbackToken == myToken then
+				local curVel = (rootPart :: BasePart).AssemblyLinearVelocity
+				;(rootPart :: BasePart).AssemblyLinearVelocity = Vector3.new(0, curVel.Y, 0)
+			end
+		end
+	end
+
+	-- 水平押し戻しのみ（高さ 0 かつ 非叩きつけ）：最軽量 Plane モード
+	if safeHeight <= 0 and not slamMode then
+		if speed <= 0 or duration <= 0 then
+			return
+		end
+		att = Instance.new("Attachment")
+		att.Name = "LocalPushbackAttachment"
+		att.Parent = rootPart
+
+		lv = Instance.new("LinearVelocity")
+		lv.Name = "LocalPushbackVelocity"
+		lv.Attachment0 = att
+		lv.RelativeTo = Enum.ActuatorRelativeTo.World
+		lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+		lv.PrimaryTangentAxis = Vector3.new(1, 0, 0)
+		lv.SecondaryTangentAxis = Vector3.new(0, 0, 1)
+		lv.MaxForce = 90000
+		local v = flat * speed
+		lv.PlaneVelocity = Vector2.new(v.X, v.Z)
+		lv.Parent = rootPart
+
+		task.delay(duration, function()
+			if localPushbackToken == myToken then
+				cleanupLocalPushback(true)
+			end
+		end)
 		return
 	end
-	flat = flat.Unit
 
+	-- 放物線（吹っ飛び／浮かし）または叩きつけ（空中落下→着地後バウンド）
 	att = Instance.new("Attachment")
 	att.Name = "LocalPushbackAttachment"
 	att.Parent = rootPart
@@ -882,25 +1051,76 @@ local function applyLocalPushback(directionXZ: Vector3, speed: number, duration:
 	lv.Name = "LocalPushbackVelocity"
 	lv.Attachment0 = att
 	lv.RelativeTo = Enum.ActuatorRelativeTo.World
-	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
-	lv.PrimaryTangentAxis = Vector3.new(1, 0, 0)
-	lv.SecondaryTangentAxis = Vector3.new(0, 0, 1)
-	lv.MaxForce = 90000
-	v = flat * speed
-	lv.PlaneVelocity = Vector2.new(v.X, v.Z)
+	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+	lv.MaxForce = 100000
+	lv.VectorVelocity = Vector3.zero
 	lv.Parent = rootPart
 
-	task.delay(duration, function()
-		if lv.Parent then
-			lv:Destroy()
+	local slamDef = CombatConfig.SLAM_DEFAULTS
+	local maxFallSec = slamDef.MAX_FALL_FRAMES / FRAME_RATE
+	local isAirborneNow = (humanoid ~= nil) and (humanoid.FloorMaterial == Enum.Material.Air)
+	local phase: "SlamFall" | "Arc" = if slamMode and isAirborneNow then "SlamFall" else "Arc"
+	local phaseStart = os.clock()
+	local horizVel = flat * speed
+
+	local function beginArcPhase()
+		if not hasMotion then
+			(rootPart :: BasePart).AssemblyLinearVelocity = Vector3.zero
+			cleanupLocalPushback(true)
+			return
 		end
-		if att.Parent then
-			att:Destroy()
+		phase = "Arc"
+		phaseStart = os.clock()
+		local vy0 = if safeHeight > 0 then (4 * safeHeight / duration) else 0
+		if safeHeight > 0 and humanoid and humanoid.FloorMaterial ~= Enum.Material.Air then
+			humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
 		end
-		if localPushbackToken == myToken and rootPart.Parent then
-			local curVel = rootPart.AssemblyLinearVelocity
-			rootPart.AssemblyLinearVelocity = Vector3.new(0, curVel.Y, 0)
+		local initVel = Vector3.new(horizVel.X, vy0, horizVel.Z)
+		lv.VectorVelocity = initVel
+		;(rootPart :: BasePart).AssemblyLinearVelocity = initVel
+	end
+
+	if phase == "SlamFall" then
+		local fallVel = Vector3.new(0, -slamDef.DOWN_SPEED, 0)
+		lv.VectorVelocity = fallVel
+		;(rootPart :: BasePart).AssemblyLinearVelocity = fallVel
+	else
+		beginArcPhase()
+		if localPushbackToken ~= myToken then
+			return
 		end
+	end
+
+	localPushbackConn = RunService.Stepped:Connect(function()
+		if localPushbackToken ~= myToken or not rootPart or not rootPart.Parent or (rootPart :: BasePart).Anchored or not lv.Parent then
+			cleanupLocalPushback(false)
+			return
+		end
+
+		local elapsed = os.clock() - phaseStart
+		if phase == "SlamFall" then
+			local landed = (humanoid ~= nil and humanoid.FloorMaterial ~= Enum.Material.Air)
+			if landed or elapsed >= maxFallSec then
+				beginArcPhase()
+			else
+				lv.VectorVelocity = Vector3.new(0, -slamDef.DOWN_SPEED, 0)
+			end
+			return
+		end
+
+		if elapsed >= duration then
+			cleanupLocalPushback(true)
+			return
+		end
+		if safeHeight > 0 and elapsed >= duration * 0.55 and humanoid and humanoid.FloorMaterial ~= Enum.Material.Air then
+			cleanupLocalPushback(true)
+			return
+		end
+
+		local vy = if safeHeight > 0
+			then (4 * safeHeight / duration) * (1 - 2 * (elapsed / duration))
+			else (rootPart :: BasePart).AssemblyLinearVelocity.Y
+		lv.VectorVelocity = Vector3.new(horizVel.X, vy, horizVel.Z)
 	end)
 end
 
@@ -1036,7 +1256,7 @@ end
 
 local function startLocalSprint(): boolean
 	local staminaCfg = CombatConfig.STAMINA_SETTINGS
-	if isLocalSprinting or isLocalGuarding or isSniperCameraMode() or not canUseCombatInput() then
+	if isLocalSprinting or isLocalGuarding or activeTackle ~= nil or isLocalBodySlamming or isLocalGrabbed or isSniperCameraMode() or not canUseCombatInput() then
 		return false
 	end
 	if StaminaManager.IsBurnout() or not StaminaManager.CanConsume(staminaCfg.SPRINT_STAMINA_COST) then
@@ -1082,6 +1302,72 @@ StaminaManager.OnStateChanged(function(newState)
 		stopLocalSprint(true)
 	end
 end)
+
+local function stopActiveJumpBoost(zeroHorizontal: boolean?)
+	local jb = activeJumpBoost
+	if not jb then
+		return
+	end
+	activeJumpBoost = nil
+
+	if jb.linearVelocity.Parent then
+		jb.linearVelocity:Destroy()
+	end
+	if jb.attachment.Parent then
+		jb.attachment:Destroy()
+	end
+	if zeroHorizontal and jb.rootPart.Parent then
+		local curVel = jb.rootPart.AssemblyLinearVelocity
+		jb.rootPart.AssemblyLinearVelocity = Vector3.new(0, curVel.Y, 0)
+	end
+end
+
+local function startLocalJumpBoost(character: Model, humanoid: Humanoid, rootPart: BasePart, dirXZ: Vector3, speed: number, now: number)
+	local flat: Vector3
+	local unitDir: Vector3
+	local attachment: Attachment
+	local linearVelocity: LinearVelocity
+
+	stopActiveJumpBoost(false)
+	if speed <= 0 or rootPart.Anchored then
+		return
+	end
+
+	flat = Vector3.new(dirXZ.X, 0, dirXZ.Z)
+	if flat.Magnitude <= 1e-4 then
+		local look = rootPart.CFrame.LookVector
+		flat = Vector3.new(look.X, 0, look.Z)
+	end
+	unitDir = if flat.Magnitude > 1e-4 then flat.Unit else Vector3.new(0, 0, -1)
+
+	attachment = Instance.new("Attachment")
+	attachment.Name = "JumpBoostAttachment"
+	attachment.Parent = rootPart
+
+	linearVelocity = Instance.new("LinearVelocity")
+	linearVelocity.Name = "JumpBoostVelocity"
+	linearVelocity.Attachment0 = attachment
+	linearVelocity.RelativeTo = Enum.ActuatorRelativeTo.World
+	linearVelocity.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+	linearVelocity.PrimaryTangentAxis = Vector3.new(1, 0, 0)
+	linearVelocity.SecondaryTangentAxis = Vector3.new(0, 0, 1)
+	linearVelocity.MaxForce = 90000
+	local initXZ = unitDir * speed
+	linearVelocity.PlaneVelocity = Vector2.new(initXZ.X, initXZ.Z)
+	linearVelocity.Parent = rootPart
+
+	activeJumpBoost = {
+		character = character,
+		humanoid = humanoid,
+		rootPart = rootPart,
+		dirXZ = unitDir,
+		speed = speed,
+		startTime = now,
+		sawAirborne = false,
+		attachment = attachment,
+		linearVelocity = linearVelocity,
+	}
+end
 
 local function stopActiveLunge(keepMovementLocked: boolean?, wasNaturalCompletion: boolean?)
 	local lunge = activeLunge
@@ -1260,6 +1546,7 @@ local function startLocalLunge(character: Model, params: LungeParams, startTime:
 		prevJumpEnabled = savedJumpEnabledBeforeLunge
 	end
 	stopActiveLunge(true)
+	stopActiveJumpBoost(false)
 	savedJumpEnabledBeforeLunge = nil
 
 	rootPart = character:FindFirstChild("HumanoidRootPart")
@@ -1314,6 +1601,7 @@ local function startLocalLunge(character: Model, params: LungeParams, startTime:
 		rootPart = rootPart,
 		humanoid = humanoid,
 		startTime = startTime,
+		startPos = rootPart.Position,
 		startDelay = params.startDelay,
 		lungeDuration = params.lungeDuration,
 		lockDuration = params.lockDuration,
@@ -1367,7 +1655,13 @@ local function updateActiveLunge(now: number, dt: number)
 		return
 	end
 
-	-- スキル突進等で敵へ接触／ヒット／ガードした後は再加速せずその場で停止を維持する（すり抜け防止）
+	-- 地上踏み込み（ドッジ・通常剣撃・ダッシュ攻撃・スキル突進）中の物理反発・接触乗り上げによる上方向跳ね上がりを抑制する
+	local curVel = lunge.rootPart.AssemblyLinearVelocity
+	if curVel.Y > 0 then
+		lunge.rootPart.AssemblyLinearVelocity = Vector3.new(curVel.X, 0, curVel.Z)
+	end
+
+	-- スキル突進・ドッジ等で敵へ接触／ヒット／ガードした後は再加速せずその場で停止を維持する（乗り上げ・すり抜け防止）
 	if lunge.stoppedOnContact then
 		lunge.linearVelocity.PlaneVelocity = Vector2.zero
 		return
@@ -1459,7 +1753,14 @@ local function playCombatSound(soundKey: string, targetModel: Model?, pitchOffse
 	local jitter = (math.random() * 2 - 1) * sfxCfg.PITCH_VARIATION
 	sound.PlaybackSpeed = math.max(0.25, sfxCfg.PLAYBACK_SPEED + (pitchOffset or 0) + jitter)
 	sound.Parent = parentInst
+	local startTime = if sfxCfg.START_TIME and sfxCfg.START_TIME > 0 then sfxCfg.START_TIME else 0
+	if startTime > 0 then
+		sound.TimePosition = startTime
+	end
 	sound:Play()
+	if startTime > 0 then
+		sound.TimePosition = startTime
+	end
 
 	sound.Ended:Connect(function()
 		if sound.Parent then
@@ -1467,6 +1768,40 @@ local function playCombatSound(soundKey: string, targetModel: Model?, pitchOffse
 		end
 	end)
 	Debris:AddItem(sound, 4)
+end
+
+-- 剣撃の当たり判定発生（ACTIVE_START）に風切り音のピーク（再生開始＋6F）が一致するようタイミングを合わせて再生する
+local function scheduleSwordSwingSound(character: Model, hitKey: string, pitchOffset: number?, speedScale: number?)
+	local hitCfg = CombatConfig.getHitboxConfig(hitKey)
+	local scale = if speedScale and speedScale > 0 then speedScale else 1
+	local activeStartFrames = hitCfg.ACTIVE_START / scale
+	local delaySec = math.max(0, activeStartFrames - 6) / FRAME_RATE
+
+	if delaySec <= 0 then
+		playCombatSound("SwordSwing", character, pitchOffset)
+		return
+	end
+
+	local isLocalChar = (character == localPlayer.Character)
+	local capturedHitReactToken = localHitReactToken
+	local capturedAttackStart = localAttackStartTime
+	task.delay(delaySec, function()
+		if not character.Parent then
+			return
+		end
+		local hum = character:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then
+			return
+		end
+		if isLocalChar then
+			if localHitReactToken ~= capturedHitReactToken or localAttackStartTime ~= capturedAttackStart then
+				return
+			end
+		elseif character:GetAttribute("IsStunned") == true then
+			return
+		end
+		playCombatSound("SwordSwing", character, pitchOffset)
+	end)
 end
 
 -- ヒット／カウンター／ガード／ガード崩し／弾かれ／回避時の視覚演出
@@ -2174,15 +2509,30 @@ end
 
 local function onLocalCharacterAdded(character: Model)
 	stopActiveLunge(false)
+	stopActiveJumpBoost(false)
 	savedJumpEnabledBeforeLunge = nil
 	stopLocalSprint(false, true)
 	localPlayer:SetAttribute("IsDashing", false)
+	do
+		local hum = character:FindFirstChildOfClass("Humanoid")
+		if hum then
+			if hum.JumpPower > 0 then
+				localBaseJumpPower = hum.JumpPower
+			end
+			if hum.JumpHeight > 0 then
+				localBaseJumpHeight = hum.JumpHeight
+			end
+		end
+	end
 	localBundle = nil
 	isLeftMouseDown = false
 	isLocalGuarding = false
 	isLocalGunShieldStance = false
 	isLocalRangedModeSent = false
 	isLocalSniperAiming = false
+	isLocalSprinting = false
+	sprintStaminaTimer = 0.0
+	localPlayer:SetAttribute("IsSprinting", false)
 	localLastShotTime = 0
 	lastSentGunShieldPitch = 0
 	lastGunShieldPitchSyncAt = 0
@@ -2206,13 +2556,47 @@ local function onLocalCharacterAdded(character: Model)
 	localSlashDodgeCancelUntil = 0
 	localSkillCancelStartAt = 0
 	localSkillCancelUntil = 0
+	localBreakShotCancelStartAt = 0
+	localBreakShotCancelUntil = 0
 	localSlashSkillCooldownUntil = 0
 	localSlashSkillToken += 1
+	localTackleCooldownUntil = 0
+	if activeTackle then
+		if activeTackle.linearVelocity.Parent then
+			activeTackle.linearVelocity:Destroy()
+		end
+		if activeTackle.alignOrientation.Parent then
+			activeTackle.alignOrientation:Destroy()
+		end
+		if activeTackle.attachment.Parent then
+			activeTackle.attachment:Destroy()
+		end
+		activeTackle = nil
+	end
+	localBodySlamCooldownUntil = 0
+	localBodySlamEndTime = 0
+	localBodySlamToken += 1
+	isLocalBodySlamming = false
+	if activeBodySlamArc then
+		if activeBodySlamArc.anchoredActive and activeBodySlamArc.rootPart.Parent then
+			activeBodySlamArc.rootPart.Anchored = activeBodySlamArc.prevAnchored
+		end
+		activeBodySlamArc = nil
+	end
+	isLocalGrabbed = false
+	localGrabbedEndTime = 0
+	if activeGrabbedArc then
+		if activeGrabbedArc.anchoredActive and activeGrabbedArc.rootPart.Parent then
+			activeGrabbedArc.rootPart.Anchored = activeGrabbedArc.prevAnchored
+		end
+		activeGrabbedArc = nil
+	end
 	queuedSlashSkill = false
 	queuedNextAttack = nil
 	queuedBreakShotTarget = nil
 	queuedJumpSlash = false
 	queuedLandingSlash3 = false
+	queuedLandingDodge = false
 	if activeJumpSlash then
 		if activeJumpSlash.track and activeJumpSlash.track.IsPlaying then
 			activeJumpSlash.track:Stop(0)
@@ -2256,6 +2640,8 @@ local function executeLocalComboStep(step: number, now: number, remoteActionName
 
 	isLocalKicking = false
 	isLocalRecoilStunned = false
+	localBreakShotCancelStartAt = 0
+	localBreakShotCancelUntil = 0
 	localComboStep = step
 	localAttackStartTime = now
 	localAttackEndTime = now + cfg.DURATION / FRAME_RATE
@@ -2288,7 +2674,7 @@ local function executeLocalComboStep(step: number, now: number, remoteActionName
 		step = step,
 		startTime = now,
 	}
-	playCombatSound("SwordSwing", character, (step - 1) * 0.05)
+	scheduleSwordSwingSound(character, cfg.HIT_KEY, (step - 1) * 0.05)
 
 	startLocalLunge(character, {
 		startDelay = cfg.LUNGE_START_DELAY / FRAME_RATE,
@@ -2333,6 +2719,207 @@ local function cancelLocalJumpSlash(stopTrack: boolean?)
 			trail.Enabled = false
 		end
 	end
+end
+
+-- タックル／後隙歩き中の物理移動・向き拘束・モーションを解放する
+local function stopLocalTackle(restoreMovement: boolean)
+	local state = activeTackle
+	if not state then
+		return
+	end
+	activeTackle = nil
+
+	if state.linearVelocity.Parent then
+		state.linearVelocity:Destroy()
+	end
+	if state.alignOrientation.Parent then
+		state.alignOrientation:Destroy()
+	end
+	if state.attachment.Parent then
+		state.attachment:Destroy()
+	end
+	if localBundle and localBundle.character == state.character then
+		if localBundle.tackleTrack and localBundle.tackleTrack.IsPlaying then
+			localBundle.tackleTrack:Stop(CombatConfig.TACKLE_SKILL.FADE_TIME / FRAME_RATE)
+		end
+		if localBundle.tacklePostWalkTrack and localBundle.tacklePostWalkTrack.IsPlaying then
+			localBundle.tacklePostWalkTrack:Stop(CombatConfig.MOVEMENT_ANIMATIONS.FADE_TIME / FRAME_RATE)
+		end
+	end
+	if state.rootPart.Parent then
+		local v = state.rootPart.AssemblyLinearVelocity
+		state.rootPart.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+	end
+	if state.humanoid.Parent then
+		state.humanoid.AutoRotate = state.prevAutoRotate
+		state.humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, state.prevJumpEnabled)
+		if restoreMovement and state.humanoid.Health > 0 and os.clock() >= localStunnedUntil and os.clock() >= localGuardStunnedUntil then
+			state.humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
+		end
+	end
+end
+
+-- ボディスラム（掴み・投げ）終了／中断時に移動ロック・放物線ジャンプ固定・向き制御・剣と盾表示を復元する
+local function finishLocalBodySlamArc(snapToLanding: boolean)
+	local arc = activeBodySlamArc
+	if not arc then
+		return
+	end
+	activeBodySlamArc = nil
+	if arc.rootPart.Parent then
+		if snapToLanding then
+			arc.rootPart.CFrame = CFrame.lookAt(arc.endPos, arc.endPos + arc.fwdUnit)
+		end
+		if arc.anchoredActive then
+			arc.rootPart.Anchored = arc.prevAnchored
+		end
+		arc.rootPart.AssemblyLinearVelocity = Vector3.zero
+		arc.rootPart.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
+local function finishLocalGrabbedArc(snapToLanding: boolean)
+	local arc = activeGrabbedArc
+	if not arc then
+		return
+	end
+	activeGrabbedArc = nil
+	if arc.rootPart.Parent then
+		if snapToLanding then
+			arc.rootPart.CFrame = CFrame.lookAt(arc.endPos, arc.endPos + arc.fwdUnit)
+		end
+		if arc.anchoredActive then
+			arc.rootPart.Anchored = arc.prevAnchored
+		end
+		arc.rootPart.AssemblyLinearVelocity = Vector3.zero
+		arc.rootPart.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
+local function stopLocalBodySlam(restoreMovement: boolean)
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local fadeTime = CombatConfig.BODY_SLAM_SKILL.FADE_TIME / FRAME_RATE
+
+	finishLocalBodySlamArc(false)
+	if not isLocalBodySlamming then
+		return
+	end
+	isLocalBodySlamming = false
+	localBodySlamEndTime = 0
+	localBodySlamToken += 1
+
+	if localBundle and localBundle.character == character then
+		if localBundle.bodySlamGrabTrack and localBundle.bodySlamGrabTrack.IsPlaying then
+			localBundle.bodySlamGrabTrack:Stop(fadeTime)
+		end
+		if localBundle.bodySlamThrowTrack and localBundle.bodySlamThrowTrack.IsPlaying then
+			localBundle.bodySlamThrowTrack:Stop(fadeTime)
+		end
+	end
+
+	syncLocalWeaponVisibility()
+
+	if humanoid and humanoid.Parent then
+		humanoid.AutoRotate = bodySlamPrevAutoRotate
+		humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, bodySlamPrevJumpEnabled)
+		if restoreMovement and humanoid.Health > 0 and os.clock() >= localStunnedUntil and os.clock() >= localGuardStunnedUntil then
+			humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
+		end
+	end
+end
+
+-- ボディスラム叩きつけ時の地面衝撃波リング＆砂塵バースト演出
+local function spawnBodySlamShockwaveVfx(slamCenter: Vector3, radius: number)
+	local slamCfg = CombatConfig.BODY_SLAM_SKILL
+	local ringDuration = slamCfg.SHOCKWAVE_RING_DURATION / FRAME_RATE
+	local groundPos = Vector3.new(slamCenter.X, slamCenter.Y - 2.6, slamCenter.Z)
+	local rayParams = RaycastParams.new()
+	local filterList: { Instance } = {}
+
+	for _, child in workspace:GetChildren() do
+		if child:IsA("Model") and child:FindFirstChildOfClass("Humanoid") then
+			table.insert(filterList, child)
+		end
+	end
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = filterList
+
+	local hitRay = workspace:Raycast(slamCenter + Vector3.new(0, 2, 0), Vector3.new(0, -12, 0), rayParams)
+	if hitRay then
+		groundPos = hitRay.Position + Vector3.new(0, 0.08, 0)
+	end
+
+	-- 広がる地面衝撃波リング（外輪）
+	local ring = Instance.new("Part")
+	ring.Name = "BodySlamShockwaveRing"
+	ring.Shape = Enum.PartType.Cylinder
+	ring.Anchored = true
+	ring.CanCollide = false
+	ring.CanTouch = false
+	ring.CanQuery = false
+	ring.Material = Enum.Material.Neon
+	ring.Color = Color3.fromRGB(255, 190, 110)
+	ring.Transparency = 0.25
+	ring.Size = Vector3.new(0.28, 2.2, 2.2)
+	ring.CFrame = CFrame.new(groundPos) * CFrame.Angles(0, 0, math.rad(90))
+	ring.Parent = workspace
+
+	local outerDiam = radius * 2
+	TweenService:Create(
+		ring,
+		TweenInfo.new(ringDuration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		{
+			Size = Vector3.new(0.08, outerDiam, outerDiam),
+			Transparency = 1,
+		}
+	):Play()
+	Debris:AddItem(ring, ringDuration + 0.05)
+
+	-- 中心クラックフラッシュ＋砂塵パーティクル
+	local core = Instance.new("Part")
+	core.Name = "BodySlamImpactCore"
+	core.Shape = Enum.PartType.Cylinder
+	core.Anchored = true
+	core.CanCollide = false
+	core.CanTouch = false
+	core.CanQuery = false
+	core.Material = Enum.Material.Neon
+	core.Color = Color3.fromRGB(255, 240, 200)
+	core.Transparency = 0.15
+	core.Size = Vector3.new(0.35, 3.0, 3.0)
+	core.CFrame = CFrame.new(groundPos + Vector3.new(0, 0.04, 0)) * CFrame.Angles(0, 0, math.rad(90))
+	core.Parent = workspace
+
+	TweenService:Create(
+		core,
+		TweenInfo.new(ringDuration * 0.6, Enum.EasingStyle.Cubic, Enum.EasingDirection.Out),
+		{
+			Size = Vector3.new(0.05, radius * 1.15, radius * 1.15),
+			Transparency = 1,
+		}
+	):Play()
+
+	local dust = Instance.new("ParticleEmitter")
+	dust.Color = ColorSequence.new(Color3.fromRGB(235, 210, 175), Color3.fromRGB(145, 130, 115))
+	dust.LightEmission = 0.2
+	dust.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1.4),
+		NumberSequenceKeypoint.new(0.5, 2.4),
+		NumberSequenceKeypoint.new(1, 0.4),
+	})
+	dust.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.2),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	dust.Speed = NumberRange.new(14, 28)
+	dust.SpreadAngle = Vector2.new(82, 82)
+	dust.Acceleration = Vector3.new(0, -35, 0)
+	dust.Lifetime = NumberRange.new(0.28, 0.52)
+	dust.Rate = 0
+	dust.Parent = core
+	dust:Emit(26)
+	Debris:AddItem(core, 0.75)
 end
 
 -- ジャンプ上昇中に左クリック予約されたジャンプ斬りを、最高高度（頂点）到達で開始する（通常ジャンプ軌道を維持）
@@ -2442,6 +3029,9 @@ local function executeLocalFrontKick(now: number)
 	localAttackEndTime = now + moveLockDuration
 	localCanChainAt = now + moveLockDuration
 	localFinishCooldownUntil = now + moveLockDuration + kickCfg.COOLDOWN / FRAME_RATE
+	local kickHitCfg = CombatConfig.getHitboxConfig(kickCfg.HIT_KEY)
+	localBreakShotCancelStartAt = now + kickHitCfg.ACTIVE_START / FRAME_RATE
+	localBreakShotCancelUntil = localFinishCooldownUntil
 	queuedNextAttack = nil
 
 	local bundle = localBundle
@@ -2498,6 +3088,9 @@ local function executeLocalMmaKick(now: number)
 	localAttackEndTime = now + moveLockDuration
 	localCanChainAt = now + moveLockDuration
 	localFinishCooldownUntil = now + moveLockDuration + mmaCfg.COOLDOWN / FRAME_RATE
+	local mmaHitCfg = CombatConfig.getHitboxConfig(mmaCfg.HIT_KEY)
+	localBreakShotCancelStartAt = now + mmaHitCfg.ACTIVE_START / (FRAME_RATE * speed)
+	localBreakShotCancelUntil = localFinishCooldownUntil
 	queuedNextAttack = nil
 
 	local bundle = localBundle
@@ -2555,6 +3148,9 @@ local function executeLocalSpinKick(now: number)
 	localAttackEndTime = now + moveLockDuration
 	localCanChainAt = now + moveLockDuration
 	localFinishCooldownUntil = now + moveLockDuration + spinCfg.COOLDOWN / FRAME_RATE
+	local spinHitCfg = CombatConfig.getHitboxConfig(spinCfg.HIT_KEY)
+	localBreakShotCancelStartAt = now + spinHitCfg.ACTIVE_START / (FRAME_RATE * speed)
+	localBreakShotCancelUntil = localFinishCooldownUntil
 	queuedNextAttack = nil
 
 	local bundle = localBundle
@@ -2603,6 +3199,15 @@ local function executeLocalBreakShot(targetModel: Model, now: number)
 	if isLocalGuarding then
 		setLocalGuardState(false, true)
 	end
+	-- 蹴り・パリィ・スラッシュ等の後硬直キャンセル発動時、進行中の踏み込み・トレイル・遅延予約を確実に停止する
+	stopActiveLunge(true)
+	clearLocalSwordTrail(character)
+	localSlashSkillToken += 1
+	localBreakShotCancelStartAt = 0
+	localBreakShotCancelUntil = 0
+	localSkillCancelStartAt = 0
+	localSkillCancelUntil = 0
+	queuedSlashSkill = false
 
 	myRoot = character:FindFirstChild("HumanoidRootPart")
 	targetRoot = targetModel:FindFirstChild("HumanoidRootPart") or targetModel.PrimaryPart
@@ -2655,7 +3260,7 @@ local function executeLocalBreakShot(targetModel: Model, now: number)
 		startRatio = breakCfg.TRAIL_START_RATIO,
 		endRatio = breakCfg.TRAIL_END_RATIO,
 	}
-	playCombatSound("SwordSwing", character, -0.08)
+	scheduleSwordSwingSound(character, breakCfg.HIT_KEY, -0.08)
 
 	startLocalLunge(character, {
 		startDelay = breakCfg.LUNGE_START_DELAY / FRAME_RATE,
@@ -2677,6 +3282,7 @@ local function executeLocalDashAttack(dirKey: string, now: number)
 	local dashCfg = CombatConfig.getDashAttackConfig(dirKey)
 	local moveLockDuration = CombatConfig.getDashAttackMoveLockDuration(dirKey)
 	local fadeTime = dashCfg.FADE_TIME / FRAME_RATE
+	local lungeDistance = dashCfg.LUNGE_DISTANCE
 	local oldDodgeFx: Instance?
 	local bundle: CharacterTrackBundle?
 	local dashTrack: AnimationTrack?
@@ -2689,6 +3295,20 @@ local function executeLocalDashAttack(dirKey: string, now: number)
 	end
 	if not localBundle or localBundle.character ~= character then
 		loadLocalCharacterTracks(character)
+	end
+
+	-- 後方ダッシュ攻撃など「ドッジ実測距離＋ボーナス距離」設定がある技は、発動タイミングに関わらず同一到達点になるよう前進距離を動的算出する
+	if dashCfg.DODGE_RETURN_BONUS_DISTANCE ~= nil and activeLunge and activeLunge.isDodge then
+		local rootPart = character:FindFirstChild("HumanoidRootPart")
+		if rootPart and rootPart:IsA("BasePart") then
+			local deltaXZ = Vector3.new(
+				rootPart.Position.X - activeLunge.startPos.X,
+				0,
+				rootPart.Position.Z - activeLunge.startPos.Z
+			)
+			local dodgeTravelled = math.max(0, deltaXZ:Dot(activeLunge.directionXZ))
+			lungeDistance = dodgeTravelled + dashCfg.DODGE_RETURN_BONUS_DISTANCE
+		end
 	end
 
 	-- ドッジの滑走移動および無敵演出（シアンハイライト）を即座に終了させる
@@ -2707,6 +3327,8 @@ local function executeLocalDashAttack(dirKey: string, now: number)
 	isLocalRecoilStunned = false
 	localSlashDodgeCancelStartAt = 0
 	localSlashDodgeCancelUntil = 0
+	localBreakShotCancelStartAt = 0
+	localBreakShotCancelUntil = 0
 	localComboStep = 0
 	localComboResetAt = 0
 	localAttackStartTime = now
@@ -2741,15 +3363,16 @@ local function executeLocalDashAttack(dirKey: string, now: number)
 		startRatio = dashCfg.TRAIL_START_RATIO,
 		endRatio = dashCfg.TRAIL_END_RATIO,
 	}
-	playCombatSound("SwordSwing", character, 0.04)
+	scheduleSwordSwingSound(character, dashCfg.HIT_KEY, 0.04)
 
 	startLocalLunge(character, {
 		startDelay = dashCfg.LUNGE_START_DELAY / FRAME_RATE,
 		lungeDuration = CombatConfig.getDashAttackLungeDuration(dirKey),
 		lockDuration = moveLockDuration,
-		totalDistance = dashCfg.LUNGE_DISTANCE,
+		totalDistance = lungeDistance,
 		easingStyle = dashCfg.LUNGE_EASING_STYLE,
 		easingDirection = dashCfg.LUNGE_EASING_DIRECTION,
+		stopOnContactLock = true,
 	}, now)
 
 	combatActionEvent:FireServer("DashAttack", dirKey)
@@ -2825,6 +3448,8 @@ local function executeLocalBackFollowup(targetModel: Model?, serverLungeDistance
 	isLocalRecoilStunned = false
 	localSlashDodgeCancelStartAt = 0
 	localSlashDodgeCancelUntil = 0
+	localBreakShotCancelStartAt = 0
+	localBreakShotCancelUntil = 0
 	localComboStep = 0
 	localComboResetAt = 0
 	localAttackStartTime = now
@@ -2833,6 +3458,7 @@ local function executeLocalBackFollowup(targetModel: Model?, serverLungeDistance
 	localFinishCooldownUntil = now + moveLockDuration + followupCfg.COOLDOWN / FRAME_RATE
 	queuedNextAttack = nil
 	queuedBreakShotTarget = nil
+	stopLocalTackle(true)
 	cancelLocalJumpSlash(true)
 
 	bundle = localBundle
@@ -2861,7 +3487,7 @@ local function executeLocalBackFollowup(targetModel: Model?, serverLungeDistance
 		startRatio = followupCfg.TRAIL_START_RATIO,
 		endRatio = followupCfg.TRAIL_END_RATIO,
 	}
-	playCombatSound("SwordSwing", character, 0.10)
+	scheduleSwordSwingSound(character, followupCfg.HIT_KEY, 0.10, speed)
 
 	startLocalLunge(character, {
 		startDelay = followupCfg.LUNGE_START_DELAY / (FRAME_RATE * speed),
@@ -2952,10 +3578,14 @@ local function executeLocalParry(now: number)
 	localAttackEndTime = now + moveLockDuration
 	localCanChainAt = now + moveLockDuration
 	localFinishCooldownUntil = now + moveLockDuration + parryCfg.COOLDOWN / FRAME_RATE
+	local parryHitCfg = CombatConfig.getHitboxConfig(parryCfg.HIT_KEY)
+	localBreakShotCancelStartAt = now + parryHitCfg.ACTIVE_START / (FRAME_RATE * speed)
+	localBreakShotCancelUntil = localFinishCooldownUntil
 	queuedNextAttack = nil
 	queuedBreakShotTarget = nil
 	queuedJumpSlash = false
 	queuedLandingSlash3 = false
+	queuedLandingDodge = false
 	if activeJumpSlash then
 		if activeJumpSlash.track and activeJumpSlash.track.IsPlaying then
 			activeJumpSlash.track:Stop(0)
@@ -2999,10 +3629,14 @@ local function handleLocalAttackInput()
 	local wantKick = isRightClickHeld() and not isForceSlashWindow
 	local isAttacking = (activeLunge ~= nil) or (now < localAttackEndTime)
 
-	-- 10°暗転解除ラインがハートをかすめた後であれば、ブレイクショットを最優先発動（蹴り・パリィ硬直中は先行入力予約）
+	-- 10°暗転解除ラインがハートをかすめた後であれば、ブレイクショットを最優先発動
+	-- 蹴り（前蹴り／回転蹴り／飛び回し蹴り）・パリィ・スラッシュなどの怯み誘発技の後硬直中でも入力を受け付け、成立時は硬直を即キャンセルして発動する
 	local breakTarget = findBreakShotTarget()
 	if breakTarget then
-		if (not isAttacking or (not isLocalKicking and now >= localCanChainAt)) and now >= localFinishCooldownUntil then
+		local canCancelHeartbreakInducer = localBreakShotCancelStartAt > 0
+			and now >= localBreakShotCancelStartAt
+			and now <= localBreakShotCancelUntil
+		if canCancelHeartbreakInducer or ((not isAttacking or (not isLocalKicking and now >= localCanChainAt)) and now >= localFinishCooldownUntil) then
 			queuedBreakShotTarget = nil
 			executeLocalBreakShot(breakTarget, now)
 		else
@@ -3149,6 +3783,12 @@ local function executeLocalDodge()
 	if not character then
 		return
 	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 or isCharacterAirborne(humanoid) then
+		return
+	end
+	queuedLandingDodge = false
+	stopActiveJumpBoost(false)
 
 	local dodgeCfg = CombatConfig.DODGE_SETTINGS
 	local dodgeDuration = CombatConfig.getDodgeDuration()
@@ -3188,6 +3828,7 @@ local function executeLocalDodge()
 	localComboResetAt = 0
 	queuedNextAttack = nil
 	queuedBreakShotTarget = nil
+	stopLocalTackle(true)
 	cancelLocalJumpSlash(true)
 	localDodgeEndTime = now + dodgeDuration
 	localDodgeCooldownUntil = now + dodgeCfg.COOLDOWN / FRAME_RATE
@@ -3213,12 +3854,17 @@ local function executeLocalDodge()
 		end
 		local dodgeTrack = bundle.dodgeTracks[dirKey] or bundle.dodgeTracks.Forward
 		if dodgeTrack then
-			dodgeTrack:Play(animFadeTime, 1, 1)
+			local trackLen = dodgeTrack.Length
+			local playSpeed = if trackLen > 0 and dodgeDuration > 0
+				then math.clamp(trackLen / dodgeDuration, 0.35, 1.5)
+				else 1
+			dodgeTrack:Play(animFadeTime, 1, playSpeed)
+			dodgeTrack:AdjustSpeed(playSpeed)
 			bundle.activeAttackTrack = dodgeTrack
 		end
 	end
 
-	-- 滑るようなステップ移動（DISTANCE / SPEED 連動のイージング滑走）
+	-- 滑るようなステップ移動（DISTANCE / SPEED 連動のイージング滑走・敵手前ストッパー有効で乗り上げ・飛び越え防止）
 	startLocalLunge(character, {
 		startDelay = 0,
 		lungeDuration = dodgeDuration,
@@ -3227,9 +3873,10 @@ local function executeLocalDodge()
 		easingStyle = dodgeCfg.EASING_STYLE,
 		easingDirection = dodgeCfg.EASING_DIRECTION,
 		overrideDirectionXZ = stepDirXZ,
-		skipTargetStopper = true,
+		skipTargetStopper = false,
 		isDodge = true,
 		dodgeDirKey = dirKey,
+		stopOnContactLock = true,
 	}, now)
 
 	-- 無敵中であることが直感的に分かる軽いステップ演出（半透明シアンハイライト）
@@ -3665,58 +4312,147 @@ local function isSlashSkillReady(now: number): boolean
 	return true
 end
 
-local function canExecuteLocalSlashSkill(now: number): (boolean, boolean, boolean)
+-- 全スキル（スラッシュ E／タックル R／ボディスラム G）共通の剣撃キャンセル・通常ガード弾かれキャンセル・ダッシュ（ドッジ）キャンセル可否判定
+local function evaluateLocalSkillActivation(
+	now: number,
+	isReady: boolean,
+	respectSlashHitDelay: boolean
+): (boolean, boolean, boolean, boolean)
 	local character = localPlayer.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local isStunned = now < localStunnedUntil
-	local isAttacking = (activeLunge ~= nil) or (activeJumpSlash ~= nil) or (now < localAttackEndTime)
+	local isDodging = (activeLunge ~= nil and activeLunge.isDodge == true) or (now < localDodgeEndTime)
+	local isAttacking = (not isDodging) and ((activeLunge ~= nil) or (activeJumpSlash ~= nil) or (now < localAttackEndTime))
+	local canCancelDodge: boolean
 	local canCancelRecoil: boolean
 	local canCancelAttack: boolean
+	local inHitCancel: boolean
+	local inSlashCancel: boolean
+	local waitingHitCancelDelay: boolean
 
 	if not isMeleeCameraMode() then
-		return false, false, false
+		return false, false, false, false
 	end
 	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
-		return false, false, false
+		return false, false, false, false
 	end
 	if not character or not humanoid or humanoid.Health <= 0 then
-		return false, false, false
+		return false, false, false, false
 	end
-	if not isSlashSkillReady(now) then
-		return false, false, false
+	if not isReady then
+		return false, false, false, false
 	end
-	if isLocalKicking or now < localDodgeEndTime or now < localGuardStunnedUntil then
-		return false, false, false
+	if isLocalKicking or now < localGuardStunnedUntil then
+		return false, false, false, false
 	end
-	if activeLunge and (activeLunge.isDodge or activeLunge.isSkillLunge) then
-		return false, false, false
+	if activeLunge and activeLunge.isSkillLunge then
+		return false, false, false, false
+	end
+	if activeTackle ~= nil or isLocalBodySlamming or isLocalGrabbed then
+		return false, false, false, false
 	end
 
+	canCancelDodge = isDodging and not isStunned
 	canCancelRecoil = isStunned
 		and isLocalRecoilStunned
-		and localSkillCancelUntil > 0
+		and (
+			(localSkillCancelUntil > 0 and now >= localSkillCancelStartAt and now <= localSkillCancelUntil)
+			or (localSlashDodgeCancelUntil > 0 and now <= localSlashDodgeCancelUntil)
+		)
+	inHitCancel = localSkillCancelUntil > 0
 		and now >= localSkillCancelStartAt
 		and now <= localSkillCancelUntil
-	canCancelAttack = isAttacking
+	waitingHitCancelDelay = respectSlashHitDelay
 		and localSkillCancelUntil > 0
-		and now >= localSkillCancelStartAt
-		and now <= localSkillCancelUntil
+		and now < localSkillCancelStartAt
+	inSlashCancel = (not isLocalKicking)
+		and localComboStep > 0
+		and localSlashDodgeCancelUntil > 0
+		and now >= localSlashDodgeCancelStartAt
+		and now <= localSlashDodgeCancelUntil
+		and not waitingHitCancelDelay
+	canCancelAttack = isAttacking and (inHitCancel or inSlashCancel)
 
 	if isStunned and not canCancelRecoil then
-		return false, false, false
+		return false, false, false, false
 	end
 	if isAttacking and not canCancelAttack then
-		return false, false, false
+		return false, false, false, false
 	end
-	if not canCancelRecoil and not canCancelAttack and now < localFinishCooldownUntil then
-		return false, false, false
+	if not canCancelAttack and not canCancelRecoil and not canCancelDodge and now < localFinishCooldownUntil then
+		return false, false, false, false
 	end
 
-	return true, canCancelAttack, canCancelRecoil
+	return true, canCancelAttack, canCancelRecoil, canCancelDodge
+end
+
+-- スキル発動時の剣撃／弾かれ硬直／ダッシュ（ドッジ）キャンセル共通クリーンアップ
+local function clearStateForLocalSkillCancel(
+	character: Model,
+	canCancelAttack: boolean,
+	canCancelRecoil: boolean,
+	canCancelDodge: boolean
+)
+	local oldDodgeFx: Instance?
+	local hrp: Instance?
+	if canCancelDodge then
+		stopActiveLunge(true)
+		localDodgeEndTime = 0
+		localPlayer:SetAttribute("IsDashing", false)
+		oldDodgeFx = character:FindFirstChild("CombatDodgeFlash")
+		if oldDodgeFx then
+			oldDodgeFx:Destroy()
+		end
+		if localBundle then
+			for _, oldTrack in localBundle.dodgeTracks do
+				if oldTrack.IsPlaying then
+					oldTrack:Stop(3 / FRAME_RATE)
+				end
+			end
+		end
+	end
+	if canCancelAttack or canCancelRecoil then
+		stopActiveLunge(true)
+		cancelLocalJumpSlash(true)
+		clearLocalSwordTrail(character)
+		localStunnedUntil = 0
+		isLocalRecoilStunned = false
+		localAttackEndTime = 0
+		localCanChainAt = 0
+		localSlashDodgeCancelStartAt = 0
+		localSlashDodgeCancelUntil = 0
+		localSkillCancelStartAt = 0
+		localSkillCancelUntil = 0
+		localBreakShotCancelStartAt = 0
+		localBreakShotCancelUntil = 0
+		localPushbackToken += 1
+		hrp = character:FindFirstChild("HumanoidRootPart")
+		if hrp and hrp:IsA("BasePart") then
+			local lv = hrp:FindFirstChild("LocalPushbackVelocity")
+			if lv then
+				lv:Destroy()
+			end
+			local att = hrp:FindFirstChild("LocalPushbackAttachment")
+			if att then
+				att:Destroy()
+			end
+		end
+		if localBundle then
+			for _, oldTrack in localBundle.hitReactTracks do
+				if oldTrack.IsPlaying then
+					oldTrack:Stop(2 / FRAME_RATE)
+				end
+			end
+		end
+	end
+end
+
+local function canExecuteLocalSlashSkill(now: number): (boolean, boolean, boolean, boolean)
+	return evaluateLocalSkillActivation(now, isSlashSkillReady(now), true)
 end
 
 local function executeLocalSlashSkill(now: number)
-	local ok, canCancelAttack, canCancelRecoil = canExecuteLocalSlashSkill(now)
+	local ok, canCancelAttack, canCancelRecoil, canCancelDodge = canExecuteLocalSlashSkill(now)
 	local character = localPlayer.Character
 	local rootPart: Instance?
 	local skillCfg = CombatConfig.SLASH_SKILL
@@ -3761,28 +4497,8 @@ local function executeLocalSlashSkill(now: number)
 		setLocalGuardState(false, true)
 	end
 
-	-- 剣撃ヒット／通常ガード弾かれ硬直からのキャンセル時は進行中の攻撃・硬直・押し戻しを即クリア
-	if canCancelAttack or canCancelRecoil then
-		stopActiveLunge(true)
-		cancelLocalJumpSlash(true)
-		clearLocalSwordTrail(character)
-		localStunnedUntil = 0
-		isLocalRecoilStunned = false
-		localSlashDodgeCancelStartAt = 0
-		localSlashDodgeCancelUntil = 0
-		localPushbackToken += 1
-		local hrp = character:FindFirstChild("HumanoidRootPart")
-		if hrp and hrp:IsA("BasePart") then
-			local lv = hrp:FindFirstChild("LocalPushbackVelocity")
-			if lv then
-				lv:Destroy()
-			end
-			local att = hrp:FindFirstChild("LocalPushbackAttachment")
-			if att then
-				att:Destroy()
-			end
-		end
-	end
+	-- 剣撃／通常ガード弾かれ硬直／ダッシュ（ドッジ）からのキャンセル時は進行中の動作・無敵・押し戻しを即クリア
+	clearStateForLocalSkillCancel(character, canCancelAttack, canCancelRecoil, canCancelDodge)
 
 	rootPart = character:FindFirstChild("HumanoidRootPart")
 	if rootPart and rootPart:IsA("BasePart") then
@@ -3815,6 +4531,9 @@ local function executeLocalSlashSkill(now: number)
 	localAttackEndTime = now + moveLockDuration
 	localCanChainAt = now + moveLockDuration
 	localFinishCooldownUntil = now + moveLockDuration + skillCfg.FINISH_COOLDOWN / FRAME_RATE
+	local slashSkillHitCfg = CombatConfig.getHitboxConfig(skillCfg.HIT_KEY)
+	localBreakShotCancelStartAt = now + slashSkillHitCfg.ACTIVE_START / FRAME_RATE
+	localBreakShotCancelUntil = localFinishCooldownUntil
 	localSlashSkillCooldownUntil = now + skillCfg.COOLDOWN / FRAME_RATE
 	queuedNextAttack = nil
 	queuedBreakShotTarget = nil
@@ -3872,6 +4591,302 @@ local function executeLocalSlashSkill(now: number)
 	combatActionEvent:FireServer("SlashSkill")
 end
 
+local function isTackleSkillReady(now: number): boolean
+	local endServerTimeAttr = localPlayer:GetAttribute("TackleSkillCooldownEndServerTime")
+	if typeof(endServerTimeAttr) == "number" and endServerTimeAttr > 0 then
+		if workspace:GetServerTimeNow() < endServerTimeAttr - 0.03 then
+			return false
+		end
+	end
+	return now >= localTackleCooldownUntil
+end
+
+local function canExecuteLocalTackle(now: number): (boolean, boolean, boolean, boolean)
+	local character = localPlayer.Character
+	local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+	if not rootPart or not rootPart:IsA("BasePart") then
+		return false, false, false, false
+	end
+	return evaluateLocalSkillActivation(now, isTackleSkillReady(now), false)
+end
+
+local function executeLocalTackle(now: number)
+	local ok, canCancelAttack, canCancelRecoil, canCancelDodge = canExecuteLocalTackle(now)
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+	local tackleCfg = CombatConfig.TACKLE_SKILL
+	local runDuration = CombatConfig.getTackleRunDuration()
+	local postWalkDuration = CombatConfig.getTacklePostWalkDuration()
+	local camera = workspace.CurrentCamera
+	local dirXZ = Vector3.new(0, 0, -1)
+	local att: Attachment
+	local lv: LinearVelocity
+	local alignOri: AlignOrientation
+	local prevAutoRotate: boolean
+	local prevJumpEnabled: boolean
+
+	if not ok or not character or not humanoid or not rootPart or not rootPart:IsA("BasePart") then
+		return
+	end
+	if not localBundle or localBundle.character ~= character then
+		loadLocalCharacterTracks(character)
+	end
+
+	if isLocalSprinting then
+		stopLocalSprint(false, true)
+	end
+	if isLocalGuarding then
+		setLocalGuardState(false, true)
+	end
+	clearStateForLocalSkillCancel(character, canCancelAttack, canCancelRecoil, canCancelDodge)
+	stopLocalFlinchAnimation(2 / FRAME_RATE)
+
+	if camera then
+		local flat = Vector3.new(camera.CFrame.LookVector.X, 0, camera.CFrame.LookVector.Z)
+		if flat.Magnitude > 1e-4 then
+			dirXZ = flat.Unit
+		end
+	else
+		local flat = Vector3.new(rootPart.CFrame.LookVector.X, 0, rootPart.CFrame.LookVector.Z)
+		if flat.Magnitude > 1e-4 then
+			dirXZ = flat.Unit
+		end
+	end
+
+	prevJumpEnabled = humanoid:GetStateEnabled(Enum.HumanoidStateType.Jumping)
+	prevAutoRotate = humanoid.AutoRotate
+	humanoid.AutoRotate = false
+	humanoid.WalkSpeed = 0
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+
+	att = Instance.new("Attachment")
+	att.Name = "LocalTackleAttachment"
+	att.Parent = rootPart
+
+	lv = Instance.new("LinearVelocity")
+	lv.Name = "LocalTackleVelocity"
+	lv.Attachment0 = att
+	lv.RelativeTo = Enum.ActuatorRelativeTo.World
+	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+	lv.PrimaryTangentAxis = Vector3.new(1, 0, 0)
+	lv.SecondaryTangentAxis = Vector3.new(0, 0, 1)
+	lv.MaxForce = math.huge
+	lv.PlaneVelocity = Vector2.new(dirXZ.X * tackleCfg.RUN_SPEED, dirXZ.Z * tackleCfg.RUN_SPEED)
+	lv.Parent = rootPart
+
+	alignOri = Instance.new("AlignOrientation")
+	alignOri.Name = "LocalTackleOrientation"
+	alignOri.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	alignOri.Attachment0 = att
+	alignOri.MaxTorque = 100000
+	alignOri.Responsiveness = tackleCfg.TURN_RESPONSIVENESS
+	alignOri.CFrame = CFrame.lookAt(Vector3.zero, dirXZ)
+	alignOri.Parent = rootPart
+
+	activeTackle = {
+		character = character,
+		humanoid = humanoid,
+		rootPart = rootPart,
+		phase = "Running",
+		startTime = now,
+		runEndTime = now + runDuration,
+		postWalkEndTime = now + runDuration + postWalkDuration,
+		dirXZ = dirXZ,
+		attachment = att,
+		linearVelocity = lv,
+		alignOrientation = alignOri,
+		prevAutoRotate = prevAutoRotate,
+		prevJumpEnabled = prevJumpEnabled,
+	}
+
+	localComboStep = 0
+	localComboResetAt = 0
+	queuedNextAttack = nil
+	queuedBreakShotTarget = nil
+	queuedSlashSkill = false
+	localTackleCooldownUntil = now + tackleCfg.COOLDOWN / FRAME_RATE
+	localFinishCooldownUntil = now + runDuration + postWalkDuration + tackleCfg.FINISH_COOLDOWN / FRAME_RATE
+
+	if localBundle then
+		if localBundle.activeAttackTrack and localBundle.activeAttackTrack.IsPlaying then
+			localBundle.activeAttackTrack:Stop(tackleCfg.FADE_TIME / FRAME_RATE)
+		end
+		if localBundle.tackleTrack then
+			localBundle.tackleTrack:Play(tackleCfg.FADE_TIME / FRAME_RATE, 1, tackleCfg.PLAYBACK_SPEED)
+			localBundle.tackleTrack:AdjustSpeed(tackleCfg.PLAYBACK_SPEED)
+			localBundle.activeAttackTrack = localBundle.tackleTrack
+		end
+	end
+
+	playCombatSound("SwordSwing", character, -0.18)
+	combatActionEvent:FireServer("TackleStart")
+end
+
+-- タックル走行中に左クリックで即座に派生するドロップキック
+local function executeLocalDropKick(now: number)
+	local state = activeTackle
+	local dropCfg = CombatConfig.DROP_KICK
+	local moveLockDuration = CombatConfig.getDropKickMoveLockDuration()
+	local lungeDuration = CombatConfig.getDropKickLungeDuration()
+	local camera = workspace.CurrentCamera
+	local character: Model
+	local rootPart: Instance?
+	local faceDir: Vector3
+
+	if not state or state.phase ~= "Running" then
+		return
+	end
+	character = state.character
+	faceDir = state.dirXZ
+	if camera then
+		local flat = Vector3.new(camera.CFrame.LookVector.X, 0, camera.CFrame.LookVector.Z)
+		if flat.Magnitude > 1e-4 then
+			faceDir = flat.Unit
+		end
+	end
+
+	stopLocalTackle(false)
+	rootPart = character:FindFirstChild("HumanoidRootPart")
+	if rootPart and rootPart:IsA("BasePart") then
+		rootPart.CFrame = CFrame.lookAt(rootPart.Position, rootPart.Position + faceDir)
+	end
+	if not localBundle or localBundle.character ~= character then
+		loadLocalCharacterTracks(character)
+	end
+
+	isLocalKicking = true
+	localBreakShotCancelStartAt = 0
+	localBreakShotCancelUntil = 0
+	localComboStep = 0
+	localComboResetAt = 0
+	localAttackStartTime = now
+	localAttackEndTime = now + moveLockDuration
+	localCanChainAt = now + moveLockDuration
+	localFinishCooldownUntil = now + moveLockDuration + dropCfg.COOLDOWN / FRAME_RATE
+
+	if localBundle then
+		if localBundle.activeAttackTrack and localBundle.activeAttackTrack.IsPlaying then
+			localBundle.activeAttackTrack:Stop(dropCfg.FADE_TIME / FRAME_RATE)
+		end
+		if localBundle.dropKickTrack then
+			localBundle.dropKickTrack:Play(dropCfg.FADE_TIME / FRAME_RATE, 1, 1)
+			localBundle.dropKickTrack:AdjustSpeed(1)
+			localBundle.activeAttackTrack = localBundle.dropKickTrack
+		end
+	end
+
+	startLocalLunge(character, {
+		startDelay = dropCfg.LUNGE_START_DELAY / FRAME_RATE,
+		lungeDuration = lungeDuration,
+		lockDuration = moveLockDuration,
+		totalDistance = dropCfg.LUNGE_DISTANCE,
+		easingStyle = dropCfg.LUNGE_EASING_STYLE,
+		easingDirection = dropCfg.LUNGE_EASING_DIRECTION,
+		overrideDirectionXZ = faceDir,
+		skipTargetStopper = false,
+	}, now)
+
+	playCombatSound("SwordSwing", character, 0.14)
+	combatActionEvent:FireServer("DropKick")
+end
+
+local function isBodySlamSkillReady(now: number): boolean
+	local endServerTimeAttr = localPlayer:GetAttribute("BodySlamSkillCooldownEndServerTime")
+	if typeof(endServerTimeAttr) == "number" and endServerTimeAttr > 0 then
+		if workspace:GetServerTimeNow() < endServerTimeAttr - 0.03 then
+			return false
+		end
+	end
+	return now >= localBodySlamCooldownUntil
+end
+
+local function canExecuteLocalBodySlam(now: number): (boolean, boolean, boolean, boolean)
+	local character = localPlayer.Character
+	local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+	if not rootPart or not rootPart:IsA("BasePart") then
+		return false, false, false, false
+	end
+	return evaluateLocalSkillActivation(now, isBodySlamSkillReady(now), false)
+end
+
+-- 格闘投げ技スキル「ボディスラム（Gキー）」：剣＋盾を即時非表示にし掴みモーションを再生してサーバーへ要求
+local function executeLocalBodySlam(now: number)
+	local ok, canCancelAttack, canCancelRecoil, canCancelDodge = canExecuteLocalBodySlam(now)
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+	local slamCfg = CombatConfig.BODY_SLAM_SKILL
+	local grabDuration = CombatConfig.getBodySlamGrabDuration()
+	local camera = workspace.CurrentCamera
+	local faceDir = Vector3.new(0, 0, -1)
+
+	if not ok or not character or not humanoid or not rootPart or not rootPart:IsA("BasePart") then
+		return
+	end
+	if not localBundle or localBundle.character ~= character then
+		loadLocalCharacterTracks(character)
+	end
+
+	if isLocalSprinting then
+		stopLocalSprint(false, true)
+	end
+	if isLocalGuarding then
+		setLocalGuardState(false, true)
+	end
+	clearStateForLocalSkillCancel(character, canCancelAttack, canCancelRecoil, canCancelDodge)
+	stopLocalFlinchAnimation(2 / FRAME_RATE)
+
+	if camera then
+		local camFlat = Vector3.new(camera.CFrame.LookVector.X, 0, camera.CFrame.LookVector.Z)
+		if camFlat.Magnitude > 1e-4 then
+			faceDir = camFlat.Unit
+		end
+	else
+		local rFlat = Vector3.new(rootPart.CFrame.LookVector.X, 0, rootPart.CFrame.LookVector.Z)
+		if rFlat.Magnitude > 1e-4 then
+			faceDir = rFlat.Unit
+		end
+	end
+	rootPart.CFrame = CFrame.lookAt(rootPart.Position, rootPart.Position + faceDir)
+
+	bodySlamPrevAutoRotate = humanoid.AutoRotate
+	bodySlamPrevJumpEnabled = humanoid:GetStateEnabled(Enum.HumanoidStateType.Jumping)
+	humanoid.AutoRotate = false
+	humanoid.WalkSpeed = 0
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+
+	localBodySlamToken += 1
+	isLocalBodySlamming = true
+	localBodySlamEndTime = now + grabDuration
+	localComboStep = 0
+	localComboResetAt = 0
+	queuedNextAttack = nil
+	queuedBreakShotTarget = nil
+	queuedSlashSkill = false
+	localAttackStartTime = now
+	localAttackEndTime = now + grabDuration
+	localCanChainAt = now + grabDuration
+	localFinishCooldownUntil = now + grabDuration + slamCfg.FINISH_COOLDOWN / FRAME_RATE
+	localBodySlamCooldownUntil = now + slamCfg.COOLDOWN / FRAME_RATE
+
+	syncLocalWeaponVisibility()
+
+	if localBundle then
+		if localBundle.activeAttackTrack and localBundle.activeAttackTrack.IsPlaying then
+			localBundle.activeAttackTrack:Stop(slamCfg.FADE_TIME / FRAME_RATE)
+		end
+		if localBundle.bodySlamGrabTrack then
+			localBundle.bodySlamGrabTrack:Play(slamCfg.FADE_TIME / FRAME_RATE, 1, 1)
+			localBundle.bodySlamGrabTrack:AdjustSpeed(1)
+			localBundle.activeAttackTrack = localBundle.bodySlamGrabTrack
+		end
+	end
+
+	playCombatSound("SwordSwing", character, -0.22)
+	combatActionEvent:FireServer("BodySlamStart")
+end
+
 UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
 	if gameProcessed then
 		return
@@ -3887,13 +4902,14 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 			return
 		end
 		isRightMouseDown = true
+		queuedLandingDodge = false
 		if isLocalSprinting then
 			stopLocalSprint(true)
 		end
 		if queuedNextAttack == "Slash" then
 			queuedNextAttack = nil
 		end
-		if canUseCombatInput() and not activeLunge and os.clock() >= localAttackEndTime and os.clock() >= localDodgeEndTime then
+		if canUseCombatInput() and not activeLunge and not activeTackle and not isLocalBodySlamming and not isLocalGrabbed and os.clock() >= localAttackEndTime and os.clock() >= localDodgeEndTime then
 			setLocalGuardState(true)
 		else
 			combatActionEvent:FireServer("GuardStart")
@@ -3905,24 +4921,61 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 		if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
 			return
 		end
-		if canUseCombatInput() or canCancelSlashIntoDodge(os.clock()) then
+		if activeTackle ~= nil or isLocalBodySlamming or isLocalGrabbed then
+			return
+		end
+		local now = os.clock()
+		if canUseCombatInput() or canCancelSlashIntoDodge(now) then
+			local character = localPlayer.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+			if character and humanoid and rootPart and rootPart:IsA("BasePart") and isCharacterAirborne(humanoid) then
+				-- ジャンプ上昇中はダッシュを受け付けない。降下中は着地後にダッシュするよう予約する
+				if activeJumpSlash or queuedJumpSlash or isLocalSprinting then
+					return
+				end
+				if rootPart.AssemblyLinearVelocity.Y > 0 then
+					return
+				end
+				queuedLandingDodge = true
+				queuedLandingSlash3 = false
+				return
+			end
 			executeLocalDodge()
 		end
 		return
 	end
 
-	if input.KeyCode == Enum.KeyCode.E then
+	if input.KeyCode == Enum.KeyCode.E or input.KeyCode == Enum.KeyCode.R then
 		if UserInputService:GetFocusedTextBox() then
 			return
 		end
 		if isMeleeCameraMode() then
-			executeLocalSlashSkill(os.clock())
+			local slotAttr = if input.KeyCode == Enum.KeyCode.E then "EquippedSkillE" else "EquippedSkillR"
+			local equippedSkill = localPlayer:GetAttribute(slotAttr)
+			if equippedSkill == "SlashSkill" then
+				executeLocalSlashSkill(os.clock())
+			elseif equippedSkill == "Tackle" then
+				executeLocalTackle(os.clock())
+			elseif equippedSkill == "BodySlam" then
+				executeLocalBodySlam(os.clock())
+			end
 		end
 		return
 	end
 
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
 		local now = os.clock()
+		if isLocalBodySlamming or isLocalGrabbed then
+			return
+		end
+		-- タックル走行中に左クリックするとドロップキックへ派生（後隙歩き中は入力無効）
+		if activeTackle then
+			if activeTackle.phase == "Running" and isMeleeCameraMode() then
+				executeLocalDropKick(now)
+			end
+			return
+		end
 		if isGunShieldCameraMode() then
 			if localPlayer:GetAttribute("IsLoggedIn") == true and not GuiService.MenuIsOpen then
 				isLeftMouseDown = true
@@ -3956,6 +5009,16 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 		if activeJumpSlash then
 			return
 		end
+		-- 飛び回し蹴り等の怯み誘発技の後硬直中にブレイクショット条件を満たしている場合は、空中分岐より優先して即キャンセル発動する
+		if
+			localBreakShotCancelStartAt > 0
+			and now >= localBreakShotCancelStartAt
+			and now <= localBreakShotCancelUntil
+			and findBreakShotTarget() ~= nil
+		then
+			handleLocalAttackInput()
+			return
+		end
 		-- ジャンプ中（空中）の左クリック分岐：
 		-- ・上昇中：通常ジャンプ軌道のまま頂点から「ジャンプ斬り」を発動予約
 		-- ・下降中：着地直後に 3 連斬りの 3 発目（回転水平斬り）を発動予約
@@ -3973,9 +5036,11 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 			if vy > 0 then
 				queuedJumpSlash = true
 				queuedLandingSlash3 = false
+				queuedLandingDodge = false
 			else
 				if not queuedJumpSlash then
 					queuedLandingSlash3 = true
+					queuedLandingDodge = false
 				end
 			end
 			return
@@ -3984,6 +5049,85 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 			stopLocalSprint(true)
 		end
 		handleLocalAttackInput()
+	end
+end)
+
+UserInputService.JumpRequest:Connect(function()
+	local boostCfg = CombatConfig.JUMP_BOOST_SETTINGS
+	local now = os.clock()
+	local character: Model?
+	local humanoid: Humanoid?
+	local rootPart: Instance?
+	local heightMult: number
+
+	if not boostCfg.ENABLED then
+		return
+	end
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
+		return
+	end
+	if activeTackle ~= nil or isLocalBodySlamming or isLocalGrabbed or activeJumpSlash ~= nil then
+		return
+	end
+	if now < localStunnedUntil or now < localGuardStunnedUntil then
+		return
+	end
+
+	character = localPlayer.Character
+	humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	rootPart = character and character:FindFirstChild("HumanoidRootPart")
+	if not character or not humanoid or humanoid.Health <= 0 or not rootPart or not rootPart:IsA("BasePart") or rootPart.Anchored then
+		return
+	end
+	if isCharacterAirborne(humanoid) then
+		return
+	end
+
+	heightMult = math.max(0.5, boostCfg.HEIGHT_MULTIPLIER)
+
+	-- 1. ダッシュ（ドッジ）中のジャンプ：ドッジ滑走をキャンセルしてダッシュ方向へロングジャンプ（残り無敵 30F は維持）
+	if activeLunge and activeLunge.isDodge then
+		local dodgeDir = activeLunge.directionXZ
+		stopActiveLunge(false)
+		localDodgeEndTime = 0
+		queuedLandingDodge = false
+
+		if localBundle and localBundle.character == character then
+			local fadeSec = CombatConfig.DODGE_SETTINGS.ANIMATION_FADE_TIME / FRAME_RATE
+			for _, oldTrack in localBundle.dodgeTracks do
+				if oldTrack.IsPlaying then
+					oldTrack:Stop(fadeSec)
+				end
+			end
+		end
+
+		if humanoid.JumpPower <= 0 then
+			humanoid.JumpPower = localBaseJumpPower * math.sqrt(heightMult)
+		elseif math.abs(heightMult - 1.0) > 1e-4 then
+			humanoid.JumpPower = localBaseJumpPower * math.sqrt(heightMult)
+		end
+		if humanoid.JumpHeight <= 0 then
+			humanoid.JumpHeight = localBaseJumpHeight * heightMult
+		elseif math.abs(heightMult - 1.0) > 1e-4 then
+			humanoid.JumpHeight = localBaseJumpHeight * heightMult
+		end
+
+		humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+		combatActionEvent:FireServer("DodgeJump")
+		humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+		startLocalJumpBoost(character, humanoid, rootPart, dodgeDir, boostCfg.DODGE_HORIZONTAL_SPEED, now)
+		return
+	end
+
+	-- 2. スプリント中のジャンプ：進行方向へ水平ブーストを付与し、空中で Shift を離しても慣性を維持して遠くへ跳ぶ
+	if isLocalSprinting and activeLunge == nil and canUseCombatInput() then
+		local moveDir = humanoid.MoveDirection
+		local launchDir = Vector3.new(moveDir.X, 0, moveDir.Z)
+		if launchDir.Magnitude <= 0.05 then
+			local look = rootPart.CFrame.LookVector
+			launchDir = Vector3.new(look.X, 0, look.Z)
+		end
+		startLocalJumpBoost(character, humanoid, rootPart, launchDir, boostCfg.SPRINT_HORIZONTAL_SPEED, now)
 	end
 end)
 
@@ -4018,6 +5162,10 @@ localPlayer:GetAttributeChangedSignal("CameraMode"):Connect(function()
 		isRightMouseDown = false
 		queuedNextAttack = nil
 		queuedBreakShotTarget = nil
+		if activeTackle then
+			stopLocalTackle(true)
+			localFinishCooldownUntil = 0
+		end
 		if isLocalGuarding then
 			setLocalGuardState(false)
 		elseif wasDown then
@@ -4043,6 +5191,7 @@ GuiService.MenuOpened:Connect(function()
 	queuedSlashSkill = false
 	queuedNextAttack = nil
 	queuedBreakShotTarget = nil
+	stopLocalTackle(true)
 	cancelLocalJumpSlash(true)
 	stopLocalSprint(false)
 	setLocalGuardState(false)
@@ -4052,7 +5201,7 @@ GuiService.MenuOpened:Connect(function()
 	syncLocalSniperAimState()
 end)
 
-combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown, arg2: unknown, arg3: unknown, arg4: unknown, arg5: unknown)
+combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown, arg2: unknown, arg3: unknown, arg4: unknown, arg5: unknown, arg6: unknown, arg7: unknown)
 	if action == "Slash" then
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
 			return
@@ -4062,12 +5211,13 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			return
 		end
 		local step = if typeof(arg2) == "number" then arg2 else 1
+		local stepCfg = CombatConfig.getAttackConfig(step)
 		activeTrails[character] = {
 			character = character,
 			step = step,
 			startTime = os.clock(),
 		}
-		playCombatSound("SwordSwing", character, (step - 1) * 0.05)
+		scheduleSwordSwingSound(character, stepCfg.HIT_KEY, (step - 1) * 0.05)
 	elseif action == "BreakShot" then
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
 			return
@@ -4085,7 +5235,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			startRatio = breakCfg.TRAIL_START_RATIO,
 			endRatio = breakCfg.TRAIL_END_RATIO,
 		}
-		playCombatSound("SwordSwing", character, -0.08)
+		scheduleSwordSwingSound(character, breakCfg.HIT_KEY, -0.08)
 	elseif action == "DashAttack" then
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
 			return
@@ -4104,7 +5254,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			startRatio = dashCfg.TRAIL_START_RATIO,
 			endRatio = dashCfg.TRAIL_END_RATIO,
 		}
-		playCombatSound("SwordSwing", character, 0.04)
+		scheduleSwordSwingSound(character, dashCfg.HIT_KEY, 0.04)
 	elseif action == "AutoBackFollowup" then
 		local targetModel = if typeof(arg1) == "Instance" and arg1:IsA("Model") then arg1 else nil
 		local lungeDist = if typeof(arg2) == "number" then arg2 else nil
@@ -4126,7 +5276,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			startRatio = followupCfg.TRAIL_START_RATIO,
 			endRatio = followupCfg.TRAIL_END_RATIO,
 		}
-		playCombatSound("SwordSwing", character, 0.10)
+		scheduleSwordSwingSound(character, followupCfg.HIT_KEY, 0.10, followupCfg.PLAYBACK_SPEED)
 	elseif action == "SlashSkill" then
 		-- 他プレイヤーのスラッシュスキル演出（20F 突進開始タイミングで風切り音＋剣閃トレイル）
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
@@ -4150,6 +5300,184 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 				playCombatSound("SwordSwing", character, -0.06)
 			end
 		end)
+	elseif action == "TackleStart" then
+		if typeof(arg1) == "Instance" and arg1:IsA("Player") and arg1.Character then
+			playCombatSound("SwordSwing", arg1.Character, -0.18)
+		end
+	elseif action == "DropKick" then
+		if typeof(arg1) == "Instance" and arg1:IsA("Player") and arg1.Character then
+			playCombatSound("SwordSwing", arg1.Character, 0.14)
+		end
+	elseif action == "NpcTackle" then
+		if typeof(arg1) == "Instance" and arg1:IsA("Model") then
+			playCombatSound("SwordSwing", arg1, -0.18)
+		end
+	elseif action == "NpcDropKick" then
+		if typeof(arg1) == "Instance" and arg1:IsA("Model") then
+			playCombatSound("SwordSwing", arg1, 0.14)
+		end
+	elseif action == "BodySlamGrabStart" then
+		if typeof(arg1) == "Instance" and arg1:IsA("Player") and arg1.Character then
+			playCombatSound("SwordSwing", arg1.Character, -0.22)
+		end
+	elseif action == "BodySlamThrowStart" then
+		local throwDuration = if typeof(arg2) == "number" then arg2 else CombatConfig.getBodySlamThrowDuration()
+		local arcPayload = if typeof(arg3) == "table" then arg3 :: { [string]: any } else nil
+		local now = os.clock()
+		local slamCfg = CombatConfig.BODY_SLAM_SKILL
+		local character = localPlayer.Character
+		local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+		if character and isLocalBodySlamming then
+			localBodySlamEndTime = now + throwDuration
+			localAttackEndTime = now + throwDuration
+			localCanChainAt = now + throwDuration
+			localFinishCooldownUntil = now + throwDuration + slamCfg.FINISH_COOLDOWN / FRAME_RATE
+			if
+				arcPayload
+				and rootPart
+				and rootPart:IsA("BasePart")
+				and typeof(arcPayload.startPos) == "Vector3"
+				and typeof(arcPayload.endPos) == "Vector3"
+				and typeof(arcPayload.fwdUnit) == "Vector3"
+			then
+				finishLocalBodySlamArc(false)
+				activeBodySlamArc = {
+					character = character,
+					rootPart = rootPart,
+					startTime = now,
+					startPos = arcPayload.startPos,
+					endPos = arcPayload.endPos,
+					fwdUnit = arcPayload.fwdUnit,
+					jumpStartDelay = if typeof(arcPayload.jumpStartDelay) == "number"
+						then arcPayload.jumpStartDelay
+						else CombatConfig.getBodySlamJumpStartDelay(),
+					jumpEndDelay = if typeof(arcPayload.jumpEndDelay) == "number"
+						then arcPayload.jumpEndDelay
+						else CombatConfig.getBodySlamImpactDelay(),
+					peakHeight = if typeof(arcPayload.peakHeight) == "number"
+						then arcPayload.peakHeight
+						else slamCfg.JUMP_PEAK_HEIGHT,
+					anchoredActive = false,
+					prevAnchored = rootPart.Anchored,
+				}
+			end
+			if localBundle and localBundle.character == character then
+				if localBundle.bodySlamGrabTrack and localBundle.bodySlamGrabTrack.IsPlaying then
+					localBundle.bodySlamGrabTrack:Stop(2 / FRAME_RATE)
+				end
+				if localBundle.bodySlamThrowTrack then
+					localBundle.bodySlamThrowTrack:Play(2 / FRAME_RATE, 1, 1)
+					localBundle.bodySlamThrowTrack:AdjustSpeed(1)
+					localBundle.activeAttackTrack = localBundle.bodySlamThrowTrack
+				end
+			end
+			playCombatSound("SwordSwing", character, -0.32)
+		end
+	elseif action == "BodySlamThrowOther" then
+		if typeof(arg1) == "Instance" and arg1:IsA("Player") and arg1.Character then
+			playCombatSound("SwordSwing", arg1.Character, -0.32)
+		end
+	elseif action == "BodySlamGrabbed" then
+		local targetCF = if typeof(arg1) == "CFrame" then arg1 else nil
+		local totalDuration = if typeof(arg2) == "number" then arg2 else (CombatConfig.BODY_SLAM_SKILL.VICTIM_TOTAL_DURATION / FRAME_RATE)
+		local arcPayload = if typeof(arg3) == "table" then arg3 :: { [string]: any } else nil
+		local now = os.clock()
+		local character = localPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+		stopActiveLunge(false)
+		stopActiveJumpBoost(false)
+		stopLocalTackle(false)
+		stopLocalBodySlam(false)
+		cancelLocalJumpSlash(true)
+		stopLocalSprint(false, true)
+		queuedLandingDodge = false
+		if isLocalGuarding then
+			setLocalGuardState(false, true)
+		end
+		isLocalGrabbed = true
+		localGrabbedEndTime = now + totalDuration
+		localStunnedUntil = math.max(localStunnedUntil, now + totalDuration)
+		if humanoid then
+			grabbedPrevAutoRotate = humanoid.AutoRotate
+			grabbedPrevJumpEnabled = humanoid:GetStateEnabled(Enum.HumanoidStateType.Jumping)
+			humanoid.AutoRotate = false
+			humanoid.WalkSpeed = 0
+			humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+		end
+		if targetCF and rootPart and rootPart:IsA("BasePart") then
+			rootPart.AssemblyLinearVelocity = Vector3.zero
+			rootPart.CFrame = targetCF
+		end
+		if
+			arcPayload
+			and character
+			and rootPart
+			and rootPart:IsA("BasePart")
+			and typeof(arcPayload.startPos) == "Vector3"
+			and typeof(arcPayload.endPos) == "Vector3"
+			and typeof(arcPayload.fwdUnit) == "Vector3"
+		then
+			finishLocalGrabbedArc(false)
+			activeGrabbedArc = {
+				character = character,
+				rootPart = rootPart,
+				startTime = now,
+				startPos = arcPayload.startPos,
+				endPos = arcPayload.endPos,
+				fwdUnit = arcPayload.fwdUnit,
+				jumpStartDelay = if typeof(arcPayload.jumpStartDelay) == "number"
+					then arcPayload.jumpStartDelay
+					else CombatConfig.getBodySlamJumpStartDelay(),
+				jumpEndDelay = if typeof(arcPayload.jumpEndDelay) == "number"
+					then arcPayload.jumpEndDelay
+					else CombatConfig.getBodySlamImpactDelay(),
+				peakHeight = if typeof(arcPayload.peakHeight) == "number"
+					then arcPayload.peakHeight
+					else CombatConfig.BODY_SLAM_SKILL.JUMP_PEAK_HEIGHT,
+				anchoredActive = false,
+				prevAnchored = rootPart.Anchored,
+			}
+		end
+		if character then
+			if not localBundle or localBundle.character ~= character then
+				loadLocalCharacterTracks(character)
+			end
+			if localBundle and localBundle.bodySlamVictimTrack then
+				localBundle.bodySlamVictimTrack:Play(CombatConfig.BODY_SLAM_SKILL.FADE_TIME / FRAME_RATE, 1, 1)
+				localBundle.bodySlamVictimTrack:AdjustSpeed(1)
+			end
+		end
+	elseif action == "BodySlamReleased" then
+		finishLocalGrabbedArc(false)
+		if isLocalGrabbed then
+			isLocalGrabbed = false
+			localGrabbedEndTime = 0
+			local character = localPlayer.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			if localBundle and localBundle.bodySlamVictimTrack and localBundle.bodySlamVictimTrack.IsPlaying then
+				localBundle.bodySlamVictimTrack:Stop(4 / FRAME_RATE)
+			end
+			if humanoid and humanoid.Parent then
+				humanoid.AutoRotate = grabbedPrevAutoRotate
+				humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, grabbedPrevJumpEnabled)
+				if humanoid.Health > 0 and os.clock() >= localStunnedUntil then
+					humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
+				end
+			end
+		end
+	elseif action == "BodySlamCancelled" then
+		stopLocalBodySlam(true)
+	elseif action == "BodySlamImpact" then
+		local attackerModel = if typeof(arg1) == "Instance" and arg1:IsA("Model") then arg1 else nil
+		local slamCenter = if typeof(arg2) == "Vector3" then arg2 else nil
+		local radius = if typeof(arg3) == "number" then arg3 else CombatConfig.BODY_SLAM_SKILL.SHOCKWAVE_RADIUS
+		if slamCenter then
+			spawnBodySlamShockwaveVfx(slamCenter, radius)
+		end
+		if attackerModel then
+			playCombatSound("SwordHit", attackerModel, -0.38)
+		end
 	elseif action == "SkillCancelWindow" then
 		local windowDuration = if typeof(arg1) == "number" then arg1 else 0
 		local startDelay = if typeof(arg2) == "number" then math.max(0, arg2) else 0
@@ -4203,12 +5531,13 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			return
 		end
 		local step = if typeof(arg2) == "number" then arg2 else 1
+		local stepCfg = CombatConfig.getAttackConfig(step)
 		activeTrails[arg1] = {
 			character = arg1,
 			step = step,
 			startTime = os.clock(),
 		}
-		playCombatSound("SwordSwing", arg1, (step - 1) * 0.05)
+		scheduleSwordSwingSound(arg1, stepCfg.HIT_KEY, (step - 1) * 0.05)
 	elseif action == "NpcDashAttack" then
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
 			return
@@ -4223,7 +5552,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			startRatio = dashCfg.TRAIL_START_RATIO,
 			endRatio = dashCfg.TRAIL_END_RATIO,
 		}
-		playCombatSound("SwordSwing", arg1, 0.04)
+		scheduleSwordSwingSound(arg1, dashCfg.HIT_KEY, 0.04)
 	elseif action == "NpcBreakShot" then
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
 			return
@@ -4237,7 +5566,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			startRatio = breakCfg.TRAIL_START_RATIO,
 			endRatio = breakCfg.TRAIL_END_RATIO,
 		}
-		playCombatSound("SwordSwing", arg1, -0.08)
+		scheduleSwordSwingSound(arg1, breakCfg.HIT_KEY, -0.08)
 	elseif action == "NpcSlashSkill" then
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Model") then
 			return
@@ -4421,14 +5750,22 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			serverGroundAoeHandles[arg1] = nil
 			existing:Cancel()
 		end
+	elseif action == "BodySlamBounce" then
+		local pushDir = if typeof(arg1) == "Vector3" then arg1 else Vector3.zero
+		local pushSpeed = if typeof(arg2) == "number" then arg2 else 0
+		local pushDuration = if typeof(arg3) == "number" then arg3 else 0
+		local arcHeight = if typeof(arg4) == "number" then arg4 else 0
+		applyLocalPushback(pushDir, pushSpeed, pushDuration, arcHeight, true)
 	elseif action == "HitReact" or action == "AttackRecoil" or action == "JustAttackRecoil" then
-		-- 被弾 または 盾に弾かれたとき: 攻撃・前進・ガードを即座に中断して硬直＋モーション＋押し戻し
-		-- ※ ジャストガードされた場合（"JustAttackRecoil"）は 10F 振りかぶりヒットストップ＋33F 通常弾かれ（計 43F・ダッシュキャンセル不可）
+		-- 被弾 または 盾に弾かれたとき: 攻撃・前進・ガードを即座に中断して硬直＋モーション＋押し戻し／放物線／叩きつけ
+		-- ※ ジャストガードされた場合（"JustAttackRecoil"）は 10F 振りかぶりヒットストップ＋弾かれ硬直（ダッシュキャンセル不可）
 		local reactionKey = if typeof(arg1) == "string" then arg1 else "Small"
 		local stunDuration = if typeof(arg2) == "number" then arg2 else 15 / FRAME_RATE
 		local pushDir = if typeof(arg3) == "Vector3" then arg3 else Vector3.zero
 		local pushSpeed = if typeof(arg4) == "number" then arg4 else 0
 		local pushDuration = if typeof(arg5) == "number" then arg5 else 0
+		local arcHeight = if typeof(arg6) == "number" then arg6 else 0
+		local isSlam = (arg7 == true)
 		local isJustRecoil = (action == "JustAttackRecoil")
 		local guardCfg = CombatConfig.GUARD_SETTINGS
 		local hitstopSec = if isJustRecoil then (guardCfg.JUST_GUARD_HITSTOP_FRAMES / FRAME_RATE) else 0
@@ -4444,6 +5781,8 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		localStunnedUntil = now + stunDuration
 		localParryWindowUntil = 0
 		localJustGuardForceSlashUntil = 0
+		localBreakShotCancelStartAt = 0
+		localBreakShotCancelUntil = 0
 		if action ~= "AttackRecoil" then
 			localSkillCancelStartAt = 0
 			localSkillCancelUntil = 0
@@ -4460,6 +5799,9 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			localSlashDodgeCancelUntil = 0
 		end
 		stopActiveLunge(false)
+		stopActiveJumpBoost(false)
+		stopLocalTackle(false)
+		stopLocalBodySlam(false)
 		cancelLocalJumpSlash(true)
 		stopLocalSprint(false, true)
 		isLocalKicking = false
@@ -4467,6 +5809,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		localAttackEndTime = 0
 		queuedNextAttack = nil
 		queuedBreakShotTarget = nil
+		queuedLandingDodge = false
 		if isLocalGuarding then
 			setLocalGuardState(false, true)
 		end
@@ -4530,8 +5873,8 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 
 			if reactionKey == "Stagger" then
 				applyLocalStaggerWalk(pushDir)
-			elseif pushSpeed > 0 and pushDuration > 0 then
-				applyLocalPushback(pushDir, pushSpeed, pushDuration)
+			elseif (pushSpeed > 0 and pushDuration > 0) or (arcHeight > 0 and pushDuration > 0) or isSlam then
+				applyLocalPushback(pushDir, pushSpeed, pushDuration, arcHeight, isSlam)
 			end
 		end
 
@@ -4565,6 +5908,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			localParryWindowUntil = 0
 			localJustGuardForceSlashUntil = 0
 			stopActiveLunge(false)
+			stopActiveJumpBoost(false)
 			cancelLocalJumpSlash(true)
 			stopLocalSprint(false, true)
 			isLocalKicking = false
@@ -4572,6 +5916,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			localAttackEndTime = 0
 			queuedNextAttack = nil
 			queuedBreakShotTarget = nil
+			queuedLandingDodge = false
 			if isLocalGuarding then
 				setLocalGuardState(false, true)
 			end
@@ -4692,9 +6037,12 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 					if reactionKey == "FaceCrumple" then
 						playKickHeartEffect(arg1)
 					end
+				elseif hitKind == "CounterHit" then
+					-- カウンターヒット時は重く痛烈な専用打撃音＋低ピッチ斬撃音を重ねて再生
+					playCombatSound("CounterHit", arg1)
+					playCombatSound("SwordHit", arg1, -0.12)
 				else
-					local pitchBoost = if hitKind == "CounterHit" then 0.08 else 0
-					playCombatSound("SwordHit", arg1, pitchBoost)
+					playCombatSound("SwordHit", arg1)
 				end
 			end
 		end
@@ -4752,6 +6100,9 @@ RunService.Stepped:Connect(function(_, dt: number)
 		and isRightClickHeld()
 		and isMeleeCameraMode()
 		and not activeLunge
+		and not activeTackle
+		and not isLocalBodySlamming
+		and not isLocalGrabbed
 		and now >= localAttackEndTime
 		and now >= localDodgeEndTime
 		and now >= localStunnedUntil
@@ -4788,6 +6139,197 @@ RunService.Stepped:Connect(function(_, dt: number)
 		end
 	end
 
+	-- ボディスラム（掴み・投げ）／被投げ中の放物線ジャンプ制御・移動ロック維持・終了復元
+	if activeBodySlamArc then
+		local arc = activeBodySlamArc
+		local hum = arc.character:FindFirstChildOfClass("Humanoid")
+		if not isLocalBodySlamming or not arc.character.Parent or not arc.rootPart.Parent or not hum or hum.Health <= 0 then
+			finishLocalBodySlamArc(false)
+		else
+			local elapsed = now - arc.startTime
+			if elapsed >= arc.jumpEndDelay then
+				finishLocalBodySlamArc(true)
+			elseif elapsed >= arc.jumpStartDelay then
+				if not arc.anchoredActive then
+					arc.prevAnchored = arc.rootPart.Anchored
+					arc.rootPart.Anchored = true
+					arc.anchoredActive = true
+				end
+				local span = math.max(1 / FRAME_RATE, arc.jumpEndDelay - arc.jumpStartDelay)
+				local u = math.clamp((elapsed - arc.jumpStartDelay) / span, 0, 1)
+				local arcY = 4 * arc.peakHeight * u * (1 - u)
+				local curPos = arc.startPos:Lerp(arc.endPos, u) + Vector3.new(0, arcY, 0)
+				arc.rootPart.AssemblyLinearVelocity = Vector3.zero
+				arc.rootPart.AssemblyAngularVelocity = Vector3.zero
+				arc.rootPart.CFrame = CFrame.lookAt(curPos, curPos + arc.fwdUnit)
+			end
+		end
+	end
+	if activeGrabbedArc then
+		local arc = activeGrabbedArc
+		local hum = arc.character:FindFirstChildOfClass("Humanoid")
+		if not isLocalGrabbed or not arc.character.Parent or not arc.rootPart.Parent or not hum or hum.Health <= 0 then
+			finishLocalGrabbedArc(false)
+		else
+			local elapsed = now - arc.startTime
+			if elapsed >= arc.jumpEndDelay then
+				finishLocalGrabbedArc(true)
+			elseif elapsed >= arc.jumpStartDelay then
+				if not arc.anchoredActive then
+					arc.prevAnchored = arc.rootPart.Anchored
+					arc.rootPart.Anchored = true
+					arc.anchoredActive = true
+				end
+				local span = math.max(1 / FRAME_RATE, arc.jumpEndDelay - arc.jumpStartDelay)
+				local u = math.clamp((elapsed - arc.jumpStartDelay) / span, 0, 1)
+				local arcY = 4 * arc.peakHeight * u * (1 - u)
+				local curPos = arc.startPos:Lerp(arc.endPos, u) + Vector3.new(0, arcY, 0)
+				arc.rootPart.AssemblyLinearVelocity = Vector3.zero
+				arc.rootPart.AssemblyAngularVelocity = Vector3.zero
+				arc.rootPart.CFrame = CFrame.lookAt(curPos, curPos + arc.fwdUnit)
+			end
+		end
+	end
+	if isLocalBodySlamming then
+		local character = localPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not character or not humanoid or humanoid.Health <= 0 or now >= localBodySlamEndTime then
+			stopLocalBodySlam(true)
+		else
+			humanoid.WalkSpeed = 0
+		end
+	end
+	if isLocalGrabbed then
+		local character = localPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not character or not humanoid or humanoid.Health <= 0 or now >= localGrabbedEndTime then
+			finishLocalGrabbedArc(false)
+			isLocalGrabbed = false
+			localGrabbedEndTime = 0
+			if humanoid and humanoid.Parent then
+				humanoid.AutoRotate = grabbedPrevAutoRotate
+				humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, grabbedPrevJumpEnabled)
+				if humanoid.Health > 0 and now >= localStunnedUntil then
+					humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
+				end
+			end
+		else
+			humanoid.WalkSpeed = 0
+		end
+	end
+
+	-- タックル走行（50スタッド）＆走り切り後の後隙歩き（60F）のカメラ方向追従・WASD無効ループ
+	if activeTackle then
+		local state = activeTackle
+		local tackleCfg = CombatConfig.TACKLE_SKILL
+		if
+			not state.character.Parent
+			or state.humanoid.Health <= 0
+			or now < localStunnedUntil
+			or not isMeleeCameraMode()
+		then
+			stopLocalTackle(true)
+		else
+			local camera = workspace.CurrentCamera
+			if camera then
+				local camFlat = Vector3.new(camera.CFrame.LookVector.X, 0, camera.CFrame.LookVector.Z)
+				if camFlat.Magnitude > 1e-4 then
+					local blend = math.clamp(dt * tackleCfg.TURN_RESPONSIVENESS, 0, 1)
+					local blended = state.dirXZ:Lerp(camFlat.Unit, blend)
+					if blended.Magnitude > 1e-4 then
+						state.dirXZ = blended.Unit
+					end
+				end
+			end
+			state.humanoid.WalkSpeed = 0
+			state.alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, state.dirXZ)
+
+			if state.phase == "Running" then
+				state.linearVelocity.PlaneVelocity = Vector2.new(
+					state.dirXZ.X * tackleCfg.RUN_SPEED,
+					state.dirXZ.Z * tackleCfg.RUN_SPEED
+				)
+				if now >= state.runEndTime then
+					state.phase = "PostWalking"
+					if localBundle and localBundle.character == state.character then
+						if localBundle.tackleTrack and localBundle.tackleTrack.IsPlaying then
+							localBundle.tackleTrack:Stop(tackleCfg.FADE_TIME / FRAME_RATE)
+						end
+						if localBundle.tacklePostWalkTrack then
+							localBundle.tacklePostWalkTrack:Play(
+								CombatConfig.MOVEMENT_ANIMATIONS.FADE_TIME / FRAME_RATE,
+								1,
+								CombatConfig.MOVEMENT_ANIMATIONS.BASE_SPEED_COEFFICIENT
+							)
+						end
+					end
+				end
+			else
+				state.linearVelocity.PlaneVelocity = Vector2.new(
+					state.dirXZ.X * tackleCfg.POST_WALK_SPEED,
+					state.dirXZ.Z * tackleCfg.POST_WALK_SPEED
+				)
+				if now >= state.postWalkEndTime then
+					stopLocalTackle(true)
+				end
+			end
+		end
+	end
+
+	-- クライアント側移動拘束の自動回収ガード（割り込み等で残留した LinearVelocity / WalkSpeed=0 を確実に解消）
+	do
+		local character = localPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+		if
+			character
+			and humanoid
+			and humanoid.Health > 0
+			and rootPart
+			and rootPart:IsA("BasePart")
+			and activeLunge == nil
+			and activeTackle == nil
+			and activeJumpBoost == nil
+			and not isLocalBodySlamming
+			and not isLocalGrabbed
+			and now >= localStunnedUntil
+			and now >= localGuardStunnedUntil
+		then
+			local serverLocked = character:GetAttribute("IsStunned") == true
+				or character:GetAttribute("IsGuardStunned") == true
+				or character:GetAttribute("IsSlashing") == true
+				or character:GetAttribute("IsKicking") == true
+				or character:GetAttribute("IsParrying") == true
+				or character:GetAttribute("IsTackling") == true
+				or character:GetAttribute("IsTacklePostWalking") == true
+				or character:GetAttribute("IsDropKicking") == true
+				or character:GetAttribute("IsBodySlamming") == true
+				or character:GetAttribute("IsGrabbed") == true
+				or character:GetAttribute("IsDodging") == true
+			if not serverLocked then
+				for _, child in rootPart:GetChildren() do
+					if
+						child.Name == "SlashLungeVelocity"
+						or child.Name == "SlashLungeAttachment"
+						or child.Name == "LocalTackleVelocity"
+						or child.Name == "LocalTackleAttachment"
+						or child.Name == "LocalTackleOrientation"
+						or child.Name == "TackleVelocity"
+						or child.Name == "TackleAttachment"
+						or child.Name == "TackleAlignOrientation"
+						or child.Name == "JumpBoostVelocity"
+						or child.Name == "JumpBoostAttachment"
+					then
+						child:Destroy()
+					end
+				end
+				if humanoid.WalkSpeed <= 0.01 then
+					humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
+				end
+			end
+		end
+	end
+
 	-- スプリント（ラン）中の速度維持・進行方向向き制御・スタミナ消費ループ
 	if isLocalSprinting then
 		local staminaCfg = CombatConfig.STAMINA_SETTINGS
@@ -4813,14 +6355,7 @@ RunService.Stepped:Connect(function(_, dt: number)
 			if humanoid.WalkSpeed ~= CombatConfig.SPRINT_SPEED then
 				humanoid.WalkSpeed = CombatConfig.SPRINT_SPEED
 			end
-
-			-- スプリント中は進行方向にヒューマノイドを向ける (Orient Rotation to Movement)
-			local moveDir = humanoid.MoveDirection
-			local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z)
-			if flatDir.Magnitude > 0.05 then
-				local targetRot = CFrame.lookAt(rootPart.Position, rootPart.Position + flatDir.Unit)
-				rootPart.CFrame = rootPart.CFrame:Lerp(targetRot, math.clamp(dt * 25, 0, 1))
-			end
+			-- スプリント中の向き制御は CameraController の BindToRenderStep に一元化（競合防止）
 
 			-- 移動中・静止中に関わらず 0.8秒ごとに 1 スタミナを消費
 			sprintStaminaTimer += dt
@@ -4905,7 +6440,56 @@ RunService.Stepped:Connect(function(_, dt: number)
 
 	updateActiveLunge(now, dt)
 
-	-- ジャンプ上昇中予約（頂点到達でジャンプ斬り発動）・下降中予約（着地で3連斬り3発目発動）・ジャンプ斬り本体の更新
+	-- ダッシュ・スプリントジャンプ中の水平慣性ブースト維持（着地・被弾・他アクションで自動解除）
+	do
+		local jb = activeJumpBoost
+		if jb then
+			local boostCfg = CombatConfig.JUMP_BOOST_SETTINGS
+			local elapsed = now - jb.startTime
+			local minAirCheckSec = boostCfg.MIN_AIR_CHECK_FRAMES / FRAME_RATE
+			local maxDurSec = boostCfg.MAX_DURATION_FRAMES / FRAME_RATE
+			if
+				not jb.character.Parent
+				or not jb.rootPart.Parent
+				or jb.humanoid.Health <= 0
+				or jb.rootPart.Anchored
+				or now < localStunnedUntil
+				or activeLunge ~= nil
+				or activeTackle ~= nil
+				or isLocalBodySlamming
+				or isLocalGrabbed
+			then
+				stopActiveJumpBoost(false)
+			elseif activeJumpSlash and activeJumpSlash.landed then
+				stopActiveJumpBoost(true)
+			else
+				local airborneNow = isCharacterAirborne(jb.humanoid)
+				if airborneNow then
+					jb.sawAirborne = true
+				end
+				if (jb.sawAirborne and not airborneNow) or (elapsed >= minAirCheckSec and not airborneNow) or elapsed >= maxDurSec then
+					stopActiveJumpBoost(false)
+				else
+					local moveFlat = Vector3.new(jb.humanoid.MoveDirection.X, 0, jb.humanoid.MoveDirection.Z)
+					if moveFlat.Magnitude > 0.05 then
+						local moveUnit = moveFlat.Unit
+						if jb.dirXZ:Dot(moveUnit) < -0.25 then
+							jb.speed = math.max(boostCfg.MIN_BRAKE_SPEED, jb.speed - boostCfg.AIR_BRAKE_RATE * dt)
+						end
+						local steerAlpha = math.clamp(boostCfg.AIR_STEER_RATE * dt, 0, 1)
+						local blended = jb.dirXZ:Lerp(moveUnit, steerAlpha)
+						if blended.Magnitude > 1e-4 then
+							jb.dirXZ = blended.Unit
+						end
+					end
+					local velXZ = jb.dirXZ * jb.speed
+					jb.linearVelocity.PlaneVelocity = Vector2.new(velXZ.X, velXZ.Z)
+				end
+			end
+		end
+	end
+
+	-- ジャンプ上昇中予約（頂点到達でジャンプ斬り発動）・下降中予約（着地で3連斬り3発目／ダッシュ発動）・ジャンプ斬り本体の更新
 	do
 		local character = localPlayer.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -4931,6 +6515,16 @@ RunService.Stepped:Connect(function(_, dt: number)
 						setLocalGuardState(false, true)
 					end
 					executeLocalComboStep(3, now, "LandingSlash3")
+				end
+			end
+		elseif queuedLandingDodge then
+			if not character or not humanoid or humanoid.Health <= 0 or not canUseCombatInput() then
+				queuedLandingDodge = false
+			elseif not isCharacterAirborne(humanoid) then
+				queuedLandingDodge = false
+				stopActiveJumpBoost(false)
+				if not activeLunge and not activeJumpSlash and not isLocalSprinting then
+					executeLocalDodge()
 				end
 			end
 		end
