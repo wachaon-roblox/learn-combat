@@ -63,6 +63,10 @@ local State = {
 	LastRawFocusPosition = nil :: Vector3?,
 	LastNonCameraActionTime = os.clock(),
 	WasControlActive = false,
+
+	-- スマイト発動中の注視点 Y 軸ロック管理
+	SmiteLockedFocusY = nil :: number?,
+	WasSmiting = false,
 }
 
 local CameraControllerAPI: {
@@ -121,6 +125,17 @@ local function isDashOrSprintActive(character: Model?): boolean
 		if character:GetAttribute("IsDodging") == true or character:GetAttribute("IsSprinting") == true then
 			return true
 		end
+	end
+	return false
+end
+
+-- スマイト発動中か判定（発動中のみ注視点の Y 軸追従を固定する）
+local function isSmitingActive(character: Model?): boolean
+	if LocalPlayer:GetAttribute("IsSmiting") == true then
+		return true
+	end
+	if character and character:GetAttribute("IsSmiting") == true then
+		return true
 	end
 	return false
 end
@@ -210,6 +225,10 @@ local function setCameraMode(modeName: CameraMode?, syncFromCharacter: boolean?)
 		if rootPart then
 			State.MeleeFocusPosition = rootPart.Position + Vector3.new(0, CONFIG.FocusHeightOffset, 0)
 			State.LastRawFocusPosition = State.MeleeFocusPosition
+		end
+		if syncFromCharacter then
+			State.SmiteLockedFocusY = nil
+			State.WasSmiting = false
 		end
 
 		if camera then
@@ -343,6 +362,8 @@ local function updateCamera(dt: number)
 	local camera = getCamera()
 	local character, rootPart, humanoid = getCharacterParts()
 	if not camera or not character or not rootPart or not humanoid or humanoid.Health <= 0 then
+		State.SmiteLockedFocusY = nil
+		State.WasSmiting = false
 		if State.WasControlActive then
 			State.WasControlActive = false
 			setCrosshairVisible(false)
@@ -431,7 +452,31 @@ local function updateCamera(dt: number)
 	-- 5. 注視点 (Focus Position) の計算:
 	--    格闘モード (melee) では、ドッジ／スプリント中のみ【デッドゾーン・ソフトゾーン・遅延追従・バウンディングボックス追従】を実行し、
 	--    通常歩き・ガード移動・その他状態では 1:1 追従しつつ、ドッジ／スプリント終了時のズレを緩やかにデフォルト位置へ戻す
-	local rawFocusPosition = rootPart.Position + Vector3.new(0, CONFIG.FocusHeightOffset, 0)
+	--    スマイト発動中のみ注視点の Y 軸を開始時の高さで固定し、X/Z の水平追従とマウス視点操作（Yaw/Pitch）は通常どおり維持する
+	local unclampedRawFocus = rootPart.Position + Vector3.new(0, CONFIG.FocusHeightOffset, 0)
+	local smitingActive = isSmitingActive(character)
+	local rawFocusPosition = unclampedRawFocus
+
+	if smitingActive then
+		if State.SmiteLockedFocusY == nil then
+			State.SmiteLockedFocusY = if State.MeleeFocusPosition then State.MeleeFocusPosition.Y else unclampedRawFocus.Y
+		end
+		rawFocusPosition = Vector3.new(unclampedRawFocus.X, State.SmiteLockedFocusY :: number, unclampedRawFocus.Z)
+	elseif State.WasSmiting then
+		-- スマイト解除直後：着地先との高低差を一括加算せず、LastRawFocusPosition の Y を整合させて既存復帰補間で滑らかに戻す
+		State.SmiteLockedFocusY = nil
+		if State.LastRawFocusPosition then
+			State.LastRawFocusPosition = Vector3.new(
+				State.LastRawFocusPosition.X,
+				unclampedRawFocus.Y,
+				State.LastRawFocusPosition.Z
+			)
+		end
+	else
+		State.SmiteLockedFocusY = nil
+	end
+	State.WasSmiting = smitingActive
+
 	local focusPosition = rawFocusPosition
 
 	local lastRaw = State.LastRawFocusPosition or rawFocusPosition
@@ -591,6 +636,8 @@ local function initCharacter(character: Model)
 	if humanoid and rootPart and LocalPlayer.Character == character then
 		task.wait(0.05)
 		State.IsAiming = false
+		State.SmiteLockedFocusY = nil
+		State.WasSmiting = false
 		local targetMode: CameraMode = if State.ActiveMode == "range" then "range" else "melee"
 		State.ActiveMode = nil
 		setCameraMode(targetMode, true)

@@ -27,6 +27,10 @@ local FRAME_RATE = CombatConfig.FRAME_RATE
 local SLASH_CFG = CombatConfig.SLASH_SKILL
 local TACKLE_CFG = CombatConfig.TACKLE_SKILL
 local BODY_SLAM_CFG = CombatConfig.BODY_SLAM_SKILL
+local BLOW_CFG = CombatConfig.BLOW_SKILL
+local SMITE_CFG = CombatConfig.SMITE_SKILL
+local ICHIMONJI_CFG = CombatConfig.ICHIMONJI_SKILL
+local STAB_CFG = CombatConfig.STAB_SKILL
 
 local CONFIG = {
 	Bar = {
@@ -99,6 +103,34 @@ local SKILL_CATALOG: { [string]: SkillCatalogEntry } = {
 		durationAttr = "BodySlamSkillCooldownDuration",
 		defaultCooldownSec = BODY_SLAM_CFG.COOLDOWN / FRAME_RATE,
 		readyAccent = CombatConfig.SKILL_GAUGE_COLORS.BodySlam,
+	},
+	Blow = {
+		titleText = "BLOW",
+		endTimeAttr = "BlowSkillCooldownEndServerTime",
+		durationAttr = "BlowSkillCooldownDuration",
+		defaultCooldownSec = BLOW_CFG.COOLDOWN / FRAME_RATE,
+		readyAccent = CombatConfig.SKILL_GAUGE_COLORS.Blow,
+	},
+	Smite = {
+		titleText = "SMITE",
+		endTimeAttr = "SmiteSkillCooldownEndServerTime",
+		durationAttr = "SmiteSkillCooldownDuration",
+		defaultCooldownSec = SMITE_CFG.COOLDOWN / FRAME_RATE,
+		readyAccent = CombatConfig.SKILL_GAUGE_COLORS.Smite,
+	},
+	Ichimonji = {
+		titleText = "ICHIMONJI",
+		endTimeAttr = "IchimonjiSkillCooldownEndServerTime",
+		durationAttr = "IchimonjiSkillCooldownDuration",
+		defaultCooldownSec = ICHIMONJI_CFG.COOLDOWN / FRAME_RATE,
+		readyAccent = CombatConfig.SKILL_GAUGE_COLORS.Ichimonji,
+	},
+	Stab = {
+		titleText = "STAB",
+		endTimeAttr = "StabSkillCooldownEndServerTime",
+		durationAttr = "StabSkillCooldownDuration",
+		defaultCooldownSec = STAB_CFG.COOLDOWN / FRAME_RATE,
+		readyAccent = CombatConfig.SKILL_GAUGE_COLORS.Stab,
 	},
 }
 
@@ -394,6 +426,9 @@ LocalPlayer:GetAttributeChangedSignal("EquippedSkillR"):Connect(updateSkillDispl
 LocalPlayer:GetAttributeChangedSignal("SlashSkillCooldownEndServerTime"):Connect(updateSkillDisplay)
 LocalPlayer:GetAttributeChangedSignal("TackleSkillCooldownEndServerTime"):Connect(updateSkillDisplay)
 LocalPlayer:GetAttributeChangedSignal("BodySlamSkillCooldownEndServerTime"):Connect(updateSkillDisplay)
+LocalPlayer:GetAttributeChangedSignal("BlowSkillCooldownEndServerTime"):Connect(updateSkillDisplay)
+LocalPlayer:GetAttributeChangedSignal("SmiteSkillCooldownEndServerTime"):Connect(updateSkillDisplay)
+LocalPlayer:GetAttributeChangedSignal("IchimonjiSkillCooldownEndServerTime"):Connect(updateSkillDisplay)
 
 RunService.RenderStepped:Connect(updateSkillDisplay)
 

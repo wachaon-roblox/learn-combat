@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-30
+
+### Added
+
+- **格闘スキル「スタブ（`Stab`）」＆やられモーション「のけぞり（`Nokezori`）」**
+  - スキル抽選プール（`E` / `R`）に `Stab`（`rbxassetid://100202615821062`・全長 `33F`・CT `900F`・ガード可能・ダメージ `35`・`0〜6F` その場 → `7〜11F` で `4` スタッド → `12〜24F` でさらに `20` スタッド `easeOutQuart` 前進・計 `24` スタッド・判定 `12F〜18F`）を追加（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`, `SkillBar.client.luau`）
+  - ヒット時の専用やられモーション `Nokezori`（`rbxassetid://118221738961241`・全長 `120F`・`0〜88F` で `25` スタッド＋`88〜100F` で追加 `2` スタッド後退・計 `27` スタッド）を追加し、`のけぞり` 中の追撃および硬直中の `Stab` 連続ヒット時は吹っ飛び＆ダメージ `70`、背面ヒット時は通常剣撃と同様に `BackFollowup`（自動追撃）が発動するよう実装（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+- **新スキル・状態異常関連のアニメーション＆連携更新**
+  - `animations/スマイト.rbxm`、`animations/一文字斬り.rbxm`、`animations/燃えパニック走り.rbxm` を追加し、`animations/ボディスラム掴み.rbxm` を更新
+  - 戦闘 NPC（`IsCombatNPC`）に `50` スタッド以上離れた際の様子見（状態リセット）と再接近時の再行動処理を追加（`CombatConfig.luau`, `CombatNpcAI.luau`）
+
+### Changed
+
+- **敵 AI の間合い・後退バランス調整（こちらを向いたまま遠のく問題の改善）**
+  - `CLOSE_MIN_SPACING` を `5.2 → 2.6`、`POST_ATTACK_DISENGAGE_CHANCE` / `MID_COMBO_RETREAT_CHANCE` を `0.0` に変更し、通常歩行 `depthBias` から後退値を撤廃、横走り（`sideSprintDepthBias`）を前寄り（`0.15〜0.45`）に変更、戦闘中ドッジから `"Backward"` を除外（`CombatConfig.luau`, `CombatNpcAI.luau`）
+  - 距離帯分岐（`15` / `10` / `5` スタッド）からガード強制フラグ条件を分離し、別距離帯へのすり抜けを解消（`CombatNpcAI.luau`）
+- **ガード弾かれモーションの棒立ち解消・回転蹴り硬直調整・ダッシュ攻撃調整**
+  - `GUARD_SETTINGS.ATTACKER_RECOIL_REACTION` を `"Small"`（`18F`）→ `"Large"`（`41F`）に変更し、再生速度クランプを `0.50〜1.25` → `0.25〜1.37` に広げて弾かれ硬直終了までモーションが途切れないよう改善（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+  - `MMA_KICK_ATTACK`（回転蹴り）を `PLAYBACK_SPEED: 1.5 → 1.7` / `EXTRA_RECOVERY: 7 → 0` に調整し、斬り→蹴り後のひるみから一文字斬りが連続ヒットするよう通常蹴り相当の発生後硬直へ統一（`CombatConfig.luau`）
+  - `DashUppercut`（後方ダッシュ攻撃）カウンターヒット時の浮かしを `HEIGHT = 10.0` / `DISTANCE = 7.0` / `DURATION = 59F` に調整し、`DashThrust`（前方ダッシュ攻撃）の判定を `HITBOX_SIZE.Z: 6.2 → 7.8` / `HITBOX_OFFSET.Z: -3.6 → -4.4` へ延長（`CombatConfig.luau`）
+  - `updateLocalLunge` の接触停止を毎フレーム距離再計算（追従）に変更し、のけぞり等で後退する相手にも前進攻撃が当たるよう改善（`CombatClient.client.luau`）
+
+### Fixed
+
+- **スタブの接触飛び・キャンセル同期・背面自動追撃割り込み時の状態残留を修正**
+  - `Stab` 移動への `clampLungeStepForTargets` 適用およびサーバー `StopSkillLunge` 送信、`StartActiveHitbox` での理論到達位置（`easeOutQuart`）併用判定、クライアント `stab.canExecute` の `evaluateLocalSkillActivation` 統一、`executeLocalBackFollowup` での `stab.stop()` 呼び出し、`StabStart` 終了時トークン解除条件の緩和を実装（`CombatServer.server.luau`, `CombatClient.client.luau`）
+
 ## [0.11.1] - 2026-12-26
 
 ### Changed

@@ -59,7 +59,7 @@ local MATCH_CFG = CombatConfig.THREE_LANE_MATCH
 local MAP_MODEL_NAME = "ThreeLaneMap"
 local DEST_PART_NAME = "BlueBaseWarpDestination"
 local ENEMY_TEMPLATE_SOURCE_NAME = "敵"
-local ASSIGNABLE_SKILLS: { string } = { "Tackle", "SlashSkill", "BodySlam" }
+local ASSIGNABLE_SKILLS: { string } = { "Tackle", "SlashSkill", "BodySlam", "Blow", "Smite", "Ichimonji" }
 
 local RED_MAIN = Color3.fromRGB(204, 62, 58)
 local RED_DARK = Color3.fromRGB(162, 44, 42)
@@ -656,7 +656,30 @@ end
 -- タワー配属敵の生成・占領監視
 --------------------------------------------------------------------------------
 
+local function buildTowerSkillQueue(totalEnemyCount: number): { string }
+	local queue: { string } = {}
+	-- 全スキル種（6種）を必ず 1 体以上含め、余剰枠をランダム補充してからシャッフルする
+	for _, skillName in ASSIGNABLE_SKILLS do
+		table.insert(queue, skillName)
+	end
+	while #queue < totalEnemyCount do
+		table.insert(queue, ASSIGNABLE_SKILLS[math.random(1, #ASSIGNABLE_SKILLS)])
+	end
+	for i = #queue, 2, -1 do
+		local j = math.random(1, i)
+		queue[i], queue[j] = queue[j], queue[i]
+	end
+	return queue
+end
+
 local function spawnTowerEnemies(template: Model, sessionId: number)
+	local totalEnemyCount = 0
+	for _, spec in TOWER_SPECS do
+		totalEnemyCount += spec.enemyCount
+	end
+	local skillQueue = buildTowerSkillQueue(totalEnemyCount)
+	local skillQueueIndex = 0
+
 	for _, spec in TOWER_SPECS do
 		towerCaptured[spec.name] = false
 		towerAliveEnemies[spec.name] = spec.enemyCount
@@ -669,7 +692,8 @@ local function spawnTowerEnemies(template: Model, sessionId: number)
 		for idx = 1, spec.enemyCount do
 			local enemy = template:Clone()
 			enemy.Name = "敵"
-			local chosenSkill = ASSIGNABLE_SKILLS[math.random(1, #ASSIGNABLE_SKILLS)]
+			skillQueueIndex += 1
+			local chosenSkill = skillQueue[skillQueueIndex] or ASSIGNABLE_SKILLS[math.random(1, #ASSIGNABLE_SKILLS)]
 			local gaugeColor = CombatConfig.SKILL_GAUGE_COLORS[chosenSkill]
 			if gaugeColor then
 				applyTorsoColor(enemy, gaugeColor)
