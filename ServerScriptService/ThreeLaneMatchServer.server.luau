@@ -59,7 +59,7 @@ local MATCH_CFG = CombatConfig.THREE_LANE_MATCH
 local MAP_MODEL_NAME = "ThreeLaneMap"
 local DEST_PART_NAME = "BlueBaseWarpDestination"
 local ENEMY_TEMPLATE_SOURCE_NAME = "敵"
-local ASSIGNABLE_SKILLS: { string } = { "Tackle", "SlashSkill", "BodySlam", "Blow", "Smite", "Ichimonji" }
+local ASSIGNABLE_SKILLS: { string } = { "Tackle", "SlashSkill", "BodySlam", "Blow", "Smite", "Ichimonji", "Stab" }
 
 local RED_MAIN = Color3.fromRGB(204, 62, 58)
 local RED_DARK = Color3.fromRGB(162, 44, 42)
@@ -71,14 +71,19 @@ local KING_TORSO_COLOR = Color3.fromRGB(168, 28, 36)
 local GOLD_COLOR = Color3.fromRGB(238, 196, 68)
 local RUBY_COLOR = Color3.fromRGB(235, 38, 58)
 local POTION_LIQUID_COLOR = Color3.fromRGB(68, 244, 132)
+local POTION_STAMINA_COLOR = Color3.fromRGB(70, 175, 255)
+local POTION_LIFE_COLOR = Color3.fromRGB(255, 75, 95)
+local CHEST_INTERACT_RANGE = 20
+local CHEST_POP_LOCK_SEC = 1.5
+local CHEST_LIFETIME_SEC = 60
 
-local TOWER_SPECS: { { name: string, x: number, z: number, baseY: number, enemyCount: number } } = {
-	{ name = "BlueTower_Left", x = -250, z = -620, baseY = 8.0, enemyCount = 1 },
-	{ name = "BlueTower_Mid", x = 0, z = -620, baseY = 8.0, enemyCount = 1 },
-	{ name = "BlueTower_Right", x = 250, z = -620, baseY = 8.0, enemyCount = 1 },
-	{ name = "RedTower_Left", x = -250, z = -900, baseY = 8.0, enemyCount = 2 },
-	{ name = "RedTower_Mid", x = 0, z = -900, baseY = 8.0, enemyCount = 2 },
-	{ name = "RedTower_Right", x = 250, z = -900, baseY = 8.0, enemyCount = 2 },
+local TOWER_SPECS: { { name: string, x: number, z: number, baseY: number, isFront: boolean } } = {
+	{ name = "BlueTower_Left", x = -250, z = -620, baseY = 8.0, isFront = true },
+	{ name = "BlueTower_Mid", x = 0, z = -620, baseY = 8.0, isFront = true },
+	{ name = "BlueTower_Right", x = 250, z = -620, baseY = 8.0, isFront = true },
+	{ name = "RedTower_Left", x = -250, z = -900, baseY = 8.0, isFront = false },
+	{ name = "RedTower_Mid", x = 0, z = -900, baseY = 8.0, isFront = false },
+	{ name = "RedTower_Right", x = 250, z = -900, baseY = 8.0, isFront = false },
 }
 
 local KING_SPAWN_CFRAME = CFrame.lookAt(Vector3.new(0, 25.0, -1238), Vector3.new(0, 25.0, -1100))
@@ -91,11 +96,28 @@ local KING_MARCH_WAYPOINTS: { Vector3 } = {
 -- 型定義
 type MatchPhase = "Active" | "KingReleased" | "Victory" | "Defeat"
 
+type PotionKind = "HP" | "Stamina" | "Life"
+
 type ActivePotion = {
 	model: Model,
+	trigger: BasePart,
+	kind: PotionKind,
+	popStartPos: Vector3,
 	baseCFrame: CFrame,
 	spawnedAt: number,
+	pickupReadyAt: number,
 	collected: boolean,
+	sessionId: number,
+}
+
+type ActiveChest = {
+	id: number,
+	model: Model,
+	core: BasePart,
+	lid: BasePart?,
+	position: Vector3,
+	opened: boolean,
+	sessionId: number,
 }
 
 -- ファイル内の変数
@@ -106,15 +128,32 @@ local capturedCount = 0
 local totalTowers = #TOWER_SPECS
 local towerCaptured: { [string]: boolean } = {}
 local towerAliveEnemies: { [string]: number } = {}
+local towerSpawnedCount: { [string]: number } = {}
 local spawnedMapEnemies: { Model } = {}
 local activeKing: Model? = nil
 local activePotions: { ActivePotion } = {}
+local activeChests: { [number]: ActiveChest } = {}
+local nextChestId = 0
 local playerDeaths: { [Player]: number } = {}
 local playerInMatch: { [Player]: boolean } = {}
 
 --------------------------------------------------------------------------------
 -- ヘルパー関数
 --------------------------------------------------------------------------------
+
+local function getLoggedInPlayerCount(): number
+	local count = 0
+	for _, p in Players:GetPlayers() do
+		if p:GetAttribute("IsLoggedIn") == true then
+			count += 1
+		end
+	end
+	return math.max(1, count)
+end
+
+local function getTowerDesiredEnemyCount(isFront: boolean, loggedInCount: number): number
+	return if isFront then loggedInCount else (loggedInCount + 1)
+end
 
 local function getMapModel(): Model?
 	local found = Workspace:FindFirstChild(MAP_MODEL_NAME)
@@ -322,8 +361,17 @@ local function broadcastMatchState()
 end
 
 --------------------------------------------------------------------------------
--- 回復ポーション生成（タワー占領時に出現・接触で不足HPの1/3回復・60秒で自動削除）
+-- 宝箱＆ポーション生成（タワー敵撃破で宝箱出現 → 開封で7:2:1ポーションPOP → 30F後取得可能）
 --------------------------------------------------------------------------------
+
+local function clearAllChests()
+	for _, chest in activeChests do
+		if chest.model.Parent then
+			chest.model:Destroy()
+		end
+	end
+	table.clear(activeChests)
+end
 
 local function clearAllPotions()
 	for _, entry in activePotions do
@@ -335,16 +383,78 @@ local function clearAllPotions()
 	table.clear(activePotions)
 end
 
-local function spawnCapturePotion(towerName: string, worldPos: Vector3, sessionId: number)
-	local potionModel = Instance.new("Model")
-	potionModel.Name = "TowerHealPotion_" .. towerName
-	local baseCF = CFrame.new(worldPos)
+local function rollPotionKind(): PotionKind
+	local roll = math.random(1, 10)
+	if roll <= 7 then
+		return "HP"
+	elseif roll <= 9 then
+		return "Stamina"
+	else
+		return "Life"
+	end
+end
 
-	-- 接触判定用のルートパーツ（非衝突・広めの接触半径）
+local function grantPotionEffectToPlayer(player: Player, character: Model, humanoid: Humanoid, entry: ActivePotion)
+	if entry.collected or entry.sessionId ~= matchSessionId then
+		return
+	end
+	entry.collected = true
+
+	if entry.kind == "HP" then
+		local prevHp = humanoid.Health
+		local nextHp = math.min(humanoid.MaxHealth, prevHp + MATCH_CFG.POTION_HEAL_AMOUNT)
+		local healAmount = math.floor((nextHp - prevHp) + 0.5)
+		humanoid.Health = nextHp
+		matchEvent:FireClient(player, "PotionHealed", healAmount)
+	elseif entry.kind == "Stamina" then
+		staminaModifyEvent:Fire(player, "FullRecover")
+		matchEvent:FireClient(player, "PotionStaminaRecovered")
+	elseif entry.kind == "Life" then
+		playerDeaths[player] = (playerDeaths[player] or 0) - 1
+		local remainingLives = math.max(0, (MATCH_CFG.MAX_PLAYER_DEATHS_ALLOWED + 1) - (playerDeaths[player] or 0))
+		syncMatchStateToPlayer(player)
+		matchEvent:FireClient(player, "PotionLifeRecovered", remainingLives)
+	end
+
+	if entry.model.Parent then
+		entry.model:Destroy()
+	end
+end
+
+local function spawnPoppedPotion(kind: PotionKind, originPos: Vector3, sessionId: number)
+	local potionModel = Instance.new("Model")
+	potionModel.Name = "PoppedPotion_" .. kind
+
+	local landOffset = Vector3.new(math.random(-2, 2), 0.6, math.random(-2, 2))
+	local startPos = originPos + Vector3.new(0, 1.0, 0)
+	local landPos = originPos + landOffset
+	local baseCF = CFrame.new(landPos)
+
+	local liquidColor: Color3
+	local labelBg: Color3
+	local labelTextColor: Color3
+	local labelText: string
+	if kind == "HP" then
+		liquidColor = POTION_LIQUID_COLOR
+		labelBg = Color3.fromRGB(10, 34, 22)
+		labelTextColor = Color3.fromRGB(145, 255, 185)
+		labelText = "HPポーション\n(HP+50)"
+	elseif kind == "Stamina" then
+		liquidColor = POTION_STAMINA_COLOR
+		labelBg = Color3.fromRGB(10, 24, 42)
+		labelTextColor = Color3.fromRGB(145, 215, 255)
+		labelText = "スタミナポーション\n(スタミナ全回復)"
+	else
+		liquidColor = POTION_LIFE_COLOR
+		labelBg = Color3.fromRGB(42, 12, 18)
+		labelTextColor = Color3.fromRGB(255, 165, 175)
+		labelText = "ライフポーション\n(ライフ+1)"
+	end
+
 	local trigger = Instance.new("Part")
 	trigger.Name = "PotionTrigger"
-	trigger.Size = Vector3.new(5.0, 5.0, 5.0)
-	trigger.CFrame = baseCF
+	trigger.Size = Vector3.new(4.5, 4.5, 4.5)
+	trigger.CFrame = CFrame.new(startPos)
 	trigger.Transparency = 1
 	trigger.Anchored = true
 	trigger.CanCollide = false
@@ -357,7 +467,7 @@ local function spawnCapturePotion(towerName: string, worldPos: Vector3, sessionI
 		local p = Instance.new("Part")
 		p.Name = name
 		p.Size = size
-		p.CFrame = baseCF * relCF
+		p.CFrame = CFrame.new(startPos) * relCF
 		p.Color = col
 		p.Material = mat
 		if shape then
@@ -372,48 +482,46 @@ local function spawnCapturePotion(towerName: string, worldPos: Vector3, sessionI
 		return p
 	end
 
-	-- ガラスフラスコ本体・光る緑ポーション液・ネック・コルク栓
-	local liquid = addVisualPart("PotionLiquid", Vector3.new(1.9, 1.9, 1.9), CFrame.new(0, -0.15, 0), POTION_LIQUID_COLOR, Enum.Material.Neon, Enum.PartType.Ball, 0)
-	addVisualPart("PotionGlass", Vector3.new(2.3, 2.3, 2.3), CFrame.new(0, -0.1, 0), Color3.fromRGB(220, 255, 240), Enum.Material.Glass, Enum.PartType.Ball, 0.55)
-	addVisualPart("PotionNeck", Vector3.new(1.0, 0.75, 0.75), CFrame.new(0, 1.15, 0) * CFrame.Angles(0, 0, math.rad(90)), Color3.fromRGB(225, 248, 245), Enum.Material.Glass, Enum.PartType.Cylinder, 0.45)
-	addVisualPart("PotionCork", Vector3.new(0.55, 0.65, 0.65), CFrame.new(0, 1.68, 0) * CFrame.Angles(0, 0, math.rad(90)), Color3.fromRGB(168, 122, 74), Enum.Material.Wood, Enum.PartType.Cylinder, 0)
+	local liquid = addVisualPart("PotionLiquid", Vector3.new(1.7, 1.7, 1.7), CFrame.new(0, -0.15, 0), liquidColor, Enum.Material.Neon, Enum.PartType.Ball, 0)
+	addVisualPart("PotionGlass", Vector3.new(2.1, 2.1, 2.1), CFrame.new(0, -0.1, 0), Color3.fromRGB(230, 248, 255), Enum.Material.Glass, Enum.PartType.Ball, 0.55)
+	addVisualPart("PotionNeck", Vector3.new(0.9, 0.7, 0.7), CFrame.new(0, 1.05, 0) * CFrame.Angles(0, 0, math.rad(90)), Color3.fromRGB(235, 248, 255), Enum.Material.Glass, Enum.PartType.Cylinder, 0.45)
+	addVisualPart("PotionCork", Vector3.new(0.5, 0.6, 0.6), CFrame.new(0, 1.55, 0) * CFrame.Angles(0, 0, math.rad(90)), Color3.fromRGB(168, 122, 74), Enum.Material.Wood, Enum.PartType.Cylinder, 0)
 
 	local light = Instance.new("PointLight")
-	light.Color = POTION_LIQUID_COLOR
+	light.Color = liquidColor
 	light.Brightness = 2.0
-	light.Range = 18
+	light.Range = 16
 	light.Parent = liquid
 
 	local sparkle = Instance.new("ParticleEmitter")
-	sparkle.Color = ColorSequence.new(POTION_LIQUID_COLOR, Color3.fromRGB(220, 255, 230))
+	sparkle.Color = ColorSequence.new(liquidColor, Color3.fromRGB(255, 255, 255))
 	sparkle.Size = NumberSequence.new({
-		NumberSequenceKeypoint.new(0, 0.35),
+		NumberSequenceKeypoint.new(0, 0.32),
 		NumberSequenceKeypoint.new(1, 0),
 	})
-	sparkle.Lifetime = NumberRange.new(0.5, 1.0)
-	sparkle.Rate = 14
-	sparkle.Speed = NumberRange.new(1.5, 3.5)
+	sparkle.Lifetime = NumberRange.new(0.45, 0.9)
+	sparkle.Rate = 12
+	sparkle.Speed = NumberRange.new(1.5, 3.0)
 	sparkle.SpreadAngle = Vector2.new(35, 35)
 	sparkle.Parent = liquid
 
-	-- 頭上ラベル
 	local bb = Instance.new("BillboardGui")
 	bb.Name = "PotionLabel"
 	bb.Adornee = trigger
-	bb.Size = UDim2.fromOffset(170, 44)
-	bb.StudsOffset = Vector3.new(0, 3.2, 0)
+	bb.Size = UDim2.fromOffset(165, 42)
+	bb.StudsOffset = Vector3.new(0, 3.0, 0)
 	bb.AlwaysOnTop = true
-	bb.MaxDistance = 120
+	bb.MaxDistance = 100
 	bb.Parent = trigger
 
 	local label = Instance.new("TextLabel")
 	label.Size = UDim2.fromScale(1, 1)
-	label.BackgroundColor3 = Color3.fromRGB(10, 34, 22)
+	label.BackgroundColor3 = labelBg
 	label.BackgroundTransparency = 0.25
 	label.Font = Enum.Font.GothamBold
 	label.TextSize = 12
-	label.TextColor3 = Color3.fromRGB(145, 255, 185)
-	label.Text = "回復ポーション\n(HP+50 / 満タン時スタミナ全快)"
+	label.TextColor3 = labelTextColor
+	label.Text = labelText
 	label.Parent = bb
 
 	local corner = Instance.new("UICorner")
@@ -422,16 +530,22 @@ local function spawnCapturePotion(towerName: string, worldPos: Vector3, sessionI
 
 	potionModel.Parent = Workspace
 
+	local now = os.clock()
 	local entry: ActivePotion = {
 		model = potionModel,
+		trigger = trigger,
+		kind = kind,
+		popStartPos = startPos,
 		baseCFrame = baseCF,
-		spawnedAt = os.clock(),
+		spawnedAt = now,
+		pickupReadyAt = now + CHEST_POP_LOCK_SEC,
 		collected = false,
+		sessionId = sessionId,
 	}
 	table.insert(activePotions, entry)
 
 	trigger.Touched:Connect(function(hit: BasePart)
-		if entry.collected or sessionId ~= matchSessionId then
+		if entry.collected or sessionId ~= matchSessionId or os.clock() < entry.pickupReadyAt then
 			return
 		end
 		local character = hit:FindFirstAncestorOfClass("Model")
@@ -446,32 +560,136 @@ local function spawnCapturePotion(towerName: string, worldPos: Vector3, sessionI
 		if not humanoid or humanoid.Health <= 0 then
 			return
 		end
-
-		entry.collected = true
-		if humanoid.Health >= humanoid.MaxHealth - 1e-3 then
-			-- HP が最大の場合はスタミナ全回復＋バーンアウト即時解除
-			staminaModifyEvent:Fire(player, "FullRecover")
-			matchEvent:FireClient(player, "PotionStaminaRecovered")
-		else
-			local prevHp = humanoid.Health
-			local nextHp = math.min(humanoid.MaxHealth, prevHp + MATCH_CFG.POTION_HEAL_AMOUNT)
-			local healAmount = math.floor((nextHp - prevHp) + 0.5)
-			humanoid.Health = nextHp
-			matchEvent:FireClient(player, "PotionHealed", healAmount)
-		end
-
-		if potionModel.Parent then
-			potionModel:Destroy()
-		end
+		grantPotionEffectToPlayer(player, character, humanoid, entry)
 	end)
 
-	-- 60秒（3600F）経過で自動削除
 	task.delay(MATCH_CFG.POTION_LIFETIME_FRAMES / FRAME_RATE, function()
 		if not entry.collected then
 			entry.collected = true
 			if potionModel.Parent then
 				potionModel:Destroy()
 			end
+		end
+	end)
+end
+
+local function spawnEnemyChest(dropPos: Vector3, sessionId: number)
+	nextChestId += 1
+	local chestId = nextChestId
+
+	-- 足元地面へレイキャストして接地させる
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = spawnedMapEnemies
+	local groundPos = dropPos
+	local rayResult = Workspace:Raycast(dropPos + Vector3.new(0, 3, 0), Vector3.new(0, -18, 0), rayParams)
+	if rayResult then
+		groundPos = rayResult.Position + Vector3.new(0, 1.15, 0)
+	end
+
+	local chestModel = Instance.new("Model")
+	chestModel.Name = "TreasureChest_" .. tostring(chestId)
+	local baseCF = CFrame.new(groundPos)
+
+	local core = Instance.new("Part")
+	core.Name = "ChestCore"
+	core.Size = Vector3.new(3.2, 2.0, 2.2)
+	core.CFrame = baseCF
+	core.Color = Color3.fromRGB(132, 82, 42)
+	core.Material = Enum.Material.WoodPlanks
+	core.Anchored = true
+	core.CanCollide = false
+	core.CanTouch = false
+	core.CanQuery = false
+	core.Parent = chestModel
+	chestModel.PrimaryPart = core
+
+	local function addChestPart(name: string, size: Vector3, relCF: CFrame, col: Color3, mat: Enum.Material): Part
+		local p = Instance.new("Part")
+		p.Name = name
+		p.Size = size
+		p.CFrame = baseCF * relCF
+		p.Color = col
+		p.Material = mat
+		p.Anchored = true
+		p.CanCollide = false
+		p.CanTouch = false
+		p.CanQuery = false
+		p.Parent = chestModel
+		return p
+	end
+
+	-- 金具帯とフタ
+	addChestPart("ChestBandL", Vector3.new(0.28, 2.08, 2.28), CFrame.new(-1.05, 0, 0), GOLD_COLOR, Enum.Material.Metal)
+	addChestPart("ChestBandR", Vector3.new(0.28, 2.08, 2.28), CFrame.new(1.05, 0, 0), GOLD_COLOR, Enum.Material.Metal)
+	addChestPart("ChestLock", Vector3.new(0.5, 0.55, 0.25), CFrame.new(0, 0.35, 1.12), GOLD_COLOR, Enum.Material.Neon)
+	local lid = addChestPart("ChestLid", Vector3.new(3.3, 0.55, 2.3), CFrame.new(0, 1.18, 0), Color3.fromRGB(154, 98, 52), Enum.Material.WoodPlanks)
+
+	local glow = Instance.new("PointLight")
+	glow.Color = GOLD_COLOR
+	glow.Brightness = 1.6
+	glow.Range = 14
+	glow.Parent = core
+
+	chestModel:SetAttribute("IsTreasureChest", true)
+	chestModel:SetAttribute("ChestId", chestId)
+	chestModel:SetAttribute("ChestOpened", false)
+	chestModel.Parent = Workspace
+
+	activeChests[chestId] = {
+		id = chestId,
+		model = chestModel,
+		core = core,
+		lid = lid,
+		position = groundPos,
+		opened = false,
+		sessionId = sessionId,
+	}
+
+	-- 出現から 1 分（60秒）で未開封のままなら自動削除
+	task.delay(CHEST_LIFETIME_SEC, function()
+		local current = activeChests[chestId]
+		if current and not current.opened then
+			activeChests[chestId] = nil
+			if chestModel.Parent then
+				chestModel:Destroy()
+			end
+		end
+	end)
+end
+
+local function openEnemyChest(player: Player, chestId: number)
+	if matchPhase ~= "Active" and matchPhase ~= "KingReleased" then
+		return
+	end
+	local chest = activeChests[chestId]
+	if not chest or chest.opened or chest.sessionId ~= matchSessionId or not chest.model.Parent then
+		return
+	end
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hum or hum.Health <= 0 or not root or not root:IsA("BasePart") then
+		return
+	end
+	if (root.Position - chest.position).Magnitude > CHEST_INTERACT_RANGE + 6 then
+		return
+	end
+
+	chest.opened = true
+	chest.model:SetAttribute("ChestOpened", true)
+
+	if chest.lid and chest.lid.Parent then
+		chest.lid.CFrame = chest.lid.CFrame * CFrame.new(0, 0.45, -0.75) * CFrame.Angles(math.rad(-72), 0, 0)
+	end
+
+	local kind = rollPotionKind()
+	spawnPoppedPotion(kind, chest.position, chest.sessionId)
+
+	task.delay(1.2, function()
+		activeChests[chestId] = nil
+		if chest.model.Parent then
+			chest.model:Destroy()
 		end
 	end)
 end
@@ -553,12 +771,57 @@ local function releaseKingFromRedCastle(sessionId: number)
 	end
 
 	-- ドア開放に合わせて封印解除 → 城門を通って堂々と広場へ進軍させてから AI 起動！
+	-- キング登場時：ログインしているプレーヤー数と同じ数の敵を追加出現させる
+	local escortCount = getLoggedInPlayerCount()
+	local escortTemplate = captureEnemyTemplate()
+	local spawnedEscorts: { Model } = {}
+	if escortTemplate then
+		local cols = math.min(4, escortCount)
+		for idx = 1, escortCount do
+			local row = math.floor((idx - 1) / cols)
+			local col = (idx - 1) % cols
+			local rowCount = math.min(cols, escortCount - row * cols)
+			local offsetX = (col - (rowCount - 1) * 0.5) * 7.0
+			local offsetZ = -6.0 - row * 6.0
+			local escort = escortTemplate:Clone()
+			escort.Name = "敵"
+			local chosenSkill = ASSIGNABLE_SKILLS[math.random(1, #ASSIGNABLE_SKILLS)]
+			local gaugeColor = CombatConfig.SKILL_GAUGE_COLORS[chosenSkill]
+			if gaugeColor then
+				applyTorsoColor(escort, gaugeColor)
+			end
+			escort:SetAttribute("IsCombatNPC", true)
+			escort:SetAttribute("IsThreeLaneMapEnemy", true)
+			escort:SetAttribute("IsKingBoss", false)
+			escort:SetAttribute("ForceActivated", false)
+			escort:SetAttribute("NpcArchetype", "Standard")
+			escort:SetAttribute("NpcSkill", chosenSkill)
+			escort:SetAttribute("CustomMaxHealth", CombatConfig.DEFAULT_MAX_HEALTH)
+
+			local escortHum = escort:FindFirstChildOfClass("Humanoid")
+			if escortHum then
+				escortHum.MaxHealth = CombatConfig.DEFAULT_MAX_HEALTH
+				escortHum.Health = CombatConfig.DEFAULT_MAX_HEALTH
+				escortHum.BreakJointsOnDeath = false
+			end
+			escort:PivotTo(KING_SPAWN_CFRAME * CFrame.new(offsetX, 0, offsetZ))
+			escort.Parent = Workspace
+			table.insert(spawnedMapEnemies, escort)
+			table.insert(spawnedEscorts, escort)
+		end
+	end
+
 	task.spawn(function()
 		task.wait(0.8)
 		if sessionId ~= matchSessionId or not king.Parent or hum.Health <= 0 then
 			return
 		end
 		king:SetAttribute("KingSealed", false)
+		for _, escort in spawnedEscorts do
+			if escort.Parent then
+				escort:SetAttribute("ForceActivated", true)
+			end
+		end
 		hum.WalkSpeed = CombatConfig.NPC_AI_SETTINGS.WALK_SPEED * 1.15
 		for _, wp in KING_MARCH_WAYPOINTS do
 			if sessionId ~= matchSessionId or not king.Parent or hum.Health <= 0 or matchPhase ~= "KingReleased" then
@@ -672,85 +935,147 @@ local function buildTowerSkillQueue(totalEnemyCount: number): { string }
 	return queue
 end
 
+local function computeTowerSpawnOffsets(count: number): { Vector3 }
+	if count <= 1 then
+		return { Vector3.new(0, 3.8, 15.0) }
+	elseif count == 2 then
+		return { Vector3.new(-10.5, 3.8, 11.2), Vector3.new(10.5, 3.8, 11.2) }
+	end
+	local offsets: { Vector3 } = {}
+	local cols = 4
+	for i = 1, count do
+		local row = math.floor((i - 1) / cols)
+		local col = (i - 1) % cols
+		local rowCount = math.min(cols, count - row * cols)
+		local x = (col - (rowCount - 1) * 0.5) * 7.5
+		local z = 11.2 + row * 6.5
+		table.insert(offsets, Vector3.new(x, 3.8, z))
+	end
+	return offsets
+end
+
+local function spawnSingleTowerEnemy(
+	template: Model,
+	spec: { name: string, x: number, z: number, baseY: number, isFront: boolean },
+	offset: Vector3,
+	chosenSkill: string,
+	sessionId: number
+)
+	local enemy = template:Clone()
+	enemy.Name = "敵"
+	local gaugeColor = CombatConfig.SKILL_GAUGE_COLORS[chosenSkill]
+	if gaugeColor then
+		applyTorsoColor(enemy, gaugeColor)
+	end
+
+	enemy:SetAttribute("IsCombatNPC", true)
+	enemy:SetAttribute("IsThreeLaneMapEnemy", true)
+	enemy:SetAttribute("IsKingBoss", false)
+	enemy:SetAttribute("TowerId", spec.name)
+	enemy:SetAttribute("ForceActivated", false)
+	enemy:SetAttribute("NpcArchetype", "Standard")
+	enemy:SetAttribute("NpcSkill", chosenSkill)
+	enemy:SetAttribute("CustomMaxHealth", CombatConfig.DEFAULT_MAX_HEALTH)
+
+	local spawnPos = Vector3.new(spec.x + offset.X, spec.baseY + offset.Y, spec.z + offset.Z)
+	local lookAtPos = spawnPos + Vector3.new(0, 0, 20) -- 南（青拠点側）向き
+	enemy:PivotTo(CFrame.lookAt(spawnPos, lookAtPos))
+
+	local hum = enemy:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.MaxHealth = CombatConfig.DEFAULT_MAX_HEALTH
+		hum.Health = CombatConfig.DEFAULT_MAX_HEALTH
+		hum.BreakJointsOnDeath = false
+
+		local diedHandled = false
+		hum.Died:Connect(function()
+			if diedHandled or sessionId ~= matchSessionId then
+				return
+			end
+			diedHandled = true
+			local dropPos = spawnPos
+			local enemyRoot = enemy:FindFirstChild("HumanoidRootPart")
+			if enemyRoot and enemyRoot:IsA("BasePart") then
+				dropPos = enemyRoot.Position
+			end
+			spawnEnemyChest(dropPos, sessionId)
+
+			local prevAlive = towerAliveEnemies[spec.name] or 0
+			local nextAlive = math.max(0, prevAlive - 1)
+			towerAliveEnemies[spec.name] = nextAlive
+
+			if nextAlive == 0 and not towerCaptured[spec.name] then
+				towerCaptured[spec.name] = true
+				capturedCount += 1
+				setTowerColor(spec.name, true)
+
+				matchEvent:FireAllClients("TowerCaptured", capturedCount, totalTowers, spec.name)
+				broadcastMatchState()
+
+				-- 全タワーが青になったら赤城の木製ドアを開きキングが出撃！
+				if capturedCount >= totalTowers then
+					releaseKingFromRedCastle(sessionId)
+				end
+			end
+		end)
+	end
+
+	enemy.Parent = Workspace
+	table.insert(spawnedMapEnemies, enemy)
+end
+
 local function spawnTowerEnemies(template: Model, sessionId: number)
+	local loggedInCount = getLoggedInPlayerCount()
 	local totalEnemyCount = 0
 	for _, spec in TOWER_SPECS do
-		totalEnemyCount += spec.enemyCount
+		totalEnemyCount += getTowerDesiredEnemyCount(spec.isFront, loggedInCount)
 	end
 	local skillQueue = buildTowerSkillQueue(totalEnemyCount)
 	local skillQueueIndex = 0
 
 	for _, spec in TOWER_SPECS do
+		local enemyCount = getTowerDesiredEnemyCount(spec.isFront, loggedInCount)
 		towerCaptured[spec.name] = false
-		towerAliveEnemies[spec.name] = spec.enemyCount
+		towerAliveEnemies[spec.name] = enemyCount
+		towerSpawnedCount[spec.name] = enemyCount
 		setTowerColor(spec.name, false)
 
-		local spawnOffsets: { Vector3 } = if spec.enemyCount == 1
-			then { Vector3.new(0, 3.8, 15.0) }
-			else { Vector3.new(-10.5, 3.8, 11.2), Vector3.new(10.5, 3.8, 11.2) }
-
-		for idx = 1, spec.enemyCount do
-			local enemy = template:Clone()
-			enemy.Name = "敵"
+		local spawnOffsets = computeTowerSpawnOffsets(enemyCount)
+		for idx = 1, enemyCount do
 			skillQueueIndex += 1
 			local chosenSkill = skillQueue[skillQueueIndex] or ASSIGNABLE_SKILLS[math.random(1, #ASSIGNABLE_SKILLS)]
-			local gaugeColor = CombatConfig.SKILL_GAUGE_COLORS[chosenSkill]
-			if gaugeColor then
-				applyTorsoColor(enemy, gaugeColor)
-			end
-
-			enemy:SetAttribute("IsCombatNPC", true)
-			enemy:SetAttribute("IsThreeLaneMapEnemy", true)
-			enemy:SetAttribute("IsKingBoss", false)
-			enemy:SetAttribute("TowerId", spec.name)
-			enemy:SetAttribute("ForceActivated", false)
-			enemy:SetAttribute("NpcArchetype", "Standard")
-			enemy:SetAttribute("NpcSkill", chosenSkill)
-			enemy:SetAttribute("CustomMaxHealth", CombatConfig.DEFAULT_MAX_HEALTH)
-
 			local offset = spawnOffsets[idx] or spawnOffsets[1]
-			local spawnPos = Vector3.new(spec.x + offset.X, spec.baseY + offset.Y, spec.z + offset.Z)
-			local lookAtPos = spawnPos + Vector3.new(0, 0, 20) -- 南（青拠点側）向き
-			enemy:PivotTo(CFrame.lookAt(spawnPos, lookAtPos))
+			spawnSingleTowerEnemy(template, spec, offset, chosenSkill, sessionId)
+		end
+	end
+end
 
-			local hum = enemy:FindFirstChildOfClass("Humanoid")
-			if hum then
-				hum.MaxHealth = CombatConfig.DEFAULT_MAX_HEALTH
-				hum.Health = CombatConfig.DEFAULT_MAX_HEALTH
-				hum.BreakJointsOnDeath = false
-
-				local diedHandled = false
-				hum.Died:Connect(function()
-					if diedHandled or sessionId ~= matchSessionId then
-						return
-					end
-					diedHandled = true
-					local prevAlive = towerAliveEnemies[spec.name] or 0
-					local nextAlive = math.max(0, prevAlive - 1)
-					towerAliveEnemies[spec.name] = nextAlive
-
-					if nextAlive == 0 and not towerCaptured[spec.name] then
-						towerCaptured[spec.name] = true
-						capturedCount += 1
-						setTowerColor(spec.name, true)
-
-						-- 占拠したタワーの石畳広場正面に回復ポーションを出現させる（60秒で消滅）
-						local potionPos = Vector3.new(spec.x, spec.baseY + 2.6, spec.z + 15.5)
-						spawnCapturePotion(spec.name, potionPos, sessionId)
-
-						matchEvent:FireAllClients("TowerCaptured", capturedCount, totalTowers, spec.name)
-						broadcastMatchState()
-
-						-- 全タワーが青になったら赤城の木製ドアを開きキングが出撃！
-						if capturedCount >= totalTowers then
-							releaseKingFromRedCastle(sessionId)
-						end
-					end
-				end)
+-- ログイン人数が増えた際に未占領タワーの待機敵数を補充する
+local function syncUnCapturedTowerEnemiesToPlayerCount()
+	if matchPhase ~= "Active" then
+		return
+	end
+	local template = captureEnemyTemplate()
+	if not template then
+		return
+	end
+	local loggedInCount = getLoggedInPlayerCount()
+	local currentSession = matchSessionId
+	for _, spec in TOWER_SPECS do
+		if towerCaptured[spec.name] then
+			continue
+		end
+		local desiredCount = getTowerDesiredEnemyCount(spec.isFront, loggedInCount)
+		local spawnedCount = towerSpawnedCount[spec.name] or 0
+		if spawnedCount < desiredCount then
+			local spawnOffsets = computeTowerSpawnOffsets(desiredCount)
+			for idx = spawnedCount + 1, desiredCount do
+				local chosenSkill = ASSIGNABLE_SKILLS[math.random(1, #ASSIGNABLE_SKILLS)]
+				local offset = spawnOffsets[idx] or spawnOffsets[1]
+				spawnSingleTowerEnemy(template, spec, offset, chosenSkill, currentSession)
+				towerAliveEnemies[spec.name] = (towerAliveEnemies[spec.name] or 0) + 1
 			end
-
-			enemy.Parent = Workspace
-			table.insert(spawnedMapEnemies, enemy)
+			towerSpawnedCount[spec.name] = desiredCount
 		end
 	end
 end
@@ -774,12 +1099,14 @@ local function resetThreeLaneMatch()
 	local currentSession = matchSessionId
 
 	clearSpawnedMapEnemies()
+	clearAllChests()
 	clearAllPotions()
 
 	matchPhase = "Active"
 	capturedCount = 0
 	table.clear(towerCaptured)
 	table.clear(towerAliveEnemies)
+	table.clear(towerSpawnedCount)
 
 	-- 全タワーを赤へ戻し、赤城の木製ドアを閉じる
 	for _, spec in TOWER_SPECS do
@@ -805,6 +1132,12 @@ local function bindPlayer(player: Player)
 	playerInMatch[player] = false
 	player:SetAttribute("InThreeLaneMatch", false)
 	player:SetAttribute("SuppressAutoRespawn", false)
+
+	player:GetAttributeChangedSignal("IsLoggedIn"):Connect(function()
+		if player:GetAttribute("IsLoggedIn") == true then
+			syncUnCapturedTowerEnemiesToPlayerCount()
+		end
+	end)
 
 	player.CharacterAdded:Connect(function(character: Model)
 		-- マップ戦中の復活時は青拠点広場へ自動配置する
@@ -872,6 +1205,8 @@ playerEnteredMapEvent.Event:Connect(function(player: Player)
 	end
 	if matchPhase == "Victory" or matchPhase == "Defeat" then
 		resetThreeLaneMatch()
+	else
+		syncUnCapturedTowerEnemiesToPlayerCount()
 	end
 	playerInMatch[player] = true
 	playerDeaths[player] = 0
@@ -881,7 +1216,7 @@ playerEnteredMapEvent.Event:Connect(function(player: Player)
 end)
 
 -- クライアントからの「もう一度挑戦（リトライ）」要求
-matchEvent.OnServerEvent:Connect(function(player: Player, action: unknown)
+matchEvent.OnServerEvent:Connect(function(player: Player, action: unknown, arg1: unknown)
 	if action == "RequestRetry" then
 		if player:GetAttribute("IsLoggedIn") ~= true then
 			return
@@ -897,12 +1232,14 @@ matchEvent.OnServerEvent:Connect(function(player: Player, action: unknown)
 				requestRespawnEvent:Fire(p)
 			end
 		end
+	elseif action == "OpenChest" and typeof(arg1) == "number" then
+		openEnemyChest(player, arg1)
 	elseif action == "RequestSync" then
 		syncMatchStateToPlayer(player)
 	end
 end)
 
--- 回復ポーションの浮遊・回転アニメーション更新
+-- ポーションのPOP放物線・浮遊回転・30F経過後の近接取得チェック
 RunService.Heartbeat:Connect(function()
 	local now = os.clock()
 	for i = #activePotions, 1, -1 do
@@ -911,9 +1248,33 @@ RunService.Heartbeat:Connect(function()
 			table.remove(activePotions, i)
 		else
 			local elapsed = now - entry.spawnedAt
-			local bobY = math.sin(elapsed * 2.8) * 0.45
-			local rotY = elapsed * 1.4
-			entry.model:PivotTo(entry.baseCFrame * CFrame.new(0, bobY, 0) * CFrame.Angles(0, rotY, 0))
+			local popDuration = 0.42
+			if elapsed < popDuration then
+				local t = elapsed / popDuration
+				local arcY = 4.0 * t * (1 - t)
+				local pos = entry.popStartPos:Lerp(entry.baseCFrame.Position, t) + Vector3.new(0, arcY, 0)
+				entry.model:PivotTo(CFrame.new(pos) * CFrame.Angles(0, elapsed * 4.5, 0))
+			else
+				local bobY = math.sin((elapsed - popDuration) * 2.8) * 0.4
+				local rotY = elapsed * 1.6
+				entry.model:PivotTo(entry.baseCFrame * CFrame.new(0, bobY, 0) * CFrame.Angles(0, rotY, 0))
+			end
+
+			-- POP後 30F 経過していれば、その場に立っているプレイヤーにも確実に取得させる
+			if now >= entry.pickupReadyAt then
+				local potionPos = entry.trigger.Position
+				for _, p in Players:GetPlayers() do
+					local char = p.Character
+					local root = char and char:FindFirstChild("HumanoidRootPart")
+					local hum = char and char:FindFirstChildOfClass("Humanoid")
+					if char and hum and hum.Health > 0 and root and root:IsA("BasePart") then
+						if (root.Position - potionPos).Magnitude <= 4.2 then
+							grantPotionEffectToPlayer(p, char, hum, entry)
+							break
+						end
+					end
+				end
+			end
 		end
 	end
 end)

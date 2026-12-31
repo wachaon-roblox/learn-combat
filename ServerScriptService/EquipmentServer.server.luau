@@ -126,13 +126,16 @@ local function equipSlot(character: Model, equipmentFolder: Instance, slot: Equi
 		return
 	end
 
-	local armPart = findArmPart(character, slot.armNames)
+	local armPart: BasePart? = findArmPart(character, slot.armNames)
 	if not armPart then
-		armPart = character:WaitForChild(slot.armNames[1], 5) :: BasePart?
-		if not armPart or not armPart:IsA("BasePart") then
-			warn(string.format("[EquipmentServer] Could not find arm part for %s on %s", slot.assetName, character.Name))
-			return
+		local waited = character:WaitForChild(slot.armNames[1], 5)
+		if waited and waited:IsA("BasePart") then
+			armPart = waited
 		end
+	end
+	if not armPart then
+		warn(string.format("[EquipmentServer] Could not find arm part for %s on %s", slot.assetName, character.Name))
+		return
 	end
 
 	local clone = template:Clone()

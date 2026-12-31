@@ -726,6 +726,23 @@ local CombatConfig = {
 	},
 
 	-- ========================================
+	-- のけぞり中（Nokezori）のくらい判定拡張設定（HumanoidRootPartは動かさず、のけぞり中の対象にのみ適用）
+	-- ========================================
+	NOKEZORI_HURTBOX_BONUS = {
+		ENABLED = true,
+		EXTRA_SIZE = Vector3.new(4.0, 2.5, 10.0), -- のけぞり中のみ加算する判定サイズ（左右, 上下, 前後）[studs]
+	},
+
+	-- ========================================
+	-- 入力・先行入力・WASDダッシュ・構え移行隙設定 [時間単位: F]
+	-- ========================================
+	INPUT_SETTINGS = {
+		PRE_INPUT_WINDOW_FRAMES = 10, -- 硬直終了 0F に対して -10F まで先行入力受付
+		WASD_DOUBLE_TAP_WINDOW_FRAMES = 10, -- 同一WASDキーを離してから10F以内に押すとダッシュ
+		STANCE_SWITCH_LOCK_FRAMES = 12, -- 構え移行の隙 [F]（12F = 0.20秒・移動/ガード/再切替/スキル/ダッシュキャンセル可・攻撃/ジャンプ不可）
+	},
+
+	-- ========================================
 	-- ダウン維持・着地受け身・起き上がり先行入力設定（60F = 1秒・すべて整数フレーム）[時間単位: F]
 	-- ========================================
 	KNOCKDOWN_SETTINGS = {
@@ -936,6 +953,12 @@ local CombatConfig = {
 				STUN = 31,
 				COUNTER_STUN = 41,
 				KNOCKBACK = { DISTANCE = 3.7, HEIGHT = 0, DURATION = 11, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
+			},
+			COUNTER_HIT = {
+				REACTION = "Nokezori",
+				STUN = 120,
+				COUNTER_STUN = 120,
+				KNOCKBACK = { DISTANCE = 25.0, HEIGHT = 0, DURATION = 88, DIRECTION_MODE = "AttackerForward", ANGLE_DEG = 0 },
 			},
 			GUARD = {
 				DEFENDER_STUN = 25,
@@ -1272,7 +1295,7 @@ local CombatConfig = {
 			DAMAGE = 30,
 			STAMINA_GAIN = 10,
 			REACTION = "Blowback",
-			HITBOX_SIZE = Vector3.new(17.0, 5.5, 17.0), -- 半径は BODY_SLAM_SKILL.SHOCKWAVE_RADIUS で制御
+			HITBOX_SIZE = Vector3.new(10.0, 5.5, 10.0), -- 半径は BODY_SLAM_SKILL.SHOCKWAVE_RADIUS で制御
 			HITBOX_OFFSET = CFrame.new(0, 0, 0),
 			ACTIVE_START = 38,
 			ACTIVE_END = 38,
@@ -1290,6 +1313,30 @@ local CombatConfig = {
 			GUARD = {
 				DEFENDER_STUN = 25,
 				ATTACKER_RECOIL_STUN = 48,
+			},
+		},
+		-- 射撃モード専用ダッシュ攻撃：ショットガン風（幅9.5×高さ6.5×距離12studs）・即時発射・35ダメージ・ガード可能
+		RangedDashShot = {
+			DAMAGE = 35,
+			STAMINA_GAIN = 10,
+			REACTION = "Large",
+			HITBOX_SIZE = Vector3.new(9.5, 6.5, 12.0),
+			HITBOX_OFFSET = CFrame.new(0, 0, -6.0),
+			ACTIVE_START = 0,
+			ACTIVE_END = 0,
+			GUARD_BREAK = false,
+			UNBLOCKABLE = false,
+			PIERCE_INVINCIBILITY = false,
+			HIT = {
+				REACTION = "Large",
+				STUN = 30,
+				COUNTER_STUN = 42,
+				KNOCKBACK = { DISTANCE = 6.0, HEIGHT = 0, DURATION = 14, DIRECTION_MODE = "FromOrigin", ANGLE_DEG = 0 },
+			},
+			GUARD = {
+				DEFENDER_STUN = 25,
+				ATTACKER_RECOIL_STUN = 0,
+				NO_RECOIL = true,
 			},
 		},
 	} :: { [string]: AttackHitboxConfig },
@@ -1655,8 +1702,8 @@ local CombatConfig = {
 		MAX_DAMAGE = 9, -- 基本ダメージ最大値
 		HIT_STAMINA_GAIN = 1, -- 射撃 1 発命中時の攻撃側スタミナ回復量（被弾側は半分・端数切り上げ = 1 減少）
 		HEADSHOT_MULTIPLIER = 1.5, -- ヘッドショット時のダメージ倍率
-		FALLOFF_START_DISTANCE = 80, -- 距離減衰の開始距離 [studs]
-		MAX_RANGE = 180, -- 最大射程 [studs]（超過すると弾が消滅）
+		FALLOFF_START_DISTANCE = 50, -- 距離減衰の開始距離 [studs]
+		MAX_RANGE = 80, -- 最大射程 [studs]（超過すると弾が消滅）
 		MIN_DAMAGE_MULTIPLIER = 0.5, -- 最大射程到達時の最低ダメージ倍率
 		SHIELD_BLOCK_DAMAGE_MULTIPLIER = 0, -- 正面の盾ガード成立時のダメージ倍率（0 = 完全防御）
 		BULLET_SPEED = 360, -- 実体弾の弾速 [studs/sec]
@@ -1705,6 +1752,25 @@ local CombatConfig = {
 			SNIPER_MULTIPLIER = 0.65, -- 狙撃モード時の反動軽減倍率
 		},
 	} :: RangedCombatConfig,
+
+	-- ========================================
+	-- 射撃モード中のダッシュ攻撃設定 [時間単位: F]
+	-- ========================================
+	RANGED_DASH_ATTACK = {
+		HIT_KEY = "RangedDashShot",
+		WINDUP_FRAMES = 0, -- 即時発射（横ダッシュ中の照準ズレを解消）
+		RECOVERY_FRAMES = 6, -- 発射後の硬直時間 [F]（倍速化）
+		RANGE = 12.0, -- 実際の攻撃判定の最大距離 [studs]
+		REF_DISTANCE = 12.0,
+		REF_HALF_WIDTH = 4.75,
+		REF_HALF_HEIGHT = 3.25,
+		MAGNET_CONE_DOT = 0.90, -- 軽い方向補正の正面コーン角度（約25度以内）
+		ANIM_PLAYBACK_SPEED = 2.0, -- アニメーション再生速度（倍速）
+		COOLDOWN = 6, -- 終了後の再行動マージン [F]
+		MAX_TAN_HALF_ANGLE = 0.45,
+		TARGET_RADIUS = 1.2,
+		BLAST_DURATION = 0.06, -- 12studs を駆け抜けるエフェクト飛行時間 [秒]
+	},
 
 	-- ========================================
 	-- ドッジ（シフト＋WASD 滑走ステップ回避）設定 [時間単位: F]
@@ -2041,7 +2107,7 @@ local CombatConfig = {
 		JUMP_START_FRAME = 12, -- 掴み成立から放物線ジャンプ離陸までのフレーム [F]（12F〜38F で前方 4 / 上 3 の放物線軌道）
 		JUMP_FORWARD_DISTANCE = 4.0, -- 投げジャンプの前方移動距離 [studs]
 		JUMP_PEAK_HEIGHT = 3.0, -- 投げジャンプの放物線頂点高さ [studs]
-		SHOCKWAVE_RADIUS = 8.5, -- 叩きつけ地点中心の周囲巻き添え攻撃半径 [studs]
+		SHOCKWAVE_RADIUS = 5.0, -- 叩きつけ地点中心の周囲巻き添え攻撃半径 [studs]
 		SUPER_ARMOR_DAMAGE_MULTIPLIER = 0.5, -- 投げ中スーパーアーマーの被ダメージ倍率（近接・銃撃ともに半減）
 		COOLDOWN = 900, -- スキルクールタイム [F]（900F = 15 秒）
 		FINISH_COOLDOWN = 6, -- 終了直後の連打マージン [F]

@@ -82,10 +82,12 @@ end
 -- UI（StaminaBar）への通知ヘルパー
 --------------------------------------------------------------------------------
 local function notifyUI(stamina: number, burnout: number, burnoutActive: boolean)
-	if _G.update and typeof(_G.update.staminaBar) == "function" then
-		_G.update.staminaBar(stamina, burnout, burnoutActive)
-	elseif shared.update and typeof(shared.update.staminaBar) == "function" then
-		shared.update.staminaBar(stamina, burnout, burnoutActive)
+	local gUpdate = (_G :: any).update
+	local sUpdate = (shared :: any).update
+	if typeof(gUpdate) == "table" and typeof(gUpdate.staminaBar) == "function" then
+		(gUpdate.staminaBar :: (number, number, boolean) -> ())(stamina, burnout, burnoutActive)
+	elseif typeof(sUpdate) == "table" and typeof(sUpdate.staminaBar) == "function" then
+		(sUpdate.staminaBar :: (number, number, boolean) -> ())(stamina, burnout, burnoutActive)
 	end
 end
 

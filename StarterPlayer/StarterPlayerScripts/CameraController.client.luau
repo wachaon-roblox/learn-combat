@@ -67,6 +67,9 @@ local State = {
 	-- スマイト発動中の注視点 Y 軸ロック管理
 	SmiteLockedFocusY = nil :: number?,
 	WasSmiting = false,
+
+	-- 一人称（FPS）モード時の自キャラ透明化管理
+	FirstPersonHiddenChar = nil :: Model?,
 }
 
 local CameraControllerAPI: {
@@ -75,13 +78,44 @@ local CameraControllerAPI: {
 	SetMode: ((modeName: CameraMode?, syncFromCharacter: boolean?) -> ())?,
 	SetCrosshairVisible: ((visible: boolean) -> ())?,
 	AddRecoil: ((pitchDeltaRad: number, yawDeltaRad: number) -> ())?,
+	SetTouchAiming: ((aiming: boolean) -> ())?,
+	AddTouchLookDelta: ((deltaX: number, deltaY: number) -> ())?,
 } = {
 	Config = CONFIG,
 	State = State,
 	SetMode = nil,
 	SetCrosshairVisible = nil,
 	AddRecoil = nil,
+	SetTouchAiming = nil,
+	AddTouchLookDelta = nil,
 }
+
+local function isTouchOnlyDevice(): boolean
+	if GuiService:IsTenFootInterface() or not UserInputService.TouchEnabled then
+		return false
+	end
+	if not UserInputService.MouseEnabled or not UserInputService.KeyboardEnabled then
+		return true
+	end
+	return UserInputService:GetLastInputType() == Enum.UserInputType.Touch
+end
+
+local function isTouchOnGuiButton(pos: Vector2): boolean
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui or not playerGui:IsA("BasePlayerGui") then
+		return false
+	end
+	local guiObjects = playerGui:GetGuiObjectsAtPosition(pos.X, pos.Y)
+	for _, obj in guiObjects do
+		if obj:IsA("GuiButton") and obj.Visible then
+			return true
+		end
+	end
+	return false
+end
+
+local activeCameraTouch: InputObject? = nil
+local lastCameraTouchPos: Vector2? = nil
 
 LocalPlayer:SetAttribute("CameraMode", "melee")
 
@@ -140,12 +174,46 @@ local function isSmitingActive(character: Model?): boolean
 	return false
 end
 
+-- 一人称（FPS）視点時の自キャラ・装備のローカル透明化を適用／解除する
+local function applyCharacterFirstPersonTransparency(character: Model, hidden: boolean)
+	local modifier = if hidden then 1 else 0
+	for _, desc in character:GetDescendants() do
+		if desc:IsA("BasePart") or desc:IsA("Decal") then
+			(desc :: any).LocalTransparencyModifier = modifier
+		end
+	end
+end
+
+local function syncFirstPersonTransparency(character: Model?, shouldHide: boolean)
+	if State.FirstPersonHiddenChar and State.FirstPersonHiddenChar ~= character then
+		if State.FirstPersonHiddenChar.Parent then
+			applyCharacterFirstPersonTransparency(State.FirstPersonHiddenChar, false)
+		end
+		State.FirstPersonHiddenChar = nil
+	end
+	if not character or not character.Parent then
+		State.FirstPersonHiddenChar = nil
+		return
+	end
+	if shouldHide then
+		if State.FirstPersonHiddenChar ~= character then
+			applyCharacterFirstPersonTransparency(character, true)
+			State.FirstPersonHiddenChar = character
+		end
+	elseif State.FirstPersonHiddenChar == character then
+		applyCharacterFirstPersonTransparency(character, false)
+		State.FirstPersonHiddenChar = nil
+	end
+end
+
 -- クロスヘア（レティクル）の表示/非表示切り替えAPI
 local function setCrosshairVisible(visible: boolean)
-	if _G.Crosshair and typeof(_G.Crosshair.SetVisible) == "function" then
-		_G.Crosshair:SetVisible(visible)
-	elseif shared.Crosshair and typeof(shared.Crosshair.SetVisible) == "function" then
-		shared.Crosshair:SetVisible(visible)
+	local gCrosshair = (_G :: any).Crosshair
+	local sCrosshair = (shared :: any).Crosshair
+	if typeof(gCrosshair) == "table" and typeof(gCrosshair.SetVisible) == "function" then
+		(gCrosshair.SetVisible :: (any, boolean) -> ())(gCrosshair, visible)
+	elseif typeof(sCrosshair) == "table" and typeof(sCrosshair.SetVisible) == "function" then
+		(sCrosshair.SetVisible :: (any, boolean) -> ())(sCrosshair, visible)
 	else
 		local pgui = LocalPlayer:FindFirstChild("PlayerGui")
 		local cGui = pgui and pgui:FindFirstChild("CrosshairGui")
@@ -211,7 +279,7 @@ local function setCameraMode(modeName: CameraMode?, syncFromCharacter: boolean?)
 	end
 
 	if modeName ~= nil then
-		local modeConfig = CONFIG.Modes[modeName]
+		local modeConfig = (CONFIG.Modes :: { [string]: any })[modeName]
 		if not modeConfig then
 			return
 		end
@@ -234,7 +302,9 @@ local function setCameraMode(modeName: CameraMode?, syncFromCharacter: boolean?)
 		if camera then
 			camera.CameraType = Enum.CameraType.Scriptable
 		end
-		UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+		if not isTouchOnlyDevice() then
+			UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+		end
 		UserInputService.MouseIconEnabled = false
 		setCrosshairVisible(true)
 
@@ -282,7 +352,57 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 	end
 end)
 
+UserInputService.TouchStarted:Connect(function(input: InputObject, _gameProcessed: boolean)
+	if not isCameraControlAllowed() or State.ActiveMode == nil or activeCameraTouch ~= nil then
+		return
+	end
+	local pos = Vector2.new(input.Position.X, input.Position.Y)
+	local camera = getCamera()
+	local viewportWidth = if camera then camera.ViewportSize.X else 1000
+	if pos.X >= viewportWidth * 0.45 and not isTouchOnGuiButton(pos) then
+		activeCameraTouch = input
+		lastCameraTouchPos = pos
+		State.LastNonCameraActionTime = os.clock()
+	end
+end)
+
+local function addTouchLookDelta(deltaX: number, deltaY: number)
+	if State.ActiveMode == nil or not isCameraControlAllowed() then
+		return
+	end
+	local touchSens = CONFIG.MouseSensitivity * 1.4
+	State.Yaw = State.Yaw - deltaX * touchSens
+	State.Pitch = math.clamp(
+		State.Pitch - deltaY * touchSens,
+		CONFIG.MinPitch,
+		CONFIG.MaxPitch
+	)
+end
+
+UserInputService.TouchMoved:Connect(function(input: InputObject, _gameProcessed: boolean)
+	if input ~= activeCameraTouch or State.ActiveMode == nil or not isCameraControlAllowed() then
+		return
+	end
+	local currentPos = Vector2.new(input.Position.X, input.Position.Y)
+	local prevPos = lastCameraTouchPos or currentPos
+	local delta = currentPos - prevPos
+	lastCameraTouchPos = currentPos
+
+	addTouchLookDelta(delta.X, delta.Y)
+end)
+
+UserInputService.TouchEnded:Connect(function(input: InputObject, _gameProcessed: boolean)
+	if input == activeCameraTouch then
+		activeCameraTouch = nil
+		lastCameraTouchPos = nil
+	end
+end)
+
 UserInputService.InputEnded:Connect(function(input: InputObject)
+	if input == activeCameraTouch then
+		activeCameraTouch = nil
+		lastCameraTouchPos = nil
+	end
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then
 		if State.IsAiming or State.ActiveMode == "sniper" then
 			State.IsAiming = false
@@ -326,11 +446,20 @@ UserInputService.InputChanged:Connect(function(input: InputObject, gameProcessed
 			return
 		end
 
-		State.IsAiming = false
-		if input.Position.Z > 0 then
-			setCameraMode("melee")
-		elseif input.Position.Z < 0 then
-			setCameraMode("range")
+		local targetMode: CameraMode? = if input.Position.Z > 0
+			then "melee"
+			elseif input.Position.Z < 0 then "range"
+			else nil
+		if not targetMode then
+			return
+		end
+
+		local requestSwitch = (shared :: any).CombatRequestStanceSwitch
+		if typeof(requestSwitch) == "function" then
+			(requestSwitch :: (CameraMode) -> ())(targetMode)
+		else
+			State.IsAiming = false
+			setCameraMode(targetMode)
 		end
 	end
 end)
@@ -342,6 +471,7 @@ end)
 local function updateCamera(dt: number)
 	local allowed = isCameraControlAllowed()
 	if not allowed then
+		syncFirstPersonTransparency(LocalPlayer.Character, false)
 		setCrosshairVisible(false)
 		if State.WasControlActive then
 			State.WasControlActive = false
@@ -362,6 +492,7 @@ local function updateCamera(dt: number)
 	local camera = getCamera()
 	local character, rootPart, humanoid = getCharacterParts()
 	if not camera or not character or not rootPart or not humanoid or humanoid.Health <= 0 then
+		syncFirstPersonTransparency(character, false)
 		State.SmiteLockedFocusY = nil
 		State.WasSmiting = false
 		if State.WasControlActive then
@@ -379,7 +510,7 @@ local function updateCamera(dt: number)
 		return
 	end
 
-	local targetConfig = CONFIG.Modes[State.ActiveMode]
+	local targetConfig = (CONFIG.Modes :: { [string]: any })[State.ActiveMode]
 	if not targetConfig then
 		return
 	end
@@ -392,9 +523,11 @@ local function updateCamera(dt: number)
 	end
 	setCrosshairVisible(true)
 
-	-- 1. マウスロックの維持
-	if UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
-		UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+	-- 1. マウスロックの維持（PC のみ。タッチデバイスは仮想スティックやスワイプを妨げない）
+	if not isTouchOnlyDevice() then
+		if UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
+			UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+		end
 	end
 	if UserInputService.MouseIconEnabled then
 		UserInputService.MouseIconEnabled = false
@@ -406,6 +539,9 @@ local function updateCamera(dt: number)
 	State.CurrentOffset = State.CurrentOffset:Lerp(targetConfig.Offset, lerpFactor)
 	State.CurrentFov = State.CurrentFov + (targetConfig.FieldOfView - State.CurrentFov) * lerpFactor
 	camera.FieldOfView = State.CurrentFov
+
+	local isFirstPersonMode = targetConfig.FirstPerson == true
+	syncFirstPersonTransparency(character, isFirstPersonMode and State.CurrentDistance <= 0.8)
 
 	-- 2.5. 射撃反動の短いキック加算（自動復帰なし、途中でマウス操作による引き下げと自然合成される）
 	if State.RecoilRemainingTime > 0 then
@@ -453,7 +589,10 @@ local function updateCamera(dt: number)
 	--    格闘モード (melee) では、ドッジ／スプリント中のみ【デッドゾーン・ソフトゾーン・遅延追従・バウンディングボックス追従】を実行し、
 	--    通常歩き・ガード移動・その他状態では 1:1 追従しつつ、ドッジ／スプリント終了時のズレを緩やかにデフォルト位置へ戻す
 	--    スマイト発動中のみ注視点の Y 軸を開始時の高さで固定し、X/Z の水平追従とマウス視点操作（Yaw/Pitch）は通常どおり維持する
-	local unclampedRawFocus = rootPart.Position + Vector3.new(0, CONFIG.FocusHeightOffset, 0)
+	local headPart = if isFirstPersonMode then character:FindFirstChild("Head") else nil
+	local unclampedRawFocus = if headPart and headPart:IsA("BasePart")
+		then headPart.Position
+		else (rootPart.Position + Vector3.new(0, CONFIG.FocusHeightOffset, 0))
 	local smitingActive = isSmitingActive(character)
 	local rawFocusPosition = unclampedRawFocus
 
@@ -602,19 +741,21 @@ local function updateCamera(dt: number)
 
 	-- 7. 壁・障害物の衝突検知 (Raycast Occlusion)
 	local actualCameraPosition = desiredCameraPosition
-	if CONFIG.Collision.Enabled then
-		local raycastParams = RaycastParams.new()
-		raycastParams.FilterType = Enum.RaycastFilterType.Exclude
-		raycastParams.FilterDescendantsInstances = { character, camera }
-		raycastParams.IgnoreWater = true
-
+	if CONFIG.Collision.Enabled and State.CurrentDistance > 0.15 then
 		local rayDirection = desiredCameraPosition - cameraOrigin
-		local rayResult = Workspace:Raycast(cameraOrigin, rayDirection, raycastParams)
+		if rayDirection.Magnitude > 1e-4 then
+			local raycastParams = RaycastParams.new()
+			raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+			raycastParams.FilterDescendantsInstances = { character, camera }
+			raycastParams.IgnoreWater = true
 
-		if rayResult then
-			local hitDistance = (rayResult.Position - cameraOrigin).Magnitude
-			local safeDistance = math.max(0.5, hitDistance - CONFIG.Collision.CameraRadius)
-			actualCameraPosition = cameraOrigin + (rayDirection.Unit * safeDistance)
+			local rayResult = Workspace:Raycast(cameraOrigin, rayDirection, raycastParams)
+
+			if rayResult then
+				local hitDistance = (rayResult.Position - cameraOrigin).Magnitude
+				local safeDistance = math.max(0.5, hitDistance - CONFIG.Collision.CameraRadius)
+				actualCameraPosition = cameraOrigin + (rayDirection.Unit * safeDistance)
+			end
 		end
 	end
 
@@ -663,9 +804,30 @@ end)
 --------------------------------------------------------------------------------
 -- 外部アクセス用 API
 --------------------------------------------------------------------------------
+local function setTouchAiming(aiming: boolean)
+	if aiming then
+		if not isCameraControlAllowed() then
+			return
+		end
+		if State.ActiveMode == "range" then
+			State.IsAiming = true
+			setCameraMode("sniper")
+		end
+	else
+		if State.IsAiming or State.ActiveMode == "sniper" then
+			State.IsAiming = false
+			if State.ActiveMode == "sniper" then
+				setCameraMode("range")
+			end
+		end
+	end
+end
+
 CameraControllerAPI.SetMode = setCameraMode
 CameraControllerAPI.SetCrosshairVisible = setCrosshairVisible
 CameraControllerAPI.AddRecoil = addRecoil
+CameraControllerAPI.SetTouchAiming = setTouchAiming
+CameraControllerAPI.AddTouchLookDelta = addTouchLookDelta
 
 _G.CameraController = CameraControllerAPI
 shared.CameraController = CameraControllerAPI

@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/ja/).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-31
+
+### Added
+
+- **タッチデバイス（スマホ・タブレット）対応 UI（`TouchControls.client.luau`）**
+  - タッチ端末専用に右側 7 ボタン（攻撃・アシスト・スキル 1/2・構えチェンジトグル・ジャンプ・ダッシュ）を表示する UI を追加し、ATK ボタン 1.5 倍・他ボタン 0.8 倍・接近配置、標準 `JumpButton` の無効化、攻撃／アシストボタンのスライド照準回転に対応（`TouchControls.client.luau`, `CameraController.client.luau`, `CombatClient.client.luau`）
+- **射撃モード専用ダッシュ攻撃（`RangedDashShot`）**
+  - ダッシュ移動を継続したまま即時発射（残弾 1 消費・ダメージ `35`・ガード可能・距離 `12` スタッド・白熱コア＋炎＋煙＋黄金スパークライン弾エフェクト）するショットガン風攻撃を追加。`RangedDashShotFire` の 1 イベント構成に統合し、カメラ位置→銃口位置のパララックス補正付き 3×3 マルチレイキャスト（横 `±10°`・縦 `±7°`）で見た目と判定の誤差を最小化（`CombatConfig.luau`, `CombatServer.server.luau`, `CombatClient.client.luau`）
+- **3 レーンマップ戦の敵人数連動＆宝箱・ポーション報酬**
+  - ログイン人数に応じて手前 3 タワー（人数分）・奥 3 タワー（人数+1）・キング登場時護衛（人数分）を生成するよう変更（`ThreeLaneMatchServer.server.luau`）
+  - 敵撃破時に 60 秒で消滅する宝箱をドロップし、PC（`F 宝箱を開ける`）／タッチ（ボタン）で開封すると `90F`（1.5 秒）取得不可・60 秒消滅のポーションが 7（緑: HP+50）: 2（青: スタミナ全回復＆バーンアウト解除）: 1（赤: ライフ+1）の割合で出現するよう実装（`ThreeLaneMatchServer.server.luau`, `MatchHudClient.client.luau`）
+- **構えチェンジ専用の先行入力＆ダッシュ中即時切替**
+  - 攻撃・スキル・ダッシュの `preInputBuffer` とは完全分離した `inputState.pendingStanceSwitchMode` を新設し、全ての硬直中で時間制限なく先行入力できるよう対応。さらにダッシュ（ドッジ）中は移動を継続したままロック無しで即時構え切替＆サーバー `RangedMode` 即時同期を行い、「主→ダッシュ→副→攻撃」「副→ダッシュ→主→攻撃」の連携に対応（`CombatClient.client.luau`）
+- **Rojo 設定・バックアップファイル**
+  - `default.project.json`, `sourcemap.json`, `StarterPlayer/StarterPlayerScripts/CameraConfigBackups.luau` を追加
+
+### Changed
+
+- **前ダッシュ時の照準方向パララックス補正**
+  - 前ダッシュ（`dirKey == "Forward"`）時のみ、画面中央レイキャストの着弾点へ向かって移動方向と初動のキャラ向きを補正（最大補正角 `15°`）（`CombatClient.client.luau`）
+- **狙撃モード（`sniper`）中のダッシュ入力無効化**
+  - 狙撃モードカメラ中はダッシュ入力（Shift／タッチボタン／WASD ダブルタップ）および実行（`executeLocalDodge`）を受け付けないよう変更（`CombatClient.client.luau`）
+- **近接ヒットボックスの高速化（後ろ `30` スタッド方式の扇形・四角錐台判定）**
+  - `GetPartBoundsInBox` を廃止し、`cachedCombatModels` を用いた距離＋X/Y 角度計算（中央 `Z=0` で元の `HITBOX_SIZE.X / Y` に一致）へ移行（`CombatServer.server.luau`）
+- **`FireAllClients` の距離カリング導入**
+  - `CombatServer` に `fireNearbyClients` ヘルパーを導入し、近接 `180` スタッド／遠距離 `260` スタッド以内のプレイヤーのみへ配信するよう最適化（`CombatServer.server.luau`）
+- **技バランス・AI・UI 調整**
+  - 前ダッシュ攻撃（`DashThrust`）のカウンターヒットを `Nokezori` に変更（`CombatConfig.luau`）
+  - 射撃の距離減衰開始を `50` スタッド・最大射程を `80` スタッド、ボディスラム衝撃波半径を `5.0` スタッドへ変更（`CombatConfig.luau`）
+  - キングおよび敵が全 7 スキル（`Tackle`, `SlashSkill`, `BodySlam`, `Blow`, `Smite`, `Ichimonji`, `Stab`）を使用・ランダム抽選できるよう更新（`CombatNpcAI.luau`, `CombatServer.server.luau`）
+  - ポップアップやボタンの `UIStroke` に `ApplyStrokeMode = Enum.ApplyStrokeMode.Border` を設定し、文字の輪郭発光による視認性低下を解消（`MatchHudClient.client.luau`, `LoginScreenClient.client.luau`, `TouchControls.client.luau`）
+
+### Fixed
+
+- **タブレット表示・操作・ラグの修正**
+  - タブレットで `KeyboardEnabled == true` の場合に UI が出ずカメラも回らない不具合、および `TouchControls` の `DescendantAdded` 多重接続・`CameraController` の毎フレーム `GetDescendants()` によるラグを修正（`TouchControls.client.luau`, `CameraController.client.luau`）
+- **アニメーション残留フラグ・被弾時移動の不具合修正**
+  - ダッシュ・ジャンプ・被弾開始時の残留フラグクリア、`MovementAnimation` の自動解除と着地取りこぼし対策、被弾時の残存 `LinearVelocity` 破棄・水平速度リセットを実装（`CombatClient.client.luau`, `MovementAnimation.client.luau`）
+- **ローカル `CombatClient.client.luau` の重複参照修正**
+  - `inputState.inputState.` となっていた 5 箇所を `inputState.` へ修正（`CombatClient.client.luau`）
+
 ## [0.12.0] - 2026-12-30
 
 ### Added

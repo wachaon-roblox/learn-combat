@@ -43,6 +43,53 @@ type PlayerLoginState = {
 
 -- ファイル内の変数
 local playerStates: { [Player]: PlayerLoginState } = {}
+local SELECTABLE_SKILLS: { string } = {
+	"SlashSkill",
+	"Tackle",
+	"BodySlam",
+	"Blow",
+	"Smite",
+	"Ichimonji",
+	"Stab",
+}
+
+local function resolveLoginSkills(rawSelectedSkills: any): (string, string)
+	local chosen: { string } = {}
+	local used: { [string]: boolean } = {}
+
+	if typeof(rawSelectedSkills) == "table" then
+		for _, skillName in rawSelectedSkills do
+			if typeof(skillName) == "string" and table.find(SELECTABLE_SKILLS, skillName) ~= nil and not used[skillName] then
+				table.insert(chosen, skillName)
+				used[skillName] = true
+				if #chosen >= 2 then
+					break
+				end
+			end
+		end
+	end
+
+	-- 不足分は未選択スキルからランダムで補完する
+	if #chosen < 2 then
+		local remaining: { string } = {}
+		for _, skillName in SELECTABLE_SKILLS do
+			if not used[skillName] then
+				table.insert(remaining, skillName)
+			end
+		end
+		for i = #remaining, 2, -1 do
+			local j = math.random(1, i)
+			remaining[i], remaining[j] = remaining[j], remaining[i]
+		end
+		local idx = 1
+		while #chosen < 2 and idx <= #remaining do
+			table.insert(chosen, remaining[idx])
+			idx += 1
+		end
+	end
+
+	return chosen[1], chosen[2]
+end
 
 -- ログイン前は自動でキャラクターをスポーンさせない
 Players.CharacterAutoLoads = false
@@ -199,7 +246,7 @@ Players.PlayerRemoving:Connect(function(player: Player)
 	playerStates[player] = nil
 end)
 
-requestLoginEvent.OnServerEvent:Connect(function(player: Player)
+requestLoginEvent.OnServerEvent:Connect(function(player: Player, selectedSkills: any)
 	local state = playerStates[player]
 	if not state then
 		setupPlayer(player)
@@ -208,6 +255,10 @@ requestLoginEvent.OnServerEvent:Connect(function(player: Player)
 	if not state or state.loggedIn or state.spawning then
 		return
 	end
+
+	local skillE, skillR = resolveLoginSkills(selectedSkills)
+	player:SetAttribute("EquippedSkillE", skillE)
+	player:SetAttribute("EquippedSkillR", skillR)
 
 	state.loggedIn = true
 	player:SetAttribute("IsLoggedIn", true)

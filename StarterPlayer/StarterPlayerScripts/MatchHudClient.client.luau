@@ -2,10 +2,14 @@
 -- 3レーンマップ戦の HUD（タワー占領数・残機・キングHPバー・イベント通知・勝利ファンファーレ＆紙吹雪演出・敗北画面・リトライ）
 
 -- サービスの取得
+local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local SoundService = game:GetService("SoundService")
 local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
 
 -- モジュールスクリプトの取得
 local CombatConfig = require(ReplicatedStorage:WaitForChild("CombatConfig"))
@@ -64,7 +68,24 @@ local resultTitle: TextLabel
 local resultSubtitle: TextLabel
 local retryButton: TextButton
 local confettiLayer: Frame
+local chestPromptPc: TextLabel
+local chestPromptTouchBtn: TextButton
+local focusedChestId: number? = nil
+local trackedChests: { [Model]: boolean } = {}
 local toastToken = 0
+
+local CHEST_INTERACT_MAX_DIST = 18
+local CHEST_CENTER_MAX_NORM_DIST = 0.18
+
+local function isTouchDeviceActive(): boolean
+	if GuiService:IsTenFootInterface() or not UserInputService.TouchEnabled then
+		return false
+	end
+	if not UserInputService.MouseEnabled or not UserInputService.KeyboardEnabled then
+		return true
+	end
+	return UserInputService:GetLastInputType() == Enum.UserInputType.Touch
+end
 
 --------------------------------------------------------------------------------
 -- サウンド・パーティクル演出
@@ -378,6 +399,7 @@ local function buildUi()
 	toastCorner.Parent = toastLabel
 
 	toastStroke = Instance.new("UIStroke")
+	toastStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 	toastStroke.Color = COLOR_TOWER_BLUE
 	toastStroke.Thickness = 1.5
 	toastStroke.Parent = toastLabel
@@ -456,6 +478,70 @@ local function buildUi()
 		resultOverlay.Visible = false
 		matchEvent:FireServer("RequestRetry")
 	end)
+
+	-- 宝箱開封プロンプト（PC: お知らせ / タブレット: タップボタン）
+	chestPromptPc = Instance.new("TextLabel")
+	chestPromptPc.Name = "ChestPromptPc"
+	chestPromptPc.AnchorPoint = Vector2.new(0.5, 0.5)
+	chestPromptPc.Position = UDim2.fromScale(0.5, 0.58)
+	chestPromptPc.Size = UDim2.fromOffset(210, 42)
+	chestPromptPc.BackgroundColor3 = Color3.fromRGB(16, 20, 30)
+	chestPromptPc.BackgroundTransparency = 0.18
+	chestPromptPc.BorderSizePixel = 0
+	chestPromptPc.Font = Enum.Font.GothamBold
+	chestPromptPc.TextSize = 17
+	chestPromptPc.TextColor3 = Color3.fromRGB(255, 246, 210)
+	chestPromptPc.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	chestPromptPc.TextStrokeTransparency = 0.35
+	chestPromptPc.Text = "[F] 宝箱を開ける"
+	chestPromptPc.Visible = false
+	chestPromptPc.ZIndex = 20
+	chestPromptPc.Parent = screenGui
+
+	local pcCorner = Instance.new("UICorner")
+	pcCorner.CornerRadius = UDim.new(0, 10)
+	pcCorner.Parent = chestPromptPc
+
+	local pcStroke = Instance.new("UIStroke")
+	pcStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	pcStroke.Color = COLOR_GOLD
+	pcStroke.Thickness = 2
+	pcStroke.Parent = chestPromptPc
+
+	chestPromptTouchBtn = Instance.new("TextButton")
+	chestPromptTouchBtn.Name = "ChestPromptTouchButton"
+	chestPromptTouchBtn.AnchorPoint = Vector2.new(0.5, 0.5)
+	chestPromptTouchBtn.Position = UDim2.fromScale(0.5, 0.58)
+	chestPromptTouchBtn.Size = UDim2.fromOffset(200, 52)
+	chestPromptTouchBtn.BackgroundColor3 = Color3.fromRGB(28, 34, 52)
+	chestPromptTouchBtn.BackgroundTransparency = 0.12
+	chestPromptTouchBtn.BorderSizePixel = 0
+	chestPromptTouchBtn.AutoButtonColor = true
+	chestPromptTouchBtn.Font = Enum.Font.GothamBold
+	chestPromptTouchBtn.TextSize = 18
+	chestPromptTouchBtn.TextColor3 = Color3.fromRGB(255, 246, 210)
+	chestPromptTouchBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	chestPromptTouchBtn.TextStrokeTransparency = 0.35
+	chestPromptTouchBtn.Text = "宝箱を開ける"
+	chestPromptTouchBtn.Visible = false
+	chestPromptTouchBtn.ZIndex = 20
+	chestPromptTouchBtn.Parent = screenGui
+
+	local touchCorner = Instance.new("UICorner")
+	touchCorner.CornerRadius = UDim.new(0, 12)
+	touchCorner.Parent = chestPromptTouchBtn
+
+	local touchStroke = Instance.new("UIStroke")
+	touchStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	touchStroke.Color = COLOR_GOLD
+	touchStroke.Thickness = 2.2
+	touchStroke.Parent = chestPromptTouchBtn
+
+	chestPromptTouchBtn.MouseButton1Click:Connect(function()
+		if focusedChestId ~= nil then
+			matchEvent:FireServer("OpenChest", focusedChestId)
+		end
+	end)
 end
 
 local function updateKingHpBar(hp: number, maxHp: number)
@@ -472,6 +558,21 @@ local function applySyncState(data: SyncPayload)
 	towerLabel.Text = string.format("TOWERS %d/%d", data.capturedCount, data.totalTowers)
 	for i, pip in towerPips do
 		pip.BackgroundColor3 = if i <= data.capturedCount then COLOR_TOWER_BLUE else COLOR_TOWER_RED
+	end
+
+	while #lifeIcons < data.remainingLives do
+		local idx = #lifeIcons + 1
+		local heart = Instance.new("TextLabel")
+		heart.Name = "LifeHeart_" .. idx
+		heart.Position = UDim2.new(0, 260 + (idx - 1) * 32, 0, 18)
+		heart.Size = UDim2.fromOffset(28, 22)
+		heart.BackgroundTransparency = 1
+		heart.Font = Enum.Font.GothamBold
+		heart.TextSize = 19
+		heart.Text = "♥"
+		heart.TextColor3 = COLOR_HEART_ALIVE
+		heart.Parent = topBar
+		table.insert(lifeIcons, heart)
 	end
 
 	for i, heart in lifeIcons do
@@ -495,13 +596,16 @@ matchEvent.OnClientEvent:Connect(function(kind: unknown, arg1: unknown, arg2: un
 		applySyncState(arg1 :: SyncPayload)
 	elseif kind == "TowerCaptured" and typeof(arg1) == "number" and typeof(arg2) == "number" then
 		playUiSound(MATCH_CFG.TOWER_CAPTURE_SOUND_ID, 0.85, 1.05)
-		showToast(string.format("タワー占領！ (%d / %d)  回復ポーション出現！", arg1, arg2), COLOR_TOWER_BLUE, 3.2)
+		showToast(string.format("タワー占領！ (%d / %d)", arg1, arg2), COLOR_TOWER_BLUE, 3.0)
 	elseif kind == "PotionHealed" and typeof(arg1) == "number" then
 		playUiSound(MATCH_CFG.POTION_HEAL_SOUND_ID, 0.85, 1.15)
-		showToast(string.format("回復ポーション取得！  HP +%d 回復", arg1), COLOR_HEAL_GREEN, 2.4)
+		showToast(string.format("HPポーション取得！  HP +%d 回復", arg1), COLOR_HEAL_GREEN, 2.4)
 	elseif kind == "PotionStaminaRecovered" then
 		playUiSound(MATCH_CFG.POTION_HEAL_SOUND_ID, 0.90, 1.30)
-		showToast("回復ポーション取得！  スタミナ全回復（バーンアウト解除）", COLOR_TOWER_BLUE, 2.6)
+		showToast("スタミナポーション取得！  スタミナ全回復（バーンアウト解除）", COLOR_TOWER_BLUE, 2.6)
+	elseif kind == "PotionLifeRecovered" and typeof(arg1) == "number" then
+		playUiSound(MATCH_CFG.POTION_HEAL_SOUND_ID, 0.95, 1.45)
+		showToast(string.format("ライフポーション取得！  ライフ +1（残り残機: %d）", arg1), COLOR_HEART_ALIVE, 2.8)
 	elseif kind == "KingReleased" then
 		playUiSound(MATCH_CFG.GATE_OPEN_SOUND_ID, 0.95, 0.85)
 		showToast("全タワー占領！ 赤城の門が開き「キング」が出撃！", COLOR_GOLD, 4.5)
@@ -544,3 +648,101 @@ end)
 if LocalPlayer:GetAttribute("IsLoggedIn") == true then
 	matchEvent:FireServer("RequestSync")
 end
+
+--------------------------------------------------------------------------------
+-- 宝箱の中央視認検出・開封入力（PC: Fキー / タブレット: ボタン）
+--------------------------------------------------------------------------------
+local function tryTrackChest(inst: Instance)
+	if inst:IsA("Model") and inst:GetAttribute("IsTreasureChest") == true then
+		trackedChests[inst] = true
+	end
+end
+
+for _, child in Workspace:GetChildren() do
+	tryTrackChest(child)
+end
+Workspace.ChildAdded:Connect(tryTrackChest)
+Workspace.ChildRemoved:Connect(function(inst: Instance)
+	if inst:IsA("Model") then
+		trackedChests[inst] = nil
+	end
+end)
+
+UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
+	if gameProcessed or UserInputService:GetFocusedTextBox() then
+		return
+	end
+	if input.KeyCode == Enum.KeyCode.F and focusedChestId ~= nil and not isTouchDeviceActive() then
+		matchEvent:FireServer("OpenChest", focusedChestId)
+	end
+end)
+
+RunService.RenderStepped:Connect(function()
+	local loggedIn = LocalPlayer:GetAttribute("IsLoggedIn") == true
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local camera = Workspace.CurrentCamera
+
+	if not loggedIn or GuiService.MenuIsOpen or not char or not hum or hum.Health <= 0 or not root or not root:IsA("BasePart") or not camera then
+		focusedChestId = nil
+		chestPromptPc.Visible = false
+		chestPromptTouchBtn.Visible = false
+		return
+	end
+
+	local vpSize = camera.ViewportSize
+	if vpSize.X <= 1 or vpSize.Y <= 1 then
+		focusedChestId = nil
+		chestPromptPc.Visible = false
+		chestPromptTouchBtn.Visible = false
+		return
+	end
+
+	local bestChestId: number? = nil
+	local bestCenterDist = CHEST_CENTER_MAX_NORM_DIST
+	local playerPos = root.Position
+
+	for chestModel in trackedChests do
+		if not chestModel.Parent then
+			trackedChests[chestModel] = nil
+			continue
+		end
+		if chestModel:GetAttribute("ChestOpened") == true then
+			continue
+		end
+		local chestIdAttr = chestModel:GetAttribute("ChestId")
+		if typeof(chestIdAttr) ~= "number" then
+			continue
+		end
+		local core = chestModel.PrimaryPart or chestModel:FindFirstChild("ChestCore")
+		if not core or not core:IsA("BasePart") then
+			continue
+		end
+		if (core.Position - playerPos).Magnitude > CHEST_INTERACT_MAX_DIST then
+			continue
+		end
+
+		local vpPoint, onScreen = camera:WorldToViewportPoint(core.Position)
+		if not onScreen or vpPoint.Z <= 0 then
+			continue
+		end
+		local normX = vpPoint.X / vpSize.X
+		local normY = vpPoint.Y / vpSize.Y
+		local centerDist = math.sqrt((normX - 0.5) ^ 2 + (normY - 0.5) ^ 2)
+		if centerDist <= bestCenterDist then
+			bestCenterDist = centerDist
+			bestChestId = chestIdAttr
+		end
+	end
+
+	focusedChestId = bestChestId
+	if bestChestId ~= nil then
+		local isTouch = isTouchDeviceActive()
+		chestPromptPc.Visible = not isTouch
+		chestPromptTouchBtn.Visible = isTouch
+	else
+		chestPromptPc.Visible = false
+		chestPromptTouchBtn.Visible = false
+	end
+end)

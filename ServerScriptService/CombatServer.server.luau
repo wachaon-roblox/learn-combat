@@ -31,6 +31,47 @@ if not combatActionEvent or not combatActionEvent:IsA("RemoteEvent") then
 	combatActionEvent = remoteEvent
 end
 
+local function getModelWorldPosition(model: Model?): Vector3?
+	if not model or not model.Parent then
+		return nil
+	end
+	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+	if root and root:IsA("BasePart") then
+		return root.Position
+	end
+	return nil
+end
+
+local function fireNearbyClients(
+	originPos: Vector3?,
+	maxRange: number,
+	mustIncludeModelA: Model?,
+	mustIncludeModelB: Model?,
+	...: any
+)
+	if not originPos then
+		combatActionEvent:FireAllClients(...)
+		return
+	end
+	local maxRangeSq = maxRange * maxRange
+	local playerA = if mustIncludeModelA then Players:GetPlayerFromCharacter(mustIncludeModelA) else nil
+	local playerB = if mustIncludeModelB then Players:GetPlayerFromCharacter(mustIncludeModelB) else nil
+
+	for _, recipient in Players:GetPlayers() do
+		if recipient == playerA or recipient == playerB then
+			combatActionEvent:FireClient(recipient, ...)
+		else
+			local pos = getModelWorldPosition(recipient.Character)
+			if pos then
+				local diff = pos - originPos
+				if (diff.X * diff.X + diff.Y * diff.Y + diff.Z * diff.Z) <= maxRangeSq then
+					combatActionEvent:FireClient(recipient, ...)
+				end
+			end
+		end
+	end
+end
+
 local staminaModifyEvent = ServerStorage:FindFirstChild("CombatStaminaModify") :: BindableEvent
 if not staminaModifyEvent or not staminaModifyEvent:IsA("BindableEvent") then
 	local bindable = Instance.new("BindableEvent")
@@ -52,6 +93,10 @@ local SKILL_CANCEL_ELIGIBLE_HIT_KEYS: { [string]: boolean } = {
 	JumpSlash = true,
 }
 local PROTECTED_TRAINING_RIG_NAME = "アニメーション再生"
+local NEARBY_EFFECT_RANGE = 180
+local NEARBY_RANGED_EFFECT_RANGE = 260
+local SECTOR_HITBOX_BACK_OFFSET = 30
+local TARGET_HURTBOX_RADIUS = 1.2
 local AUTO_GUARD_DUMMY_TURN_RANGE = 45
 local AUTO_GUARD_DUMMY_TURN_RESPONSIVENESS = 16
 local AUTO_GUARD_DUMMY_MAX_ANGULAR_VEL = 14
@@ -110,6 +155,8 @@ type PlayerCombatState = {
 	isGuardStunned: boolean,
 	comboStep: number,
 	attackToken: number,
+	pendingRangedDashToken: number,
+	pendingRangedDashUntil: number,
 	stunToken: number,
 	guardStunToken: number,
 	dodgeToken: number,
@@ -252,6 +299,7 @@ local startActiveHitbox: (attackerPlayer: Player, attackerChar: Model, hitKey: s
 local cleanupBodySlamSession: (attackerChar: Model, aborted: boolean) -> ()
 local stopCharacterBurn: (model: Model) -> ()
 local setDownedState: (targetModel: Model, duration: number, startDelay: number?) -> ()
+local setCharacterShieldVisible: (character: Model, visible: boolean) -> ()
 
 local function resetElementalBuildup(model: Model)
 	elementBuildup[model] = nil
@@ -438,6 +486,8 @@ local function clearAllCombatActionFlags(player: Player, character: Model?, pres
 	state.tackleRunEndAt = 0
 	state.slashWindowEndAt = 0
 	state.currentAttackEndAt = 0
+	state.pendingRangedDashToken = 0
+	state.pendingRangedDashUntil = 0
 	if not preserveDodge then
 		state.isDodging = false
 		state.dodgeEndAt = 0
@@ -596,7 +646,7 @@ local function setCharacterSwordVisible(character: Model, visible: boolean)
 end
 
 -- ボディスラム発動中は左手の盾も一時的に非表示にし、終了・中断時に元の透明度へ戻す
-local function setCharacterShieldVisible(character: Model, visible: boolean)
+setCharacterShieldVisible = function(character: Model, visible: boolean)
 	setCharacterEquipmentVisible(character, "EquippedMedievalShield", visible)
 end
 
@@ -889,10 +939,14 @@ local function playNpcHitReaction(
 	isSlam: boolean?
 )
 	local reactionCfg = CombatConfig.getHitReactionConfig(reactionKey)
-	local animator = targetHumanoid:FindFirstChildOfClass("Animator")
-	if not animator then
-		animator = Instance.new("Animator")
-		animator.Parent = targetHumanoid
+	local existingAnimator = targetHumanoid:FindFirstChildOfClass("Animator")
+	local animator: Animator
+	if existingAnimator then
+		animator = existingAnimator
+	else
+		local created = Instance.new("Animator")
+		created.Parent = targetHumanoid
+		animator = created
 	end
 
 	npcDownAnimTokens[targetModel] = (npcDownAnimTokens[targetModel] or 0) + 1
@@ -1139,8 +1193,16 @@ local function applyRagdollDeath(model: Model, isNpc: boolean)
 	end
 end
 
--- プレイヤー出現（ログイン／死亡後リスポーン）毎に、3種スキルから重複なしランダムで2種を抽選し E / R スロットへ割り当てる
+-- プレイヤー出現時に E / R スロットへスキルを割り当てる（ログイン画面で選択済みの場合は維持し、未設定時のみランダム抽選）
 local function rollPlayerTwoSkills(player: Player)
+	local currentE = player:GetAttribute("EquippedSkillE")
+	local currentR = player:GetAttribute("EquippedSkillR")
+	local isValidE = typeof(currentE) == "string" and table.find(NPC_ASSIGNABLE_SKILLS, currentE) ~= nil
+	local isValidR = typeof(currentR) == "string" and table.find(NPC_ASSIGNABLE_SKILLS, currentR) ~= nil
+	if isValidE and isValidR and currentE ~= currentR then
+		return
+	end
+
 	local pool = table.clone(NPC_ASSIGNABLE_SKILLS)
 	for i = #pool, 2, -1 do
 		local j = math.random(1, i)
@@ -1443,12 +1505,9 @@ end
 local function setupAutoGuardDummy(model: Model)
 	local isAlwaysGuard = (model:GetAttribute("AutoGuardDummy") == true)
 	local isHitGuard = (model:GetAttribute("HitGuardDummy") == true)
-	local humanoid: Humanoid?
-	local rootPart: Instance?
-	local animator: Animator?
 	local anim: Animation
 	local ok: boolean
-	local track: any
+	local loadedTrack: AnimationTrack?
 	local alignAtt: Attachment
 	local alignOri: AlignOrientation
 	local dummy: AutoGuardDummyState
@@ -1460,11 +1519,13 @@ local function setupAutoGuardDummy(model: Model)
 		return
 	end
 
-	humanoid = model:FindFirstChildOfClass("Humanoid")
-	rootPart = model:FindFirstChild("HumanoidRootPart")
-	if not humanoid or not rootPart or not rootPart:IsA("BasePart") then
+	local foundHumanoid = model:FindFirstChildOfClass("Humanoid")
+	local foundRoot = model:FindFirstChild("HumanoidRootPart")
+	if not foundHumanoid or not foundRoot or not foundRoot:IsA("BasePart") then
 		return
 	end
+	local humanoid: Humanoid = foundHumanoid
+	local rootPart: BasePart = foundRoot
 
 	-- サーバー側で物理・アニメーションを安定制御するため、未固定パーツの NetworkOwner をサーバーに固定する
 	for _, desc in model:GetDescendants() do
@@ -1475,8 +1536,11 @@ local function setupAutoGuardDummy(model: Model)
 		end
 	end
 
-	animator = humanoid:FindFirstChildOfClass("Animator")
-	if not animator then
+	local existingAnimator = humanoid:FindFirstChildOfClass("Animator")
+	local animator: Animator
+	if existingAnimator then
+		animator = existingAnimator
+	else
 		local newAnimator = Instance.new("Animator")
 		newAnimator.Parent = humanoid
 		animator = newAnimator
@@ -1484,14 +1548,15 @@ local function setupAutoGuardDummy(model: Model)
 
 	anim = Instance.new("Animation")
 	anim.AnimationId = CombatConfig.GUARD_ANIMATION_ID
-	ok, track = pcall(function()
-		return (animator :: Animator):LoadAnimation(anim)
+	ok, loadedTrack = pcall(function()
+		return animator:LoadAnimation(anim)
 	end)
 	anim:Destroy()
 
-	if not ok or not track then
+	if not ok or not loadedTrack then
 		return
 	end
+	local track: AnimationTrack = loadedTrack
 
 	track.Priority = Enum.AnimationPriority.Action2
 	track.Looped = true
@@ -1511,7 +1576,7 @@ local function setupAutoGuardDummy(model: Model)
 	alignOri.Enabled = isAlwaysGuard
 	alignOri.Parent = rootPart
 
-	dummy = {
+	local newDummy: AutoGuardDummyState = {
 		model = model,
 		humanoid = humanoid,
 		rootPart = rootPart,
@@ -1525,7 +1590,8 @@ local function setupAutoGuardDummy(model: Model)
 		guardStunEndTime = 0,
 		heartbeatConn = nil,
 	}
-	autoGuardDummies[model] = dummy
+	dummy = newDummy
+	autoGuardDummies[model] = newDummy
 
 	if dummy.isHitGuardMode then
 		model:SetAttribute("IsGuarding", false)
@@ -2289,7 +2355,8 @@ local function extendTargetStunForBreakShot(targetModel: Model, holdDuration: nu
 
 	targetPlayer = Players:GetPlayerFromCharacter(targetModel)
 	if targetPlayer then
-		targetState = combatStates[targetPlayer]
+		local resolvedTargetPlayer: Player = targetPlayer
+		targetState = combatStates[resolvedTargetPlayer]
 		if not targetState then
 			return
 		end
@@ -2297,7 +2364,7 @@ local function extendTargetStunForBreakShot(targetModel: Model, holdDuration: nu
 		myStunToken = targetState.stunToken
 		targetState.attackToken += 1
 		targetState.dodgeToken += 1
-		clearAllCombatActionFlags(targetPlayer, targetModel, false)
+		clearAllCombatActionFlags(resolvedTargetPlayer, targetModel, false)
 		targetState.isGuardStunned = false
 		targetState.guardStunEndAt = 0
 		targetState.isStunned = true
@@ -2313,20 +2380,20 @@ local function extendTargetStunForBreakShot(targetModel: Model, holdDuration: nu
 		targetModel:SetAttribute("IsGuardStunned", false)
 		targetModel:SetAttribute("IsStunned", true)
 		targetModel:SetAttribute("ComboStep", 0)
-		syncPlayerWeaponVisibility(targetPlayer)
-		updateMovementStats(targetPlayer)
+		syncPlayerWeaponVisibility(resolvedTargetPlayer)
+		updateMovementStats(resolvedTargetPlayer)
 
-		combatActionEvent:FireClient(targetPlayer, "HoldStunForBreakShot", holdDuration)
+		combatActionEvent:FireClient(resolvedTargetPlayer, "HoldStunForBreakShot", holdDuration)
 
 		task.delay(holdDuration, function()
-			local latest = combatStates[targetPlayer]
+			local latest = combatStates[resolvedTargetPlayer]
 			if latest and latest.stunToken == myStunToken then
 				latest.isStunned = false
 				latest.isRecoilStunned = false
 				if targetModel.Parent then
 					targetModel:SetAttribute("IsStunned", false)
 				end
-				tryResumeHeldGuard(targetPlayer)
+				tryResumeHeldGuard(resolvedTargetPlayer)
 			end
 		end)
 		return
@@ -2808,8 +2875,8 @@ local function startCharacterBurn(
 		end
 	end
 
-	-- 全クライアントへ全身炎エフェクト＋対象プレイヤーのパニック走り開始を通知
-	combatActionEvent:FireAllClients("BurnStart", targetModel, burnDuration)
+	-- 周囲クライアントへ全身炎エフェクト＋対象プレイヤーのパニック走り開始を通知
+	fireNearbyClients(getModelWorldPosition(targetModel), NEARBY_EFFECT_RANGE, targetModel, attackerChar, "BurnStart", targetModel, burnDuration)
 
 	-- 20F ごとに 3 ダメージを与える燃焼スリップダメージループ
 	task.spawn(function()
@@ -2824,7 +2891,7 @@ local function startCharacterBurn(
 			if not attackerPlayer and targetPlayer and attackerChar.Parent and attackerChar:GetAttribute("IsCombatNPC") == true then
 				npcDamageDealtToPlayers[attackerChar] = (npcDamageDealtToPlayers[attackerChar] or 0) + tickDamage
 			end
-			combatActionEvent:FireAllClients("HitEffect", targetModel, tickDamage, "Small", "BurnTick", "Fire")
+			fireNearbyClients(getModelWorldPosition(targetModel), NEARBY_EFFECT_RANGE, targetModel, attackerChar, "HitEffect", targetModel, tickDamage, "Small", "BurnTick", "Fire")
 			if targetHumanoid.Health <= 0 then
 				stopCharacterBurn(targetModel)
 				break
@@ -2894,6 +2961,22 @@ local function applyElementalDamage(
 	return false
 end
 
+local function canAttackTarget(attackerPlayer: Player?, attackerChar: Model, targetModel: Model): boolean
+	if targetModel == attackerChar then
+		return false
+	end
+	local targetPlayer = Players:GetPlayerFromCharacter(targetModel)
+	-- 「敵」「キング」（および NPC 攻撃者）の攻撃はプレーヤーにしか当たらない
+	if not attackerPlayer then
+		return targetPlayer ~= nil
+	end
+	-- ゲート（BlueBasePortal）を通ったプレーヤーの攻撃は他のプレーヤーには当たらない
+	if attackerPlayer:GetAttribute("InThreeLaneMatch") == true and targetPlayer ~= nil then
+		return false
+	end
+	return true
+end
+
 local function applyHitToTarget(
 	attackerPlayer: Player?,
 	attackerChar: Model,
@@ -2904,6 +2987,9 @@ local function applyHitToTarget(
 	hitActiveOffset: number?,
 	overrideOriginPos: Vector3?
 )
+	if not canAttackTarget(attackerPlayer, attackerChar, targetModel) then
+		return
+	end
 	if targetHumanoid.Health <= 0 then
 		return
 	end
@@ -2922,7 +3008,7 @@ local function applyHitToTarget(
 
 	-- 1. 起き上がり無敵中（34F）はダウン特性を持つ技を含め全攻撃を無効化（回避扱い）
 	if isTargetKnockdownInvincible(targetModel) then
-		combatActionEvent:FireAllClients("HitEffect", targetModel, 0, "Small", "Dodged", attackKind)
+		fireNearbyClients(getModelWorldPosition(targetModel), NEARBY_EFFECT_RANGE, targetModel, attackerChar, "HitEffect", targetModel, 0, "Small", "Dodged", attackKind)
 		return
 	end
 
@@ -2933,7 +3019,7 @@ local function applyHitToTarget(
 
 	-- ドッジ開始からの無敵時間（30F）中は剣撃・蹴りを無効化する（ブレイクショットは無敵貫通）
 	if not hitCfg.PIERCE_INVINCIBILITY and isTargetInvincible(targetModel) then
-		combatActionEvent:FireAllClients("HitEffect", targetModel, 0, "Small", "Dodged", attackKind)
+		fireNearbyClients(getModelWorldPosition(targetModel), NEARBY_EFFECT_RANGE, targetModel, attackerChar, "HitEffect", targetModel, 0, "Small", "Dodged", attackKind)
 		return
 	end
 
@@ -2951,7 +3037,7 @@ local function applyHitToTarget(
 			end
 		end
 		applyCombatHitStaminaExchange(attackerPlayer, attackerChar, targetModel, CombatConfig.getMoveStaminaGain(hitKey))
-		combatActionEvent:FireAllClients("HitEffect", targetModel, saDamage, "Small", "Hit", attackKind)
+		fireNearbyClients(getModelWorldPosition(targetModel), NEARBY_EFFECT_RANGE, targetModel, attackerChar, "HitEffect", targetModel, saDamage, "Small", "Hit", attackKind)
 		if targetHumanoid.Health > 0 then
 			applyElementalDamage(attackerPlayer, attackerChar, targetModel, targetHumanoid, hitCfg)
 		end
@@ -3165,8 +3251,8 @@ local function applyHitToTarget(
 			end
 		end
 
-		combatActionEvent:FireAllClients("HitEffect", targetModel, chipDamage, "Small", defenderHitKind, attackKind)
-		combatActionEvent:FireAllClients("HitEffect", attackerChar, 0, guardCfg.ATTACKER_RECOIL_REACTION, attackerHitKind, attackKind)
+		fireNearbyClients(getModelWorldPosition(targetModel), NEARBY_EFFECT_RANGE, targetModel, attackerChar, "HitEffect", targetModel, chipDamage, "Small", defenderHitKind, attackKind)
+		fireNearbyClients(getModelWorldPosition(attackerChar), NEARBY_EFFECT_RANGE, attackerChar, targetModel, "HitEffect", attackerChar, 0, guardCfg.ATTACKER_RECOIL_REACTION, attackerHitKind, attackKind)
 		return
 	end
 
@@ -3298,7 +3384,7 @@ local function applyHitToTarget(
 			CombatNpcAI.notifyPlayerHitNpc(targetModel)
 		end
 		local elemHitKind = if isCounterHit then "CounterHit" else "Hit"
-		combatActionEvent:FireAllClients("HitEffect", targetModel, finalDamage, reactionKey, elemHitKind, attackKind)
+		fireNearbyClients(getModelWorldPosition(targetModel), NEARBY_EFFECT_RANGE, targetModel, attackerChar, "HitEffect", targetModel, finalDamage, reactionKey, elemHitKind, attackKind)
 		return
 	end
 
@@ -3397,16 +3483,21 @@ local function applyHitToTarget(
 			if targetRoot and targetRoot:IsA("BasePart") then
 				if reactionKey == "Stagger" then
 					applyServerStaggerWalk(targetRoot, appliedPushDir)
+				elseif reactionKey == "Nokezori" then
+					local nokePushToken = npcJustRecoilTokens[targetModel]
+					local nokeDelaySec = 10 / FRAME_RATE
+					task.delay(nokeDelaySec, function()
+						if npcJustRecoilTokens[targetModel] == nokePushToken and targetModel.Parent and targetHumanoid.Health > 0 and targetRoot.Parent then
+							applyServerKnockback(targetRoot, appliedPushDir, appliedKnockbackSpeed, knockbackDuration, appliedArcHeight, isSlamHit)
+							task.delay(knockbackDuration, function()
+								if npcJustRecoilTokens[targetModel] == nokePushToken and targetModel.Parent and targetHumanoid.Health > 0 and targetRoot.Parent then
+									applyServerKnockback(targetRoot, appliedPushDir, 10, 12 / FRAME_RATE, 0, false)
+								end
+							end)
+						end
+					end)
 				else
 					applyServerKnockback(targetRoot, appliedPushDir, appliedKnockbackSpeed, knockbackDuration, appliedArcHeight, isSlamHit)
-					if reactionKey == "Nokezori" then
-						local nokePushToken = npcJustRecoilTokens[targetModel]
-						task.delay(knockbackDuration, function()
-							if npcJustRecoilTokens[targetModel] == nokePushToken and targetModel.Parent and targetHumanoid.Health > 0 and targetRoot.Parent then
-								applyServerKnockback(targetRoot, appliedPushDir, 10, 12 / FRAME_RATE, 0, false)
-							end
-						end)
-					end
 				end
 			end
 			playNpcHitReaction(
@@ -3468,7 +3559,110 @@ local function applyHitToTarget(
 		elseif guardBroken then "GuardBreak"
 		elseif isCounterHit then "CounterHit"
 		else "Hit"
-	combatActionEvent:FireAllClients("HitEffect", targetModel, finalDamage, reactionKey, hitKind, attackKind)
+	fireNearbyClients(getModelWorldPosition(targetModel), NEARBY_EFFECT_RANGE, targetModel, attackerChar, "HitEffect", targetModel, finalDamage, reactionKey, hitKind, attackKind)
+end
+
+-- ヒットボックス判定用の生存キャラクター／NPC キャッシュ（GetPartBoundsInBox を使わず高速判定する）
+local cachedCombatModels: { [Model]: BasePart } = {}
+
+local function trackCombatModel(inst: Instance)
+	if inst:IsA("Humanoid") then
+		local model = inst.Parent
+		if model and model:IsA("Model") then
+			local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+			if root and root:IsA("BasePart") then
+				cachedCombatModels[model] = root
+			else
+				task.defer(function()
+					if model.Parent then
+						local delayedRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+						if delayedRoot and delayedRoot:IsA("BasePart") then
+							cachedCombatModels[model] = delayedRoot
+						end
+					end
+				end)
+			end
+		end
+	end
+end
+
+for _, desc in workspace:GetDescendants() do
+	trackCombatModel(desc)
+end
+workspace.DescendantAdded:Connect(trackCombatModel)
+workspace.DescendantRemoving:Connect(function(inst: Instance)
+	if inst:IsA("Model") then
+		cachedCombatModels[inst] = nil
+	elseif inst:IsA("Humanoid") and inst.Parent and inst.Parent:IsA("Model") then
+		cachedCombatModels[inst.Parent] = nil
+	end
+end)
+
+-- 後ろ 30 studs を頂点とする扇形（台形コーン）座標判定（のけぞり時のみ奥行き・幅を拡張）
+local function collectHitPartsWithNokezoriBonus(
+	boxCF: CFrame,
+	hitboxSize: Vector3,
+	overlapParams: OverlapParams
+): { BasePart }
+	local results: { BasePart } = {}
+	local excludedList = overlapParams.FilterDescendantsInstances
+	local bonusCfg = CombatConfig.NOKEZORI_HURTBOX_BONUS
+	local bonusEnabled = bonusCfg ~= nil and bonusCfg.ENABLED == true
+	local extraSize = if bonusEnabled and bonusCfg then bonusCfg.EXTRA_SIZE else Vector3.zero
+	local now = os.clock()
+
+	local baseHalfX = hitboxSize.X * 0.5
+	local baseHalfY = hitboxSize.Y * 0.5
+	local baseHalfZ = hitboxSize.Z * 0.5
+
+	for model, rootPart in cachedCombatModels do
+		if not model.Parent or not rootPart.Parent then
+			cachedCombatModels[model] = nil
+			continue
+		end
+
+		local isExcluded = false
+		for _, excluded in excludedList do
+			if model == excluded or model:IsDescendantOf(excluded) then
+				isExcluded = true
+				break
+			end
+		end
+		if isExcluded then
+			continue
+		end
+
+		local halfX = baseHalfX
+		local halfY = baseHalfY
+		local halfZ = baseHalfZ
+		if bonusEnabled then
+			local endTime = nokezoriUntil[model]
+			if endTime and now < endTime then
+				halfX += extraSize.X * 0.5
+				halfY += extraSize.Y * 0.5
+				halfZ += extraSize.Z * 0.5
+			end
+		end
+
+		local localPos = boxCF:PointToObjectSpace(rootPart.Position)
+		local zMax = halfZ
+		local zMin = -halfZ
+		if localPos.Z <= zMax + TARGET_HURTBOX_RADIUS and localPos.Z >= zMin - TARGET_HURTBOX_RADIUS then
+			local apexLocalZ = zMax + SECTOR_HITBOX_BACK_OFFSET
+			local distFromApex = math.max(0, apexLocalZ - localPos.Z)
+			local centerDistFromApex = halfZ + SECTOR_HITBOX_BACK_OFFSET
+			-- 矩形中央(Z=0)で元の halfX / halfY と一致するよう技ごとの左右・上下角度(tan)を算出
+			local tanHalfAngleX = halfX / centerDistFromApex
+			local tanHalfAngleY = halfY / centerDistFromApex
+			local allowedHalfX = distFromApex * tanHalfAngleX + TARGET_HURTBOX_RADIUS
+			local allowedHalfY = distFromApex * tanHalfAngleY + TARGET_HURTBOX_RADIUS
+			if math.abs(localPos.X) <= allowedHalfX and math.abs(localPos.Y) <= allowedHalfY then
+				table.insert(results, rootPart)
+			end
+		end
+	end
+
+	return results
 end
 
 startActiveHitbox = function(attackerPlayer: Player, attackerChar: Model, hitKey: string, attackToken: number, timeScale: number?, activeOffsetFrames: number?)
@@ -3534,7 +3728,7 @@ startActiveHitbox = function(attackerPlayer: Player, attackerChar: Model, hitKey
 			spawnDebugHitboxVisual(boxCF, hitCfg.HITBOX_SIZE)
 		end
 
-		local parts = workspace:GetPartBoundsInBox(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
+		local parts = collectHitPartsWithNokezoriBonus(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
 		if hitKey == "Stab" and stabStartPos and stabDirXZ and not stabStoppedAtWall then
 			local stabCfg = CombatConfig.STAB_SKILL
 			local t1 = stabCfg.PHASE1_END_FRAME / FRAME_RATE
@@ -3552,7 +3746,7 @@ startActiveHitbox = function(attackerPlayer: Player, attackerChar: Model, hitKey
 			if expectedDist > 0 then
 				local predPos = stabStartPos + stabDirXZ * expectedDist
 				local predCF = CFrame.lookAt(predPos, predPos + stabDirXZ) * hitCfg.HITBOX_OFFSET
-				for _, p in workspace:GetPartBoundsInBox(predCF, hitCfg.HITBOX_SIZE, overlapParams) do
+				for _, p in collectHitPartsWithNokezoriBonus(predCF, hitCfg.HITBOX_SIZE, overlapParams) do
 					table.insert(parts, p)
 				end
 			end
@@ -3560,6 +3754,9 @@ startActiveHitbox = function(attackerPlayer: Player, attackerChar: Model, hitKey
 		for _, part in parts do
 			local model = part:FindFirstAncestorOfClass("Model")
 			if not model or model == attackerChar or hitTargets[model] then
+				continue
+			end
+			if not canAttackTarget(attackerPlayer, attackerChar, model) then
 				continue
 			end
 
@@ -3574,8 +3771,9 @@ startActiveHitbox = function(attackerPlayer: Player, attackerChar: Model, hitKey
 				-- 攻撃が弾かれて中断されたら即座に判定ループを終える
 				local latest = combatStates[attackerPlayer]
 				if not latest or latest.attackToken ~= attackToken then
-					if conn then
-						conn:Disconnect()
+					local activeConn = conn
+					if activeConn then
+						activeConn:Disconnect()
 					end
 					return
 				end
@@ -3655,12 +3853,15 @@ local function startJumpSlashHitbox(attackerPlayer: Player, attackerChar: Model,
 			spawnDebugHitboxVisual(boxCF, hitCfg.HITBOX_SIZE)
 		end
 
-		parts = workspace:GetPartBoundsInBox(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
+		parts = collectHitPartsWithNokezoriBonus(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
 		for _, part in parts do
 			local model = part:FindFirstAncestorOfClass("Model")
 			local targetHum: Humanoid?
 			local latest: PlayerCombatState?
 			if not model or model == attackerChar or hitTargets[model] then
+				continue
+			end
+			if not canAttackTarget(attackerPlayer, attackerChar, model) then
 				continue
 			end
 
@@ -3670,8 +3871,9 @@ local function startJumpSlashHitbox(attackerPlayer: Player, attackerChar: Model,
 				applyHitToTarget(attackerPlayer, attackerChar, model, targetHum, hitCfg, jumpCfg.HIT_KEY)
 				latest = combatStates[attackerPlayer]
 				if not latest or latest.attackToken ~= attackToken then
-					if conn then
-						conn:Disconnect()
+					local activeConn = conn
+					if activeConn then
+						activeConn:Disconnect()
 					end
 					return
 				end
@@ -3737,7 +3939,7 @@ local function startBreakShotHitbox(attackerPlayer: Player, attackerChar: Model,
 		end
 
 		-- まずロックオン対象が射程内・生存中であればガード不能・無敵貫通で確実に命中させる
-		if lockedTarget.Parent and not hitTargets[lockedTarget] then
+		if lockedTarget.Parent and not hitTargets[lockedTarget] and canAttackTarget(attackerPlayer, attackerChar, lockedTarget) then
 			local targetHum = lockedTarget:FindFirstChildOfClass("Humanoid")
 			local targetRoot = lockedTarget:FindFirstChild("HumanoidRootPart") or lockedTarget.PrimaryPart
 			if targetHum and targetHum.Health > 0 and targetRoot and targetRoot:IsA("BasePart") then
@@ -3753,10 +3955,13 @@ local function startBreakShotHitbox(attackerPlayer: Player, attackerChar: Model,
 			end
 		end
 
-		parts = workspace:GetPartBoundsInBox(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
+		parts = collectHitPartsWithNokezoriBonus(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
 		for _, part in parts do
 			local model = part:FindFirstAncestorOfClass("Model")
 			if not model or model == attackerChar or hitTargets[model] then
+				continue
+			end
+			if not canAttackTarget(attackerPlayer, attackerChar, model) then
 				continue
 			end
 			local targetHum = model:FindFirstChildOfClass("Humanoid")
@@ -3831,7 +4036,7 @@ local function startNpcActiveHitbox(attackerChar: Model, hitKey: string, attackT
 			spawnDebugHitboxVisual(boxCF, hitCfg.HITBOX_SIZE)
 		end
 
-		local parts = workspace:GetPartBoundsInBox(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
+		local parts = collectHitPartsWithNokezoriBonus(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
 		if hitKey == "Stab" and stabStartPos and stabDirXZ and not stabStoppedAtWall then
 			local stabCfg = CombatConfig.STAB_SKILL
 			local t1 = stabCfg.PHASE1_END_FRAME / FRAME_RATE
@@ -3849,7 +4054,7 @@ local function startNpcActiveHitbox(attackerChar: Model, hitKey: string, attackT
 			if expectedDist > 0 then
 				local predPos = stabStartPos + stabDirXZ * expectedDist
 				local predCF = CFrame.lookAt(predPos, predPos + stabDirXZ) * hitCfg.HITBOX_OFFSET
-				for _, p in workspace:GetPartBoundsInBox(predCF, hitCfg.HITBOX_SIZE, overlapParams) do
+				for _, p in collectHitPartsWithNokezoriBonus(predCF, hitCfg.HITBOX_SIZE, overlapParams) do
 					table.insert(parts, p)
 				end
 			end
@@ -3874,8 +4079,9 @@ local function startNpcActiveHitbox(attackerChar: Model, hitKey: string, attackT
 				hitTargets[model] = true
 				applyHitToTarget(nil, attackerChar, model, targetHum, hitCfg, hitKey, elapsed - activeStart)
 				if CombatNpcAI.getAttackToken(attackerChar) ~= attackToken then
-					if conn then
-						conn:Disconnect()
+					local activeConn = conn
+					if activeConn then
+						activeConn:Disconnect()
 					end
 					return
 				end
@@ -3955,7 +4161,7 @@ local function startNpcBreakShotHitbox(attackerChar: Model, lockedTarget: Model,
 			end
 		end
 
-		parts = workspace:GetPartBoundsInBox(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
+		parts = collectHitPartsWithNokezoriBonus(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
 		for _, part in parts do
 			local model = part:FindFirstAncestorOfClass("Model")
 			if not model or model == attackerChar or hitTargets[model] then
@@ -4045,7 +4251,7 @@ local function startNpcJumpSlashHitbox(attackerChar: Model, attackToken: number)
 			spawnDebugHitboxVisual(boxCF, hitCfg.HITBOX_SIZE)
 		end
 
-		parts = workspace:GetPartBoundsInBox(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
+		parts = collectHitPartsWithNokezoriBonus(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
 		for _, part in parts do
 			local model = part:FindFirstAncestorOfClass("Model")
 			if not model or model == attackerChar or hitTargets[model] then
@@ -4059,8 +4265,9 @@ local function startNpcJumpSlashHitbox(attackerChar: Model, attackToken: number)
 				hitTargets[model] = true
 				applyHitToTarget(nil, attackerChar, model, targetHum, hitCfg, jumpCfg.HIT_KEY)
 				if CombatNpcAI.getAttackToken(attackerChar) ~= attackToken then
-					if conn then
-						conn:Disconnect()
+					local activeConn = conn
+					if activeConn then
+						activeConn:Disconnect()
 					end
 					return
 				end
@@ -4097,7 +4304,7 @@ local function fireNpcRangedShot(attackerChar: Model, muzzlePos: Vector3, unitDi
 		raycastParams = rayParams,
 	})
 
-	combatActionEvent:FireAllClients("NpcBulletFired", attackerChar, muzzlePos, unitDir)
+	fireNearbyClients(muzzlePos, NEARBY_RANGED_EFFECT_RANGE, attackerChar, nil, "NpcBulletFired", attackerChar, muzzlePos, unitDir)
 end
 
 -- タックル専用サーバー権威多段ヒットボックス（プレイヤー／NPC 共通・同一対象へ MULTI_HIT_INTERVAL 間隔で複数ヒット可能）
@@ -4166,13 +4373,13 @@ local function startTackleMultiHitbox(attackerPlayer: Player?, attackerChar: Mod
 			spawnDebugHitboxVisual(boxCF, hitCfg.HITBOX_SIZE)
 		end
 
-		parts = workspace:GetPartBoundsInBox(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
+		parts = collectHitPartsWithNokezoriBonus(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
 		for _, part in parts do
 			local model = part:FindFirstAncestorOfClass("Model")
 			if not model or model == attackerChar then
 				continue
 			end
-			if not attackerPlayer and not Players:GetPlayerFromCharacter(model) then
+			if not canAttackTarget(attackerPlayer, attackerChar, model) then
 				continue
 			end
 			local prevAt = lastHitAt[model]
@@ -4186,14 +4393,16 @@ local function startTackleMultiHitbox(attackerPlayer: Player?, attackerChar: Mod
 				if attackerPlayer then
 					local latestState = combatStates[attackerPlayer]
 					if not latestState or latestState.attackToken ~= attackToken then
-						if conn then
-							conn:Disconnect()
+						local activeConn = conn
+						if activeConn then
+							activeConn:Disconnect()
 						end
 						return
 					end
 				elseif CombatNpcAI.getAttackToken(attackerChar) ~= attackToken then
-					if conn then
-						conn:Disconnect()
+					local activeConn = conn
+					if activeConn then
+						activeConn:Disconnect()
 					end
 					return
 				end
@@ -4281,6 +4490,11 @@ cleanupBodySlamSession = function(attackerChar: Model, aborted: boolean)
 	if attackerState then
 		attackerState.isBodySlamming = false
 		attackerState.isGrabSuperArmor = false
+		attackerState.currentAttackEndAt = 0
+		if aborted then
+			attackerState.canChainAt = 0
+			attackerState.finishCooldownUntil = 0
+		end
 		if attackerChar.Parent then
 			attackerChar:SetAttribute("IsBodySlamming", false)
 			attackerChar:SetAttribute("IsGrabSuperArmor", false)
@@ -4369,6 +4583,13 @@ local function beginBodySlamThrow(
 		or not victimRoot:IsA("BasePart")
 		or victimHum.Health <= 0
 	then
+		if not attackerPlayer and attackerChar.Parent then
+			attackerChar:SetAttribute("IsBodySlamming", false)
+			attackerChar:SetAttribute("IsGrabSuperArmor", false)
+			setCharacterSwordVisible(attackerChar, true)
+			setCharacterShieldVisible(attackerChar, true)
+			CombatNpcAI.onNpcBodySlamFinished(attackerChar, true)
+		end
 		return
 	end
 
@@ -4448,6 +4669,25 @@ local function beginBodySlamThrow(
 
 	local attackerPrevAnchored = attackerRoot.Anchored
 	local victimPrevAnchored = victimRoot.Anchored
+	local victimPlayer = Players:GetPlayerFromCharacter(victimModel)
+	local session: ActiveBodySlamSession = {
+		token = bodySlamToken,
+		attackerPlayer = attackerPlayer,
+		attackerChar = attackerChar,
+		attackerRoot = attackerRoot,
+		attackerPrevAnchored = attackerPrevAnchored,
+		victimModel = victimModel,
+		victimPlayer = victimPlayer,
+		victimRoot = victimRoot,
+		victimPrevAnchored = victimPrevAnchored,
+		victimTrack = nil,
+		noCollisions = noCollisions,
+		conns = {},
+		impacted = false,
+		released = false,
+	}
+	activeBodySlamSessions[attackerChar] = session
+
 	victimRoot.AssemblyLinearVelocity = Vector3.zero
 	victimRoot.AssemblyAngularVelocity = Vector3.zero
 	victimRoot.CFrame = victimTargetCFrame
@@ -4460,66 +4700,53 @@ local function beginBodySlamThrow(
 	end
 
 	-- 攻撃側へボディスラム専用スーパーアーマーを付与（中断・ノックバック無効＋ダメージ半減）
-	if state then
-		state.isGrabSuperArmor = true
-		state.currentAttackEndAt = now + throwDuration
-		state.canChainAt = now + throwDuration
-		state.finishCooldownUntil = now + throwDuration + slamCfg.FINISH_COOLDOWN / FRAME_RATE
-	else
-		CombatNpcAI.onNpcBodySlamConnected(attackerChar, attackToken, throwDuration)
-	end
-	attackerChar:SetAttribute("IsGrabSuperArmor", true)
-
-	-- 被掴み側を拘束状態にし、AI・アクションを完全停止
-	local victimPlayer = Players:GetPlayerFromCharacter(victimModel)
-	local victimTrack: AnimationTrack? = nil
-	grabbedTargetToAttacker[victimModel] = attackerChar
-	victimModel:SetAttribute("IsGrabbed", true)
-	setHeartbreakState(victimModel, false)
-
-	if victimPlayer then
-		local vState = combatStates[victimPlayer]
-		if vState then
-			vState.attackToken += 1
-			vState.stunToken += 1
-			vState.dodgeToken += 1
-			clearAllCombatActionFlags(victimPlayer, victimModel, false)
-			vState.isGuardStunned = false
-			vState.guardStunEndAt = 0
-			vState.isGrabbed = true
-			vState.isStunned = true
-			vState.stunEndAt = now + victimTotalDuration
-			victimModel:SetAttribute("IsGuardStunned", false)
-			victimModel:SetAttribute("IsGrabbed", true)
-			victimModel:SetAttribute("IsStunned", true)
-			syncPlayerWeaponVisibility(victimPlayer)
-			updateMovementStats(victimPlayer)
+	local setupOk, setupErr = pcall(function()
+		if state then
+			state.isGrabSuperArmor = true
+			state.currentAttackEndAt = now + throwDuration
+			state.canChainAt = now + throwDuration
+			state.finishCooldownUntil = now + throwDuration + slamCfg.FINISH_COOLDOWN / FRAME_RATE
+		else
+			CombatNpcAI.onNpcBodySlamConnected(attackerChar, attackToken, throwDuration)
 		end
-		combatActionEvent:FireClient(victimPlayer, "BodySlamGrabbed", victimTargetCFrame, victimTotalDuration, victimArcData)
-	else
-		npcJustRecoilTokens[victimModel] = (npcJustRecoilTokens[victimModel] or 0) + 1
-		CombatNpcAI.onGrabbed(victimModel, victimTotalDuration)
-		onAutoGuardDummyStunned(victimModel, victimTotalDuration)
-		victimTrack = playNpcBodySlamVictimAnimation(victimModel, victimHum)
-	end
+		attackerChar:SetAttribute("IsGrabSuperArmor", true)
 
-	local session: ActiveBodySlamSession = {
-		token = bodySlamToken,
-		attackerPlayer = attackerPlayer,
-		attackerChar = attackerChar,
-		attackerRoot = attackerRoot,
-		attackerPrevAnchored = attackerPrevAnchored,
-		victimModel = victimModel,
-		victimPlayer = victimPlayer,
-		victimRoot = victimRoot,
-		victimPrevAnchored = victimPrevAnchored,
-		victimTrack = victimTrack,
-		noCollisions = noCollisions,
-		conns = {},
-		impacted = false,
-		released = false,
-	}
-	activeBodySlamSessions[attackerChar] = session
+		-- 被掴み側を拘束状態にし、AI・アクションを完全停止
+		grabbedTargetToAttacker[victimModel] = attackerChar
+		victimModel:SetAttribute("IsGrabbed", true)
+		setHeartbreakState(victimModel, false)
+
+		if victimPlayer then
+			local vState = combatStates[victimPlayer]
+			if vState then
+				vState.attackToken += 1
+				vState.stunToken += 1
+				vState.dodgeToken += 1
+				clearAllCombatActionFlags(victimPlayer, victimModel, false)
+				vState.isGuardStunned = false
+				vState.guardStunEndAt = 0
+				vState.isGrabbed = true
+				vState.isStunned = true
+				vState.stunEndAt = now + victimTotalDuration
+				victimModel:SetAttribute("IsGuardStunned", false)
+				victimModel:SetAttribute("IsGrabbed", true)
+				victimModel:SetAttribute("IsStunned", true)
+				syncPlayerWeaponVisibility(victimPlayer)
+				updateMovementStats(victimPlayer)
+			end
+			combatActionEvent:FireClient(victimPlayer, "BodySlamGrabbed", victimTargetCFrame, victimTotalDuration, victimArcData)
+		else
+			npcJustRecoilTokens[victimModel] = (npcJustRecoilTokens[victimModel] or 0) + 1
+			CombatNpcAI.onGrabbed(victimModel, victimTotalDuration)
+			onAutoGuardDummyStunned(victimModel, victimTotalDuration)
+			session.victimTrack = playNpcBodySlamVictimAnimation(victimModel, victimHum)
+		end
+	end)
+	if not setupOk then
+		warn(string.format("[CombatServer][BodySlam] Failed to start throw: %s", tostring(setupErr)))
+		cleanupBodySlamSession(attackerChar, true)
+		return
+	end
 
 	-- 異常終了（途中死亡・削除）時の安全クリーンアップ監視
 	table.insert(session.conns, attackerHum.Died:Connect(function()
@@ -4610,7 +4837,7 @@ local function beginBodySlamThrow(
 			end
 			applyCombatHitStaminaExchange(attackerPlayer, attackerChar, victimModel, CombatConfig.getMoveStaminaGain(slamCfg.IMPACT_HIT_KEY))
 			setHeartbreakState(victimModel, false)
-			combatActionEvent:FireAllClients("HitEffect", victimModel, impactHitCfg.DAMAGE, "Blowback", "Hit", "BodySlam")
+			fireNearbyClients(getModelWorldPosition(victimModel), NEARBY_EFFECT_RANGE, victimModel, attackerChar, "HitEffect", victimModel, impactHitCfg.DAMAGE, "Blowback", "Hit", "BodySlam")
 
 			if victimHum.Health > 0 then
 				local impactMoveHit = CombatConfig.resolveMoveHitConfig(slamCfg.IMPACT_HIT_KEY)
@@ -4643,7 +4870,9 @@ local function beginBodySlamThrow(
 					end
 				end
 				if victimPlayer then
-					local vState = combatStates[victimPlayer]
+					local resolvedVictimPlayer: Player = victimPlayer
+					combatActionEvent:FireClient(resolvedVictimPlayer, "BodySlamReleased")
+					local vState = combatStates[resolvedVictimPlayer]
 					if vState then
 						vState.isGrabbed = false
 						vState.stunToken += 1
@@ -4654,9 +4883,9 @@ local function beginBodySlamThrow(
 						vState.stunEndAt = os.clock() + victimDownDuration
 						victimModel:SetAttribute("IsGrabbed", false)
 						victimModel:SetAttribute("IsStunned", true)
-						updateMovementStats(victimPlayer)
+						updateMovementStats(resolvedVictimPlayer)
 						task.delay(victimDownDuration, function()
-							local latestV = combatStates[victimPlayer]
+							local latestV = combatStates[resolvedVictimPlayer]
 							if latestV and latestV.stunToken == downToken then
 								latestV.isStunned = false
 								latestV.isDownStun = false
@@ -4665,7 +4894,7 @@ local function beginBodySlamThrow(
 								if victimModel.Parent then
 									victimModel:SetAttribute("IsStunned", false)
 								end
-								tryResumeHeldGuard(victimPlayer)
+								tryResumeHeldGuard(resolvedVictimPlayer)
 							end
 						end)
 					end
@@ -4683,6 +4912,7 @@ local function beginBodySlamThrow(
 					victimModel:SetAttribute("IsGrabbed", false)
 				end
 				if victimPlayer then
+					combatActionEvent:FireClient(victimPlayer, "BodySlamReleased")
 					local vState = combatStates[victimPlayer]
 					if vState then
 						vState.isGrabbed = false
@@ -4692,7 +4922,7 @@ local function beginBodySlamThrow(
 		end
 
 		-- 7.2 叩きつけ地点中心の周囲巻き添え攻撃（30ダメージ＋外側へ吹っ飛び）＆地面衝撃波演出
-		combatActionEvent:FireAllClients("BodySlamImpact", attackerChar, slamCenter, slamCfg.SHOCKWAVE_RADIUS)
+		fireNearbyClients(slamCenter, NEARBY_EFFECT_RANGE, attackerChar, victimModel, "BodySlamImpact", attackerChar, slamCenter, slamCfg.SHOCKWAVE_RADIUS)
 
 		local shockwaveHitCfg = CombatConfig.getHitboxConfig(slamCfg.SHOCKWAVE_HIT_KEY)
 		local aoeParams = OverlapParams.new()
@@ -4703,6 +4933,9 @@ local function beginBodySlamThrow(
 		for _, part in aoeParts do
 			local aoeModel = part:FindFirstAncestorOfClass("Model")
 			if not aoeModel or aoeModel == attackerChar or aoeModel == victimModel or hitAoeModels[aoeModel] then
+				continue
+			end
+			if not canAttackTarget(attackerPlayer, attackerChar, aoeModel) then
 				continue
 			end
 			local aoeHum = aoeModel:FindFirstChildOfClass("Humanoid")
@@ -4805,29 +5038,7 @@ local function startBodySlamGrabHitbox(
 			spawnDebugHitboxVisual(boxCF, hitCfg.HITBOX_SIZE)
 		end
 
-		local parts = workspace:GetPartBoundsInBox(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
-		if hitKey == "Stab" and stabStartPos and stabDirXZ and not stabStoppedAtWall then
-			local stabCfg = CombatConfig.STAB_SKILL
-			local t1 = stabCfg.PHASE1_END_FRAME / FRAME_RATE
-			local t2 = stabCfg.PHASE2_END_FRAME / FRAME_RATE
-			local t3 = stabCfg.PHASE3_END_FRAME / FRAME_RATE
-			local expectedDist = 0
-			if elapsed > t1 and elapsed <= t2 then
-				expectedDist = stabCfg.PHASE2_DISTANCE * math.clamp((elapsed - t1) / math.max(1 / 240, t2 - t1), 0, 1)
-			elseif elapsed > t2 and elapsed <= t3 then
-				local a = math.clamp((elapsed - t2) / math.max(1 / 240, t3 - t2), 0, 1)
-				expectedDist = stabCfg.PHASE2_DISTANCE + stabCfg.PHASE3_DISTANCE * (1 - (1 - a) ^ 4)
-			elseif elapsed > t3 then
-				expectedDist = stabCfg.PHASE2_DISTANCE + stabCfg.PHASE3_DISTANCE
-			end
-			if expectedDist > 0 then
-				local predPos = stabStartPos + stabDirXZ * expectedDist
-				local predCF = CFrame.lookAt(predPos, predPos + stabDirXZ) * hitCfg.HITBOX_OFFSET
-				for _, p in workspace:GetPartBoundsInBox(predCF, hitCfg.HITBOX_SIZE, overlapParams) do
-					table.insert(parts, p)
-				end
-			end
-		end
+		local parts = collectHitPartsWithNokezoriBonus(boxCF, hitCfg.HITBOX_SIZE, overlapParams)
 		local checked: { [Model]: boolean } = {}
 		local bestModel: Model? = nil
 		local bestHum: Humanoid? = nil
@@ -4839,8 +5050,8 @@ local function startBodySlamGrabHitbox(
 				continue
 			end
 			checked[model] = true
-			-- NPC からの掴みはプレイヤーのみを対象とする（敵同士の掴み合いを防止）
-			if not attackerPlayer and Players:GetPlayerFromCharacter(model) == nil then
+			-- NPC からの掴みはプレイヤーのみ、ゲート通過プレイヤーの掴みは他プレイヤーを除外する
+			if not canAttackTarget(attackerPlayer, attackerChar, model) then
 				continue
 			end
 
@@ -4935,8 +5146,8 @@ local function startSmiteImpactHitbox(attackerPlayer: Player?, attackerChar: Mod
 	aoeParams.FilterType = Enum.RaycastFilterType.Exclude
 	aoeParams.FilterDescendantsInstances = { attackerChar }
 
-	-- 全クライアントへ金色衝撃波リング VFX＆重打撃 SE を配信
-	combatActionEvent:FireAllClients("SmiteImpact", attackerChar, impactCenter, impactRadius)
+	-- 周囲クライアントへ金色衝撃波リング VFX＆重打撃 SE を配信
+	fireNearbyClients(impactCenter, NEARBY_EFFECT_RANGE, attackerChar, nil, "SmiteImpact", attackerChar, impactCenter, impactRadius)
 
 	local function isTokenStillValid(): boolean
 		if not attackerChar.Parent then
@@ -4963,7 +5174,7 @@ local function startSmiteImpactHitbox(attackerPlayer: Player?, attackerChar: Mod
 			if not model or model == attackerChar or hitTargets[model] then
 				continue
 			end
-			if not attackerPlayer and not Players:GetPlayerFromCharacter(model) then
+			if not canAttackTarget(attackerPlayer, attackerChar, model) then
 				continue
 			end
 			local targetHum = model:FindFirstChildOfClass("Humanoid")
@@ -5020,43 +5231,43 @@ CombatNpcAI.init({
 	end,
 	holdTargetForBreakShot = extendTargetStunForBreakShot,
 	broadcastNpcSlash = function(npcModel: Model, step: number)
-		combatActionEvent:FireAllClients("NpcSlash", npcModel, step)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcSlash", npcModel, step)
 	end,
 	broadcastNpcDashAttack = function(npcModel: Model, dirKey: string)
-		combatActionEvent:FireAllClients("NpcDashAttack", npcModel, dirKey)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcDashAttack", npcModel, dirKey)
 	end,
 	broadcastNpcBreakShot = function(npcModel: Model)
-		combatActionEvent:FireAllClients("NpcBreakShot", npcModel)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcBreakShot", npcModel)
 	end,
 	broadcastNpcSlashSkill = function(npcModel: Model, isCancel: boolean?)
-		combatActionEvent:FireAllClients("NpcSlashSkill", npcModel, isCancel == true)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcSlashSkill", npcModel, isCancel == true)
 	end,
 	broadcastNpcTackle = function(npcModel: Model)
-		combatActionEvent:FireAllClients("NpcTackle", npcModel)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcTackle", npcModel)
 	end,
 	broadcastNpcDropKick = function(npcModel: Model)
-		combatActionEvent:FireAllClients("NpcDropKick", npcModel)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcDropKick", npcModel)
 	end,
 	broadcastNpcBlow = function(npcModel: Model)
-		combatActionEvent:FireAllClients("NpcBlow", npcModel)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcBlow", npcModel)
 	end,
 	broadcastNpcSmite = function(npcModel: Model)
-		combatActionEvent:FireAllClients("NpcSmite", npcModel)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcSmite", npcModel)
 	end,
 	broadcastNpcIchimonji = function(npcModel: Model)
-		combatActionEvent:FireAllClients("NpcIchimonji", npcModel)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcIchimonji", npcModel)
 	end,
 	broadcastNpcStab = function(npcModel: Model)
-		combatActionEvent:FireAllClients("NpcStab", npcModel)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcStab", npcModel)
 	end,
 	broadcastNpcJumpSlashStart = function(npcModel: Model)
-		combatActionEvent:FireAllClients("NpcJumpSlashStart", npcModel)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcJumpSlashStart", npcModel)
 	end,
 	broadcastNpcJumpSlashLand = function(npcModel: Model)
-		combatActionEvent:FireAllClients("NpcJumpSlashLand", npcModel)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcJumpSlashLand", npcModel)
 	end,
 	broadcastNpcDodge = function(npcModel: Model, invincibleDuration: number)
-		combatActionEvent:FireAllClients("NpcDodge", npcModel, invincibleDuration)
+		fireNearbyClients(getModelWorldPosition(npcModel), NEARBY_EFFECT_RANGE, npcModel, nil, "NpcDodge", npcModel, invincibleDuration)
 	end,
 	broadcastNpcDodgeEnd = function(npcModel: Model)
 		combatActionEvent:FireAllClients("NpcDodgeEnd", npcModel)
@@ -5121,13 +5332,13 @@ local function applyServerBulletHit(
 	local targetModel, targetHumanoid = findCharacterModelFromPart(hitPart)
 
 	if not targetModel or not targetHumanoid or targetModel == attackerChar then
-		combatActionEvent:FireAllClients("BulletHitEffect", hitPos, hitNormal, "World", nil, 0)
+		fireNearbyClients(hitPos, NEARBY_RANGED_EFFECT_RANGE, attackerChar, nil, "BulletHitEffect", hitPos, hitNormal, "World", nil, 0)
 		return
 	end
 
-	-- NPC 発射弾はプレイヤーのみダメージ対象とする（他のダミー／NPC への誤射を防止）
+	-- NPC 発射弾はプレイヤーのみ、ゲート通過プレイヤーの発射弾は他プレイヤーを除外する
 	local targetPlayer = Players:GetPlayerFromCharacter(targetModel)
-	if not attackerPlayer and not targetPlayer then
+	if not canAttackTarget(attackerPlayer, attackerChar, targetModel) then
 		return
 	end
 
@@ -5137,7 +5348,7 @@ local function applyServerBulletHit(
 
 	-- 1. 立ち上がり無敵中・ドッジ無敵中は回避扱い
 	if isTargetKnockdownInvincible(targetModel) or isTargetInvincible(targetModel) then
-		combatActionEvent:FireAllClients("BulletHitEffect", hitPos, hitNormal, "Dodged", targetModel, 0)
+		fireNearbyClients(hitPos, NEARBY_RANGED_EFFECT_RANGE, attackerChar, targetModel, "BulletHitEffect", hitPos, hitNormal, "Dodged", targetModel, 0)
 		return
 	end
 	-- 1.5. 地上ダウン維持中：RANGED_COMBAT.ALLOW_DOWN_HIT = true のため命中可（ダウン状態・無敵予約は解除しない）
@@ -5178,7 +5389,7 @@ local function applyServerBulletHit(
 			if attackerPlayer and targetModel:GetAttribute("IsCombatNPC") == true then
 				CombatNpcAI.notifyPlayerHitNpc(targetModel)
 			end
-			combatActionEvent:FireAllClients("BulletHitEffect", hitPos, hitNormal, "Blocked", targetModel, blockedDamage)
+			fireNearbyClients(hitPos, NEARBY_RANGED_EFFECT_RANGE, attackerChar, targetModel, "BulletHitEffect", hitPos, hitNormal, "Blocked", targetModel, blockedDamage)
 			return
 		end
 	end
@@ -5205,7 +5416,7 @@ local function applyServerBulletHit(
 	end
 
 	local hitKind = if isHeadshot then "Headshot" else "Hit"
-	combatActionEvent:FireAllClients("BulletHitEffect", hitPos, hitNormal, hitKind, targetModel, finalDamage)
+	fireNearbyClients(hitPos, NEARBY_RANGED_EFFECT_RANGE, attackerChar, targetModel, "BulletHitEffect", hitPos, hitNormal, hitKind, targetModel, finalDamage)
 end
 
 -- サーバー側の残弾自動回復（射撃モード限定：120F 未射撃 → 15F ごとに 1 発回復）＆実体弾スイープ衝突判定
@@ -5254,6 +5465,12 @@ RunService.Heartbeat:Connect(function(dt: number)
 		or state.isStabbing
 				or state.isKicking
 				or state.isParrying
+			if anyActionFlag and hasActiveBodySlamSession and now > (state.currentAttackEndAt + watchdogGrace + 1.0) then
+				cleanupBodySlamSession(character, true)
+				hasActiveBodySlamSession = false
+				recovered = true
+				warn(string.format("[CombatServer][Watchdog] Recovered expired body-slam session for %s", player.Name))
+			end
 			if anyActionFlag and not hasActiveBodySlamSession and now > (state.currentAttackEndAt + watchdogGrace) then
 				clearAllCombatActionFlags(player, character, true)
 				syncPlayerWeaponVisibility(player)
@@ -5455,6 +5672,7 @@ local function setupPlayer(player: Player)
 		isSmiting = false,
 		isSmiteSuperArmor = false,
 		isIchimonjiing = false,
+		isStabbing = false,
 		isBurning = false,
 		burnEndAt = 0,
 		burnToken = 0,
@@ -5473,6 +5691,8 @@ local function setupPlayer(player: Player)
 		isGuardStunned = false,
 		comboStep = 0,
 		attackToken = 0,
+		pendingRangedDashToken = 0,
+		pendingRangedDashUntil = 0,
 		stunToken = 0,
 		guardStunToken = 0,
 		dodgeToken = 0,
@@ -5835,7 +6055,7 @@ workspace.ChildAdded:Connect(function(child: Instance)
 	end
 end)
 
-combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown, requestedStep: unknown, extraArg: unknown)
+combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown, requestedStep: unknown, extraArg: unknown, arg4: unknown, arg5: unknown)
 	if typeof(action) ~= "string" then
 		return
 	end
@@ -6063,6 +6283,7 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		and state.slashDodgeCancelUntil > 0
 		and now <= state.slashDodgeCancelUntil + latencyMargin
 	local canCancelRecoilWithSkill = isSkillAction
+		and action ~= "BodySlamStart"
 		and state.isStunned
 		and state.isRecoilStunned
 		and state.skillCancelUntil > 0
@@ -6870,9 +7091,18 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		state.isAmmoRegening = false
 		syncPlayerAmmoAttributes(player, state)
 
+		local bulletExcludeList: { Instance } = { character }
+		if player:GetAttribute("InThreeLaneMatch") == true then
+			for _, otherPlayer in Players:GetPlayers() do
+				if otherPlayer ~= player and otherPlayer.Character then
+					table.insert(bulletExcludeList, otherPlayer.Character)
+				end
+			end
+		end
+
 		rayParams = RaycastParams.new()
 		rayParams.FilterType = Enum.RaycastFilterType.Exclude
-		rayParams.FilterDescendantsInstances = { character }
+		rayParams.FilterDescendantsInstances = bulletExcludeList
 		rayParams.IgnoreWater = true
 
 		table.insert(activeServerBullets, {
@@ -6888,6 +7118,124 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		for _, otherPlayer in Players:GetPlayers() do
 			if otherPlayer ~= player then
 				combatActionEvent:FireClient(otherPlayer, "BulletFired", player, validMuzzlePos, unitDir)
+			end
+		end
+		return
+	elseif action == "RangedDashShotFire" then
+		-- 射撃モード中のダッシュ攻撃（即時発射：残弾1消費・カメラ照準→銃口のパララックス補正付きマルチレイキャスト距離12studs・35ダメージ・ガード可能）
+		local rdCfg = CombatConfig.RANGED_DASH_ATTACK
+		local rangedCfg = CombatConfig.RANGED_COMBAT
+		local hitCfg = CombatConfig.getHitboxConfig(rdCfg.HIT_KEY)
+		local attackerRoot = character:FindFirstChild("HumanoidRootPart")
+
+		if not state.isRangedMode then
+			return
+		end
+		if state.isStunned or state.isGuardStunned or state.isSlashing or state.isKicking or state.isParrying or state.isGuarding then
+			return
+		end
+		if not state.isDodging and now > state.dodgeEndAt + latencyMargin + 0.15 then
+			return
+		end
+		if state.ammo < 1 then
+			return
+		end
+		if not attackerRoot or not attackerRoot:IsA("BasePart") then
+			return
+		end
+
+		state.ammo -= 1
+		state.lastShotTime = now
+		state.rangedIdleTime = 0
+		state.ammoRegenAccum = 0
+		state.isAmmoRegening = false
+		syncPlayerAmmoAttributes(player, state)
+
+		local muzzlePos: Vector3
+		if typeof(requestedStep) == "Vector3" and (requestedStep - attackerRoot.Position).Magnitude <= rangedCfg.MAX_MUZZLE_ORIGIN_OFFSET then
+			muzzlePos = requestedStep
+		else
+			muzzlePos = attackerRoot.CFrame:PointToWorldSpace(rangedCfg.FALLBACK_MUZZLE_OFFSET)
+		end
+
+		local unitAimDir: Vector3
+		if typeof(arg4) == "Vector3" and arg4.Magnitude > 1e-4 then
+			unitAimDir = arg4.Unit
+		else
+			unitAimDir = attackerRoot.CFrame.LookVector
+		end
+
+		-- カメラ位置→銃口位置のパララックス（ズレ）を通常射撃と同じレイキャストで補正
+		local rayParams = RaycastParams.new()
+		rayParams.FilterType = Enum.RaycastFilterType.Exclude
+		rayParams.FilterDescendantsInstances = { character }
+		rayParams.IgnoreWater = true
+
+		local range = rdCfg.RANGE
+		local baseDir: Vector3
+		if typeof(extraArg) == "Vector3" and (extraArg - attackerRoot.Position).Magnitude <= 30 then
+			local camOrigin = extraArg
+			local camToMuzzleDist = math.max(0, (muzzlePos - camOrigin):Dot(unitAimDir))
+			local maxCamRayDist = camToMuzzleDist + range
+			local camHit = workspace:Raycast(camOrigin, unitAimDir * maxCamRayDist, rayParams)
+			local aimTarget = if camHit then camHit.Position else (camOrigin + unitAimDir * maxCamRayDist)
+			local rawShotDir = aimTarget - muzzlePos
+			if rawShotDir.Magnitude <= 1e-4 or rawShotDir.Unit:Dot(unitAimDir) < 0.2 then
+				baseDir = unitAimDir
+			else
+				baseDir = rawShotDir.Unit
+			end
+		else
+			baseDir = unitAimDir
+		end
+
+		-- 照準方向を中心にショットガン風の 3×3 マルチレイキャストで距離 12 studs 判定（見た目と誤差最小＆横ダッシュでも当てやすい）
+		local baseCF = CFrame.lookAt(muzzlePos, muzzlePos + baseDir)
+		local rightVec = baseCF.RightVector
+		local upVec = baseCF.UpVector
+		local tanX = math.tan(math.rad(10))
+		local tanY = math.tan(math.rad(7))
+		local spreadOffsets = {
+			{ 0, 0 },
+			{ -tanX * 0.5, 0 },
+			{ tanX * 0.5, 0 },
+			{ 0, -tanY * 0.5 },
+			{ 0, tanY * 0.5 },
+			{ -tanX, -tanY },
+			{ tanX, -tanY },
+			{ -tanX, tanY },
+			{ tanX, tanY },
+		}
+
+		local hitTargets: { [Model]: boolean } = {}
+		for _, off in spreadOffsets do
+			local rayDir = (baseDir + rightVec * off[1] + upVec * off[2]).Unit
+			local hitResult = workspace:Raycast(muzzlePos, rayDir * range, rayParams)
+			if not hitResult or not hitResult.Instance then
+				continue
+			end
+			local model = hitResult.Instance:FindFirstAncestorOfClass("Model")
+			if not model or model == character or hitTargets[model] then
+				continue
+			end
+			if not canAttackTarget(player, character, model) then
+				continue
+			end
+			local targetHum = model:FindFirstChildOfClass("Humanoid")
+			if not targetHum or targetHum.Health <= 0 then
+				continue
+			end
+			hitTargets[model] = true
+			applyHitToTarget(player, character, model, targetHum, hitCfg, rdCfg.HIT_KEY)
+		end
+
+		local rangeSq = NEARBY_RANGED_EFFECT_RANGE * NEARBY_RANGED_EFFECT_RANGE
+		for _, otherPlayer in Players:GetPlayers() do
+			if otherPlayer ~= player then
+				local oPos = getModelWorldPosition(otherPlayer.Character)
+				if oPos and ((oPos - muzzlePos).Magnitude ^ 2 <= rangeSq) then
+					combatActionEvent:FireClient(otherPlayer, "RangedDashFire", player, muzzlePos, baseDir)
+				end
 			end
 		end
 		return
@@ -7300,24 +7648,13 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		end
 
 		canCancelDodge = state.isDodging
-		local waitingHitDelay = state.skillCancelUntil > 0 and now + latencyMargin < state.skillCancelStartAt
-		canCancelAttack = (
-			(state.isSlashing or state.isJumpSlashing)
-			and state.skillCancelUntil > 0
-			and now + latencyMargin >= state.skillCancelStartAt
-			and now <= state.skillCancelUntil + latencyMargin
-		) or (
-			state.isSlashing
-			and not waitingHitDelay
-			and state.slashSkillCancelUntil > 0
-			and now + latencyMargin >= state.slashSkillCancelStartAt
-			and now <= state.slashSkillCancelUntil + latencyMargin
-		)
+		-- スラムは剣撃キャンセル（および弾かれキャンセル）不可（ニュートラル／ドッジキャンセルのみ可）
+		canCancelAttack = false
 
-		if (state.isSlashing or state.isJumpSlashing) and not canCancelAttack and not canCancelDodge then
+		if (state.isSlashing or state.isJumpSlashing) and not canCancelDodge then
 			return
 		end
-		if not canCancelAttack and not canCancelRecoilWithSkill and not canCancelDodge and now + latencyMargin < state.finishCooldownUntil then
+		if not canCancelDodge and now + latencyMargin < state.finishCooldownUntil then
 			return
 		end
 
@@ -8213,6 +8550,9 @@ combatActionEvent.OnServerEvent:Connect(function(player: Player, action: unknown
 		end
 
 		local targetModel = requestedStep
+		if not canAttackTarget(player, character, targetModel) then
+			return
+		end
 		if not isHeartbreakValidForBreakShot(targetModel) then
 			return
 		end

@@ -49,7 +49,32 @@ local activeBundle: CharacterLocomotionBundle? = nil
 local currentAnimName: string? = nil
 local currentAnimSpeed: number = 0
 local isJumping: boolean = false
+local jumpStartedAt: number = 0
+local staleBlockStartAt: number? = nil
 local stateChangedConn: RBXScriptConnection? = nil
+
+local function clearStaleCombatFlags(character: Model)
+	if localPlayer:GetAttribute("IsDashing") == true then
+		localPlayer:SetAttribute("IsDashing", false)
+	end
+	for _, attr in {
+		"IsSlashing",
+		"IsJumpSlashing",
+		"IsTackling",
+		"IsTacklePostWalking",
+		"IsDropKicking",
+		"IsBodySlamming",
+		"IsGrabbed",
+		"IsKicking",
+		"IsParrying",
+		"IsStunned",
+		"IsGuardStunned",
+	} do
+		if character:GetAttribute(attr) == true then
+			character:SetAttribute(attr, false)
+		end
+	end
+end
 
 --------------------------------------------------------------------------------
 -- ヘルパー関数
@@ -270,6 +295,7 @@ local function bindCharacter(character: Model)
 			end
 
 			isJumping = true
+			jumpStartedAt = os.clock()
 			stopCurrentMovementAnim(JUMP_FADE_TIME)
 
 			local jumpEntry = bundle.tracks.Jump
@@ -324,16 +350,47 @@ RunService.RenderStepped:Connect(function()
 
 	-- 攻撃・蹴り・ドッジ・硬直中などは移動/ジャンプモーションを停止
 	if isCombatActionBlockingMovement(character, humanoid) then
-		stopCurrentMovementAnim(JUMP_FADE_TIME)
-		if isJumping then
-			isJumping = false
-			stopJumpAnim(JUMP_FADE_TIME)
+		-- フェイルセーフ: クライアント側のアクション／硬直が終了しているのに属性フラグだけ 0.25 秒以上残っている場合は自動解除
+		local isLocalActionActiveFn = (shared :: any).CombatIsLocalActionActive
+		local canCheckStale = humanoid.Health > 0
+			and not humanoid.Sit
+			and not humanoid.PlatformStand
+			and humanoid.WalkSpeed > 0.01
+			and localPlayer:GetAttribute("IsLoggedIn") == true
+			and typeof(isLocalActionActiveFn) == "function"
+			and not (isLocalActionActiveFn :: () -> boolean)()
+		if canCheckStale then
+			local now = os.clock()
+			if staleBlockStartAt == nil then
+				staleBlockStartAt = now
+			elseif now - (staleBlockStartAt :: number) >= 0.25 then
+				clearStaleCombatFlags(character)
+				staleBlockStartAt = nil
+			end
+		else
+			staleBlockStartAt = nil
 		end
-		return
+
+		if isCombatActionBlockingMovement(character, humanoid) then
+			stopCurrentMovementAnim(JUMP_FADE_TIME)
+			if isJumping then
+				isJumping = false
+				stopJumpAnim(JUMP_FADE_TIME)
+			end
+			return
+		end
+	else
+		staleBlockStartAt = nil
 	end
 
+	-- 着地イベント取りこぼし対策: ジャンプ開始から 0.15 秒以上経過して地面に接地していたら isJumping を解除
 	if isJumping then
-		return
+		if humanoid.FloorMaterial ~= Enum.Material.Air and (os.clock() - jumpStartedAt) >= 0.15 then
+			isJumping = false
+			stopJumpAnim(JUMP_FADE_TIME)
+		else
+			return
+		end
 	end
 
 	local camera = Workspace.CurrentCamera

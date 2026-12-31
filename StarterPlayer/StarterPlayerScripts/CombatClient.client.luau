@@ -365,6 +365,33 @@ local queuedLandingDodge = false
 local activeJumpSlash: LocalJumpSlashState? = nil
 local serverGroundAoeHandles: { [string]: GroundAoeTelegraph.TelegraphHandle } = {}
 
+type PreInputAction = {
+	kind: "Attack" | "Skill" | "Dodge" | "StanceSwitch",
+	skillName: string?,
+	dodgeDirXZ: Vector3?,
+	dodgeDirKey: string?,
+	fromDoubleTap: boolean?,
+	doubleTapKey: Enum.KeyCode?,
+	targetMode: ("melee" | "range")?,
+	queuedAt: number,
+}
+
+local preInputBuffer: PreInputAction? = nil
+local inputState: { [string]: any } = {
+	stanceSwitchUntil = 0,
+	stanceSwitchPrevJumpEnabled = nil :: boolean?,
+	pendingStanceSwitchMode = nil :: ("melee" | "range")?,
+	wasdLastReleasedAt = {} :: { [Enum.KeyCode]: number },
+	activeDoubleTapSprintKey = nil :: Enum.KeyCode?,
+}
+
+function inputState.isMovementKeyCode(keyCode: Enum.KeyCode): boolean
+	return keyCode == Enum.KeyCode.W
+		or keyCode == Enum.KeyCode.A
+		or keyCode == Enum.KeyCode.S
+		or keyCode == Enum.KeyCode.D
+end
+
 localPlayer:SetAttribute("IsDashing", false)
 localPlayer:SetAttribute("IsSprinting", false)
 localPlayer:SetAttribute("IsSmiting", false)
@@ -373,7 +400,7 @@ if localPlayer:GetAttribute("BreakShotSlitWidthScale") == nil then
 end
 
 local function isRightClickHeld(): boolean
-	return isRightMouseDown or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+	return isRightMouseDown or inputState.isTouchRightDown == true or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
 end
 
 local function isMeleeCameraMode(): boolean
@@ -409,6 +436,9 @@ local function isDodgeKeyCode(keyCode: Enum.KeyCode): boolean
 end
 
 local function isDodgeKeyDown(): boolean
+	if inputState.isTouchDodgeDown == true then
+		return true
+	end
 	if UserInputService:GetFocusedTextBox() then
 		return false
 	end
@@ -417,14 +447,39 @@ local function isDodgeKeyDown(): boolean
 		or UserInputService:IsKeyDown(Enum.KeyCode.Q)
 end
 
-local function isAnyMovementKeyDown(): boolean
+local function isDodgeOrDoubleTapKeyDown(): boolean
 	if UserInputService:GetFocusedTextBox() then
 		return false
 	end
-	return UserInputService:IsKeyDown(Enum.KeyCode.W)
-		or UserInputService:IsKeyDown(Enum.KeyCode.A)
-		or UserInputService:IsKeyDown(Enum.KeyCode.S)
-		or UserInputService:IsKeyDown(Enum.KeyCode.D)
+	if isDodgeKeyDown() then
+		return true
+	end
+	if inputState.activeDoubleTapSprintKey ~= nil then
+		return UserInputService:IsKeyDown(Enum.KeyCode.W)
+			or UserInputService:IsKeyDown(Enum.KeyCode.A)
+			or UserInputService:IsKeyDown(Enum.KeyCode.S)
+			or UserInputService:IsKeyDown(Enum.KeyCode.D)
+	end
+	return false
+end
+
+local function isAnyMovementKeyDown(): boolean
+	if not UserInputService:GetFocusedTextBox() then
+		if
+			UserInputService:IsKeyDown(Enum.KeyCode.W)
+			or UserInputService:IsKeyDown(Enum.KeyCode.A)
+			or UserInputService:IsKeyDown(Enum.KeyCode.S)
+			or UserInputService:IsKeyDown(Enum.KeyCode.D)
+		then
+			return true
+		end
+	end
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.MoveDirection.Magnitude > 0.05 then
+		return true
+	end
+	return false
 end
 
 local function getOrCreateAnimator(humanoid: Humanoid): Animator
@@ -501,7 +556,7 @@ local function loadLocalCharacterTracks(character: Model)
 	local gunShieldStanceTrack = loadTrack(animator, CombatConfig.GUN_SHIELD_STANCE.ANIMATION_ID, Enum.AnimationPriority.Action2, true)
 
 	local dodgeTracks: { [string]: AnimationTrack } = {}
-	for dirKey, animId in CombatConfig.DODGE_SETTINGS.ANIMATION_IDS do
+	for dirKey, animId in pairs(CombatConfig.DODGE_SETTINGS.ANIMATION_IDS :: { [string]: string }) do
 		local track = loadTrack(animator, animId, Enum.AnimationPriority.Action3, false)
 		if track then
 			dodgeTracks[dirKey] = track
@@ -1032,6 +1087,88 @@ local function canPlayLocalGunShieldStance(now: number): boolean
 	return true
 end
 
+function inputState.clearStanceSwitchLock(restoreJump: boolean)
+	inputState.stanceSwitchUntil = 0
+	if restoreJump and inputState.stanceSwitchPrevJumpEnabled ~= nil then
+		local prev = inputState.stanceSwitchPrevJumpEnabled :: boolean
+		inputState.stanceSwitchPrevJumpEnabled = nil
+		local character = localPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid and humanoid.Parent and humanoid.Health > 0 and not activeLunge and not activeTackle and not isLocalBodySlamming and not isLocalBlowing and not smiteState.active and not ichimonji.active and not stab.active then
+			humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, prev)
+		end
+	elseif not restoreJump then
+		inputState.stanceSwitchPrevJumpEnabled = nil
+	end
+end
+
+function inputState.startStanceSwitchLock(now: number)
+	local lockFrames = CombatConfig.INPUT_SETTINGS.STANCE_SWITCH_LOCK_FRAMES
+	inputState.stanceSwitchUntil = now + lockFrames / FRAME_RATE
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.Health > 0 then
+		if inputState.stanceSwitchPrevJumpEnabled == nil then
+			inputState.stanceSwitchPrevJumpEnabled = humanoid:GetStateEnabled(Enum.HumanoidStateType.Jumping)
+		end
+		humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+	end
+end
+
+-- 現在の全硬直のうち最も遅い終了時刻を返す（スキル／ダッシュ時は構え移行隙を除外可能）
+function inputState.getActiveLockEndTime(now: number, excludeStanceLock: boolean?): number
+	local maxEnd = 0
+	if localAttackEndTime > maxEnd then
+		maxEnd = localAttackEndTime
+	end
+	if localFinishCooldownUntil > maxEnd then
+		maxEnd = localFinishCooldownUntil
+	end
+	if localDodgeEndTime > maxEnd then
+		maxEnd = localDodgeEndTime
+	end
+	if localStunnedUntil > maxEnd then
+		maxEnd = localStunnedUntil
+	end
+	if localGuardStunnedUntil > maxEnd then
+		maxEnd = localGuardStunnedUntil
+	end
+	if not excludeStanceLock and inputState.stanceSwitchUntil > maxEnd then
+		maxEnd = inputState.stanceSwitchUntil
+	end
+	if activeLunge then
+		local lungeEnd = activeLunge.startTime + activeLunge.lockDuration
+		if lungeEnd > maxEnd then
+			maxEnd = lungeEnd
+		end
+	end
+	if activeTackle then
+		local tackleEnd = activeTackle.postWalkEndTime
+		if tackleEnd > maxEnd then
+			maxEnd = tackleEnd
+		end
+	end
+	return maxEnd
+end
+
+-- 硬直終了（0F）に対して -10F 以内なら先行入力として記録（最後の入力で上書き）
+function inputState.tryBufferPreInput(action: PreInputAction, now: number, excludeStanceLock: boolean?): boolean
+	if activeJumpSlash ~= nil or isLocalGrabbed or burn.active ~= nil or isLocalBodySlamming or isLocalBlowing or smiteState.active or ichimonji.active or stab.active then
+		return false
+	end
+	local lockEnd = inputState.getActiveLockEndTime(now, excludeStanceLock)
+	if lockEnd <= now then
+		return false
+	end
+	local windowSec = CombatConfig.INPUT_SETTINGS.PRE_INPUT_WINDOW_FRAMES / FRAME_RATE
+	if (lockEnd - now) <= windowSec then
+		action.queuedAt = now
+		preInputBuffer = action
+		return true
+	end
+	return false
+end
+
 -- クライアント側（ネットワークオーナー）での即時押し戻し・放物線吹っ飛び／浮かし・叩きつけ（着地後バウンド対応）
 local function applyLocalPushback(
 	directionXZ: Vector3,
@@ -1078,6 +1215,24 @@ local function applyLocalPushback(
 	oldAtt = rootPart:FindFirstChild("LocalPushbackAttachment")
 	if oldAtt then
 		oldAtt:Destroy()
+	end
+	for _, child in rootPart:GetChildren() do
+		if
+			child:IsA("LinearVelocity")
+			and (
+				child.Name == "SlashLungeVelocity"
+				or child.Name == "JumpBoostVelocity"
+				or child.Name == "TackleMoveVelocity"
+				or child.Name == "StabMoveVelocity"
+				or child.Name == "SmiteJumpVelocity"
+			)
+		then
+			child:Destroy()
+		end
+	end
+	do
+		local curV = rootPart.AssemblyLinearVelocity
+		rootPart.AssemblyLinearVelocity = Vector3.new(0, curV.Y, 0)
 	end
 
 	flat = Vector3.new(directionXZ.X, 0, directionXZ.Z)
@@ -1141,18 +1296,18 @@ local function applyLocalPushback(
 	end
 
 	-- 放物線（吹っ飛び／浮かし）または叩きつけ（空中落下→着地後バウンド）
-	att = Instance.new("Attachment")
-	att.Name = "LocalPushbackAttachment"
-	att.Parent = rootPart
+	local vecAtt = Instance.new("Attachment")
+	vecAtt.Name = "LocalPushbackAttachment"
+	vecAtt.Parent = rootPart
 
-	lv = Instance.new("LinearVelocity")
-	lv.Name = "LocalPushbackVelocity"
-	lv.Attachment0 = att
-	lv.RelativeTo = Enum.ActuatorRelativeTo.World
-	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
-	lv.MaxForce = 100000
-	lv.VectorVelocity = Vector3.zero
-	lv.Parent = rootPart
+	local vecLv = Instance.new("LinearVelocity")
+	vecLv.Name = "LocalPushbackVelocity"
+	vecLv.Attachment0 = vecAtt
+	vecLv.RelativeTo = Enum.ActuatorRelativeTo.World
+	vecLv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+	vecLv.MaxForce = 100000
+	vecLv.VectorVelocity = Vector3.zero
+	vecLv.Parent = rootPart
 
 	local slamDef = CombatConfig.SLAM_DEFAULTS
 	local maxFallSec = slamDef.MAX_FALL_FRAMES / FRAME_RATE
@@ -1174,13 +1329,13 @@ local function applyLocalPushback(
 			humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
 		end
 		local initVel = Vector3.new(horizVel.X, vy0, horizVel.Z)
-		lv.VectorVelocity = initVel
+		vecLv.VectorVelocity = initVel
 		;(rootPart :: BasePart).AssemblyLinearVelocity = initVel
 	end
 
 	if phase == "SlamFall" then
 		local fallVel = Vector3.new(0, -slamDef.DOWN_SPEED, 0)
-		lv.VectorVelocity = fallVel
+		vecLv.VectorVelocity = fallVel
 		;(rootPart :: BasePart).AssemblyLinearVelocity = fallVel
 	else
 		beginArcPhase()
@@ -1190,7 +1345,7 @@ local function applyLocalPushback(
 	end
 
 	localPushbackConn = RunService.Stepped:Connect(function()
-		if localPushbackToken ~= myToken or not rootPart or not rootPart.Parent or (rootPart :: BasePart).Anchored or not lv.Parent then
+		if localPushbackToken ~= myToken or not rootPart or not rootPart.Parent or (rootPart :: BasePart).Anchored or not vecLv.Parent then
 			cleanupLocalPushback(false)
 			return
 		end
@@ -1201,7 +1356,7 @@ local function applyLocalPushback(
 			if landed or elapsed >= maxFallSec then
 				beginArcPhase()
 			else
-				lv.VectorVelocity = Vector3.new(0, -slamDef.DOWN_SPEED, 0)
+				vecLv.VectorVelocity = Vector3.new(0, -slamDef.DOWN_SPEED, 0)
 			end
 			return
 		end
@@ -1224,7 +1379,7 @@ local function applyLocalPushback(
 		local vy = if safeHeight > 0
 			then (4 * safeHeight / duration) * (1 - 2 * (elapsed / duration))
 			else (rootPart :: BasePart).AssemblyLinearVelocity.Y
-		lv.VectorVelocity = Vector3.new(horizVel.X, vy, horizVel.Z)
+		vecLv.VectorVelocity = Vector3.new(horizVel.X, vy, horizVel.Z)
 	end)
 end
 
@@ -1269,6 +1424,24 @@ local function applyLocalStaggerWalk(directionXZ: Vector3)
 	oldAtt = rootPart:FindFirstChild("LocalPushbackAttachment")
 	if oldAtt then
 		oldAtt:Destroy()
+	end
+	for _, child in rootPart:GetChildren() do
+		if
+			child:IsA("LinearVelocity")
+			and (
+				child.Name == "SlashLungeVelocity"
+				or child.Name == "JumpBoostVelocity"
+				or child.Name == "TackleMoveVelocity"
+				or child.Name == "StabMoveVelocity"
+				or child.Name == "SmiteJumpVelocity"
+			)
+		then
+			child:Destroy()
+		end
+	end
+	do
+		local curV = rootPart.AssemblyLinearVelocity
+		rootPart.AssemblyLinearVelocity = Vector3.new(0, curV.Y, 0)
 	end
 
 	att = Instance.new("Attachment")
@@ -1389,7 +1562,7 @@ local function tryTransitionToSprint(dodgeDirKey: string?, wasdHeldContinuously:
 	if not (wasdHeldContinuously or isAnyMovementKeyDown()) then
 		return false
 	end
-	if not isDodgeKeyDown() then
+	if not isDodgeOrDoubleTapKeyDown() then
 		return false
 	end
 	if isLocalGuarding or isSniperCameraMode() or not canUseCombatInput() then
@@ -1641,6 +1814,10 @@ local function clampLungeStepForTargets(character: Model, rootPart: BasePart, di
 end
 
 local function startLocalLunge(character: Model, params: LungeParams, startTime: number)
+	local nowCheck = os.clock()
+	if nowCheck < localStunnedUntil or nowCheck < localGuardStunnedUntil or knockdown.active then
+		return
+	end
 	local prevJumpEnabled: boolean? = nil
 	local rootPart: Instance?
 	local humanoid: Humanoid?
@@ -2160,7 +2337,7 @@ local function playKickHeartEffect(targetModel: Model)
 	stroke.Transparency = 0
 	stroke.Parent = heartLabel
 
-	entry = {
+	local newEntry: HeartEffectEntry = {
 		model = targetModel,
 		attachment = attachment,
 		billboard = billboard,
@@ -2173,11 +2350,12 @@ local function playKickHeartEffect(targetModel: Model)
 		isFading = false,
 		attrConn = nil,
 	}
-	activeHearts[targetModel] = entry
+	entry = newEntry
+	activeHearts[targetModel] = newEntry
 
 	-- ハートブレイクが追撃・ブレイクショット・死亡で解除された場合は即座にハートを消す
-	entry.attrConn = targetModel:GetAttributeChangedSignal("IsHeartbreak"):Connect(function()
-		if targetModel:GetAttribute("IsHeartbreak") ~= true and activeHearts[targetModel] == entry then
+	newEntry.attrConn = targetModel:GetAttributeChangedSignal("IsHeartbreak"):Connect(function()
+		if targetModel:GetAttribute("IsHeartbreak") ~= true and activeHearts[targetModel] == newEntry then
 			destroyHeartEffect(targetModel)
 		end
 	end)
@@ -2664,6 +2842,11 @@ local function onLocalCharacterAdded(character: Model)
 	localJustGuardForceSlashUntil = 0
 	localDodgeEndTime = 0
 	localDodgeCooldownUntil = 0
+	preInputBuffer = nil
+	inputState.pendingStanceSwitchMode = nil
+	inputState.clearStanceSwitchLock(false)
+	table.clear(inputState.wasdLastReleasedAt)
+	inputState.activeDoubleTapSprintKey = nil
 	localSlashDodgeCancelStartAt = 0
 	localSlashDodgeCancelUntil = 0
 	localSlashSkillCancelStartAt = 0
@@ -2958,6 +3141,13 @@ local function stopLocalBodySlam(restoreMovement: boolean)
 
 	finishLocalBodySlamArc(false)
 	if not isLocalBodySlamming then
+		if restoreMovement and humanoid and humanoid.Parent and humanoid.Health > 0 then
+			humanoid.AutoRotate = bodySlamPrevAutoRotate
+			humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, bodySlamPrevJumpEnabled)
+			if os.clock() >= localStunnedUntil and os.clock() >= localGuardStunnedUntil and not isLocalGrabbed then
+				humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
+			end
+		end
 		return
 	end
 	isLocalBodySlamming = false
@@ -4579,7 +4769,25 @@ local function computeDodgeDirectionAndKey(character: Model): (Vector3, string)
 		moveRight -= 1
 	end
 
-	-- 方向キー（W/A/S/D）無入力のドッジは後方へステップ
+	-- タッチデバイス等（WASD無入力）では Humanoid.MoveDirection から移動方向を算出
+	if moveForward == 0 and moveRight == 0 then
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			local moveDir = humanoid.MoveDirection
+			local flatMove = Vector3.new(moveDir.X, 0, moveDir.Z)
+			if flatMove.Magnitude > 0.05 then
+				local unitMove = flatMove.Unit
+				local dotForward = unitMove:Dot(forwardXZ)
+				local dotRight = unitMove:Dot(rightXZ)
+				local dirKey = if math.abs(dotForward) >= math.abs(dotRight)
+					then (if dotForward >= 0 then "Forward" else "Backward")
+					else (if dotRight < 0 then "Left" else "Right")
+				return unitMove, dirKey
+			end
+		end
+	end
+
+	-- 方向キー（W/A/S/D）およびスティック無入力のドッジは後方へステップ
 	if moveForward == 0 and moveRight == 0 then
 		return -forwardXZ, "Backward"
 	end
@@ -4627,11 +4835,17 @@ local function executeLocalDodge(isUkemi: boolean?, fallbackDirXZ: Vector3?, fal
 	local now = os.clock()
 	local ukemiMode = (isUkemi == true)
 	local isSlashCancel = if ukemiMode then false else canCancelSlashIntoDodge(now)
+	if isSniperCameraMode() then
+		return
+	end
 	if isLocalSprinting or activeJumpSlash then
 		return
 	end
 	if now < localDodgeEndTime or now < localDodgeCooldownUntil then
 		return
+	end
+	if now < inputState.stanceSwitchUntil then
+		inputState.clearStanceSwitchLock(true)
 	end
 	if not ukemiMode and not isSlashCancel and (now < localAttackEndTime or isLocalKicking or activeLunge) then
 		return
@@ -4661,6 +4875,44 @@ local function executeLocalDodge(isUkemi: boolean?, fallbackDirXZ: Vector3?, fal
 	if not isAnyMovementKeyDown() and fallbackDirXZ and fallbackDirKey then
 		stepDirXZ = fallbackDirXZ
 		dirKey = fallbackDirKey
+	end
+	-- 前ダッシュ時は肩越しカメラのズレを補正し、画面中央（照準）の先へ自然に向かう（最大15°まで）
+	if dirKey == "Forward" then
+		local camera = workspace.CurrentCamera
+		local rootPart = character:FindFirstChild("HumanoidRootPart")
+		if camera and rootPart and rootPart:IsA("BasePart") then
+			local baseFlat = Vector3.new(stepDirXZ.X, 0, stepDirXZ.Z)
+			if baseFlat.Magnitude > 1e-4 then
+				baseFlat = baseFlat.Unit
+				local vpCenter = camera.ViewportSize * 0.5
+				local centerRay = camera:ViewportPointToRay(vpCenter.X, vpCenter.Y)
+				local aimOrigin = centerRay.Origin
+				local aimDir = centerRay.Direction.Unit
+				local camToRootDist = math.max(0, (rootPart.Position - aimOrigin):Dot(aimDir))
+				local rayParams = RaycastParams.new()
+				rayParams.FilterType = Enum.RaycastFilterType.Exclude
+				rayParams.FilterDescendantsInstances = { character, camera }
+				rayParams.IgnoreWater = true
+				local hitRes = workspace:Raycast(aimOrigin, aimDir * (camToRootDist + 60.0), rayParams)
+				local targetDist = if hitRes
+					then math.max(camToRootDist + 12.0, (hitRes.Position - aimOrigin).Magnitude)
+					else (camToRootDist + 32.0)
+				local targetPt = aimOrigin + aimDir * targetDist
+				local rawXZ = Vector3.new(targetPt.X - rootPart.Position.X, 0, targetPt.Z - rootPart.Position.Z)
+				if rawXZ.Magnitude > 1e-4 then
+					local desiredXZ = rawXZ.Unit
+					local maxAngle = math.rad(15)
+					local angle = math.acos(math.clamp(baseFlat:Dot(desiredXZ), -1, 1))
+					if angle > maxAngle and angle > 1e-4 then
+						local blended = baseFlat:Lerp(desiredXZ, maxAngle / angle)
+						stepDirXZ = if blended.Magnitude > 1e-4 then blended.Unit else baseFlat
+					else
+						stepDirXZ = desiredXZ
+					end
+					rootPart.CFrame = CFrame.lookAt(rootPart.Position, rootPart.Position + stepDirXZ)
+				end
+			end
+		end
 	end
 
 	if isSlashCancel or ukemiMode then
@@ -4713,6 +4965,7 @@ local function executeLocalDodge(isUkemi: boolean?, fallbackDirXZ: Vector3?, fal
 	localDodgeEndTime = now + dodgeDuration
 	localDodgeCooldownUntil = now + dodgeCfg.COOLDOWN / FRAME_RATE
 	localPlayer:SetAttribute("IsDashing", true)
+	inputState.clearStaleActionAttributes(character, false, ukemiMode)
 
 	-- 方向に応じたスタイリッシュなドッジモーションを再生
 	local bundle = localBundle
@@ -5148,12 +5401,14 @@ local function computeLocalMuzzlePosition(character: Model): Vector3
 	if shieldPart and #offsets > 0 then
 		local idx = ((localBarrelIndex - 1) % #offsets) + 1
 		localBarrelIndex = (idx % #offsets) + 1
-		return shieldPart.CFrame:PointToWorldSpace(offsets[idx])
+		local worldPos: Vector3 = shieldPart.CFrame:PointToWorldSpace(offsets[idx])
+		return worldPos
 	end
 
 	rootPart = character:FindFirstChild("HumanoidRootPart")
 	if rootPart and rootPart:IsA("BasePart") then
-		return rootPart.CFrame:PointToWorldSpace(rangedCfg.FALLBACK_MUZZLE_OFFSET)
+		local worldPos: Vector3 = rootPart.CFrame:PointToWorldSpace(rangedCfg.FALLBACK_MUZZLE_OFFSET)
+		return worldPos
 	end
 	return Vector3.zero
 end
@@ -5163,7 +5418,7 @@ local function computeRandomSpreadAimDirection(character: Model, muzzlePos: Vect
 	local rangedCfg = CombatConfig.RANGED_COMBAT
 	local camera = workspace.CurrentCamera
 	local halfRect: Vector2
-	local crosshairApi = _G.Crosshair or shared.Crosshair
+	local crosshairApi: any = (_G :: any).Crosshair or (shared :: any).Crosshair
 	local modeCfg = if isSniperCameraMode() then rangedCfg.SPREAD.sniper else rangedCfg.SPREAD.range
 	local viewportCenter: Vector2
 	local offsetX: number
@@ -5183,7 +5438,7 @@ local function computeRandomSpreadAimDirection(character: Model, muzzlePos: Vect
 	end
 
 	if crosshairApi and typeof(crosshairApi.GetSpreadRectHalfSizePx) == "function" then
-		halfRect = crosshairApi:GetSpreadRectHalfSizePx()
+		halfRect = (crosshairApi.GetSpreadRectHalfSizePx :: (any) -> Vector2)(crosshairApi)
 	else
 		halfRect = Vector2.new(modeCfg.MIN_HALF_PX, modeCfg.MIN_HALF_PX)
 	end
@@ -5269,20 +5524,368 @@ local function tryFireLocalShot(now: number)
 	spawnMuzzleFlash(muzzlePos, shotDir)
 	playCombatSound("GunShot", character)
 
-	crosshairApi = _G.Crosshair or shared.Crosshair
+	crosshairApi = (_G :: any).Crosshair or (shared :: any).Crosshair
 	if crosshairApi and typeof(crosshairApi.AddShotSpread) == "function" then
-		crosshairApi:AddShotSpread(modeName)
+		(crosshairApi.AddShotSpread :: (any, string) -> ())(crosshairApi, modeName)
 	end
 
-	camApi = _G.CameraController or shared.CameraController
+	camApi = (_G :: any).CameraController or (shared :: any).CameraController
 	if camApi and typeof(camApi.AddRecoil) == "function" then
 		recoilScale = if modeName == "sniper" then recoilCfg.SNIPER_MULTIPLIER else 1.0
 		pitchDeg = (recoilCfg.PITCH_MIN_DEG + math.random() * (recoilCfg.PITCH_MAX_DEG - recoilCfg.PITCH_MIN_DEG)) * recoilScale
 		yawDeg = ((math.random() * 2 - 1) * recoilCfg.YAW_MAX_DEG) * recoilScale
-		camApi.AddRecoil(math.rad(pitchDeg), math.rad(yawDeg))
+		;(camApi.AddRecoil :: (number, number) -> ())(math.rad(pitchDeg), math.rad(yawDeg))
 	end
 
 	combatActionEvent:FireServer("FireShot", muzzlePos, shotDir)
+end
+
+inputState.rangedDashToken = 0
+
+function inputState.spawnRangedDashChargeVfx(character: Model, durationSec: number)
+	local rootPart = character:FindFirstChild("HumanoidRootPart")
+	if not rootPart or not rootPart:IsA("BasePart") then
+		return
+	end
+	local muzzlePos = computeLocalMuzzlePosition(character)
+	local localOffset = rootPart.CFrame:PointToObjectSpace(muzzlePos)
+
+	local att = Instance.new("Attachment")
+	att.Name = "RangedDashChargeAttachment"
+	att.Position = localOffset
+	att.Parent = rootPart
+
+	local light = Instance.new("PointLight")
+	light.Color = Color3.fromRGB(255, 195, 70)
+	light.Brightness = 3.2
+	light.Range = 11
+	light.Parent = att
+
+	local rdCfg = CombatConfig.RANGED_DASH_ATTACK
+	local chargeSpeed = rdCfg.ANIM_PLAYBACK_SPEED or 2.0
+	local chargeFlame = Instance.new("ParticleEmitter")
+	chargeFlame.Name = "ChargeFlame"
+	chargeFlame.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 255, 225)),
+		ColorSequenceKeypoint.new(0.45, Color3.fromRGB(255, 185, 50)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 95, 20)),
+	})
+	chargeFlame.LightEmission = 0.95
+	chargeFlame.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1.3),
+		NumberSequenceKeypoint.new(1, 0.15),
+	})
+	chargeFlame.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.25),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	chargeFlame.Lifetime = NumberRange.new(0.10 / chargeSpeed, 0.18 / chargeSpeed)
+	chargeFlame.Rate = 120 * chargeSpeed
+	chargeFlame.Speed = NumberRange.new(2 * chargeSpeed, 6 * chargeSpeed)
+	chargeFlame.SpreadAngle = Vector2.new(180, 180)
+	chargeFlame.Parent = att
+
+	local chargeSparks = Instance.new("ParticleEmitter")
+	chargeSparks.Name = "ChargeSparks"
+	chargeSparks.Color = ColorSequence.new(Color3.fromRGB(255, 240, 160), Color3.fromRGB(255, 140, 30))
+	chargeSparks.LightEmission = 1
+	chargeSparks.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.28),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	chargeSparks.Lifetime = NumberRange.new(0.10, 0.16)
+	chargeSparks.Rate = 90
+	chargeSparks.Speed = NumberRange.new(5, 11)
+	chargeSparks.SpreadAngle = Vector2.new(180, 180)
+	chargeSparks.Parent = att
+
+	task.delay(durationSec, function()
+		chargeFlame.Enabled = false
+		chargeSparks.Enabled = false
+		light.Brightness = 0
+		Debris:AddItem(att, 0.25)
+	end)
+end
+
+function inputState.spawnRangedDashBlastVfx(_character: Model?, muzzlePos: Vector3, aimDir: Vector3)
+	local rdCfg = CombatConfig.RANGED_DASH_ATTACK
+	local dir = if aimDir.Magnitude > 1e-4 then aimDir.Unit else Vector3.new(0, 0, -1)
+	local range = rdCfg.RANGE
+	local travelSec = rdCfg.BLAST_DURATION
+	local endPos = muzzlePos + dir * range
+	local startCF = CFrame.lookAt(muzzlePos, muzzlePos + dir)
+
+	local container = Instance.new("Part")
+	container.Name = "RangedDashBlastProjectile"
+	container.Shape = Enum.PartType.Ball
+	container.Size = Vector3.new(1.3, 1.3, 2.2)
+	container.CFrame = startCF
+	container.Anchored = true
+	container.CanCollide = false
+	container.CanTouch = false
+	container.CanQuery = false
+	container.CastShadow = false
+	container.Material = Enum.Material.Neon
+	container.Color = Color3.fromRGB(255, 255, 235)
+	container.Transparency = 0.05
+	container.Parent = workspace
+
+	-- 外殻の黄色〜オレンジ炎オーラ
+	local outerAura = Instance.new("Part")
+	outerAura.Name = "BlastOuterAura"
+	outerAura.Shape = Enum.PartType.Ball
+	outerAura.Size = Vector3.new(2.2, 2.2, 3.2)
+	outerAura.CFrame = startCF * CFrame.new(0, 0, 0.4)
+	outerAura.Anchored = true
+	outerAura.CanCollide = false
+	outerAura.CanTouch = false
+	outerAura.CanQuery = false
+	outerAura.CastShadow = false
+	outerAura.Material = Enum.Material.Neon
+	outerAura.Color = Color3.fromRGB(255, 145, 30)
+	outerAura.Transparency = 0.35
+	outerAura.Parent = container
+
+	local light = Instance.new("PointLight")
+	light.Color = Color3.fromRGB(255, 190, 75)
+	light.Brightness = 4.5
+	light.Range = 16
+	light.Parent = container
+
+	-- 後方へ吹き出す炎・黒煙・スパーク用の向き付きアタッチメント（+Z が後方なので Back 面から噴射）
+	local backAtt = Instance.new("Attachment")
+	backAtt.Position = Vector3.new(0, 0, 0.5)
+	backAtt.Parent = container
+
+	local flameEmitter = Instance.new("ParticleEmitter")
+	flameEmitter.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 255, 220)),
+		ColorSequenceKeypoint.new(0.35, Color3.fromRGB(255, 200, 55)),
+		ColorSequenceKeypoint.new(0.75, Color3.fromRGB(255, 105, 15)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(190, 45, 10)),
+	})
+	flameEmitter.LightEmission = 0.9
+	flameEmitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1.4),
+		NumberSequenceKeypoint.new(0.4, 1.8),
+		NumberSequenceKeypoint.new(1, 0.1),
+	})
+	flameEmitter.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.1),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	flameEmitter.EmissionDirection = Enum.NormalId.Back
+	flameEmitter.SpreadAngle = Vector2.new(22, 22)
+	flameEmitter.Lifetime = NumberRange.new(0.14, 0.24)
+	flameEmitter.Rate = 200
+	flameEmitter.Speed = NumberRange.new(14, 28)
+	flameEmitter.Parent = backAtt
+
+	local smokeEmitter = Instance.new("ParticleEmitter")
+	smokeEmitter.Color = ColorSequence.new(Color3.fromRGB(70, 70, 75), Color3.fromRGB(35, 35, 40))
+	smokeEmitter.LightEmission = 0
+	smokeEmitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1.5),
+		NumberSequenceKeypoint.new(1, 2.6),
+	})
+	smokeEmitter.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.52),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	smokeEmitter.EmissionDirection = Enum.NormalId.Back
+	smokeEmitter.SpreadAngle = Vector2.new(26, 26)
+	smokeEmitter.Lifetime = NumberRange.new(0.18, 0.30)
+	smokeEmitter.Rate = 95
+	smokeEmitter.Speed = NumberRange.new(8, 16)
+	smokeEmitter.Parent = backAtt
+
+	local sparkLineEmitter = Instance.new("ParticleEmitter")
+	sparkLineEmitter.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 250, 195)),
+		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 180, 45)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 95, 10)),
+	})
+	sparkLineEmitter.LightEmission = 1
+	sparkLineEmitter.Orientation = Enum.ParticleOrientation.VelocityParallel
+	sparkLineEmitter.Squash = NumberSequence.new(1.8)
+	sparkLineEmitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.24),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	sparkLineEmitter.EmissionDirection = Enum.NormalId.Back
+	sparkLineEmitter.SpreadAngle = Vector2.new(24, 24)
+	sparkLineEmitter.Lifetime = NumberRange.new(0.14, 0.25)
+	sparkLineEmitter.Rate = 280
+	sparkLineEmitter.Speed = NumberRange.new(26, 48)
+	sparkLineEmitter.Parent = backAtt
+
+	local dotSparkEmitter = Instance.new("ParticleEmitter")
+	dotSparkEmitter.Color = ColorSequence.new(Color3.fromRGB(255, 240, 160), Color3.fromRGB(255, 130, 25))
+	dotSparkEmitter.LightEmission = 1
+	dotSparkEmitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.22),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	dotSparkEmitter.EmissionDirection = Enum.NormalId.Back
+	dotSparkEmitter.SpreadAngle = Vector2.new(28, 28)
+	dotSparkEmitter.Lifetime = NumberRange.new(0.12, 0.24)
+	dotSparkEmitter.Rate = 180
+	dotSparkEmitter.Speed = NumberRange.new(18, 36)
+	dotSparkEmitter.Parent = backAtt
+
+	flameEmitter:Emit(18)
+	sparkLineEmitter:Emit(28)
+	dotSparkEmitter:Emit(18)
+
+	local startT = os.clock()
+	local conn: RBXScriptConnection? = nil
+	conn = RunService.RenderStepped:Connect(function()
+		local elapsed = os.clock() - startT
+		local alpha = math.clamp(elapsed / travelSec, 0, 1)
+		local pos = muzzlePos:Lerp(endPos, alpha)
+		local cf = CFrame.lookAt(pos, pos + dir)
+		container.CFrame = cf
+		outerAura.CFrame = cf * CFrame.new(0, 0, 0.4)
+		if alpha >= 1 then
+			if conn then
+				conn:Disconnect()
+				conn = nil
+			end
+			flameEmitter:Emit(16)
+			sparkLineEmitter:Emit(24)
+			smokeEmitter:Emit(10)
+			flameEmitter.Enabled = false
+			smokeEmitter.Enabled = false
+			sparkLineEmitter.Enabled = false
+			dotSparkEmitter.Enabled = false
+			TweenService:Create(container, TweenInfo.new(0.09, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Transparency = 1,
+				Size = Vector3.new(2.0, 2.0, 2.8),
+			}):Play()
+			TweenService:Create(outerAura, TweenInfo.new(0.09, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Transparency = 1,
+				Size = Vector3.new(3.2, 3.2, 3.8),
+			}):Play()
+			TweenService:Create(light, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Brightness = 0,
+			}):Play()
+			Debris:AddItem(container, 0.38)
+		end
+	end)
+end
+
+function inputState.executeLocalRangedDashShot(now: number)
+	local rdCfg = CombatConfig.RANGED_DASH_ATTACK
+	local rangedCfg = CombatConfig.RANGED_COMBAT
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local ammoAttr = localPlayer:GetAttribute("Ammo")
+	local currentAmmo = if typeof(ammoAttr) == "number" then ammoAttr else rangedCfg.MAX_AMMO
+	local windupSec = rdCfg.WINDUP_FRAMES / FRAME_RATE
+	local totalDuration = (rdCfg.WINDUP_FRAMES + rdCfg.RECOVERY_FRAMES) / FRAME_RATE
+
+	if not isGunShieldCameraMode() then
+		return
+	end
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
+		return
+	end
+	if not character or not humanoid or humanoid.Health <= 0 then
+		return
+	end
+	if isLocalGuarding or now < localFinishCooldownUntil or now < localStunnedUntil or now < localGuardStunnedUntil then
+		return
+	end
+	if currentAmmo < 1 then
+		return
+	end
+
+	-- ダッシュ（ドッジ）の移動・無敵・アニメーションは止めずそのまま継続する
+	inputState.rangedDashToken += 1
+	local myToken = inputState.rangedDashToken
+
+	localLastShotTime = now
+	localFinishCooldownUntil = now + totalDuration + rdCfg.COOLDOWN / FRAME_RATE
+
+	local function fireShotNow()
+		if inputState.rangedDashToken ~= myToken then
+			return
+		end
+		local curChar = localPlayer.Character
+		local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
+		if not curChar or not curHum or curHum.Health <= 0 then
+			return
+		end
+		if os.clock() < localStunnedUntil or os.clock() < localGuardStunnedUntil then
+			return
+		end
+		if not isGunShieldCameraMode() or localPlayer:GetAttribute("IsLoggedIn") ~= true then
+			return
+		end
+
+		local muzzlePos = computeLocalMuzzlePosition(curChar)
+		local camera = workspace.CurrentCamera
+		local curRoot = curChar:FindFirstChild("HumanoidRootPart")
+		local aimOrigin: Vector3
+		local aimDir: Vector3
+		local tanHalfX = rdCfg.REF_HALF_WIDTH / rdCfg.REF_DISTANCE
+		local tanHalfY = rdCfg.REF_HALF_HEIGHT / rdCfg.REF_DISTANCE
+		local modeName: "range" | "sniper" = if isSniperCameraMode() then "sniper" else "range"
+		local crosshairApi: any = (_G :: any).Crosshair or (shared :: any).Crosshair
+
+		if camera then
+			local viewportCenter = camera.ViewportSize * 0.5
+			local centerRay = camera:ViewportPointToRay(viewportCenter.X, viewportCenter.Y)
+			aimOrigin = centerRay.Origin
+			aimDir = centerRay.Direction.Unit
+		else
+			aimOrigin = if curRoot and curRoot:IsA("BasePart") then curRoot.Position else muzzlePos
+			aimDir = if curRoot and curRoot:IsA("BasePart") then curRoot.CFrame.LookVector else Vector3.new(0, 0, -1)
+		end
+
+		-- カメラ位置→銃口位置のパララックス（ズレ）を通常射撃と同じレイキャストで補正
+		local camToMuzzleDist = math.max(0, (muzzlePos - aimOrigin):Dot(aimDir))
+		local maxCamRayDist = camToMuzzleDist + rdCfg.RANGE
+		local camRayParams = RaycastParams.new()
+		camRayParams.FilterType = Enum.RaycastFilterType.Exclude
+		camRayParams.FilterDescendantsInstances = if camera then { curChar, camera } else { curChar }
+		camRayParams.IgnoreWater = true
+		local camHit = workspace:Raycast(aimOrigin, aimDir * maxCamRayDist, camRayParams)
+		local targetPoint = if camHit then camHit.Position else (aimOrigin + aimDir * maxCamRayDist)
+
+		local rawBlastDir = targetPoint - muzzlePos
+		local blastDir: Vector3
+		if rawBlastDir.Magnitude <= 1e-4 or rawBlastDir.Unit:Dot(aimDir) < 0.2 then
+			blastDir = aimDir
+		else
+			blastDir = rawBlastDir.Unit
+		end
+
+		combatActionEvent:FireServer("RangedDashShotFire", muzzlePos, aimOrigin, aimDir, Vector2.new(tanHalfX, tanHalfY))
+
+		-- 図のようなエフェクトを纏った弾を発射（12studs先までエフェクトのみ飛翔）
+		inputState.spawnRangedDashBlastVfx(curChar, muzzlePos, blastDir)
+		playCombatSound("GunShot", curChar, -0.15)
+
+		if crosshairApi and typeof(crosshairApi.AddShotSpread) == "function" then
+			(crosshairApi.AddShotSpread :: (any, string) -> ())(crosshairApi, modeName)
+		end
+
+		local camApi: any = (_G :: any).CameraController or (shared :: any).CameraController
+		if camApi and typeof(camApi.AddRecoil) == "function" then
+			local recoilCfg = rangedCfg.RECOIL
+			local recoilScale = (if modeName == "sniper" then recoilCfg.SNIPER_MULTIPLIER else 1.0) * 1.5
+			local pitchDeg = recoilCfg.PITCH_MAX_DEG * recoilScale
+			;(camApi.AddRecoil :: (number, number) -> ())(math.rad(pitchDeg), 0)
+		end
+	end
+
+	if windupSec <= 0 then
+		fireShotNow()
+	else
+		inputState.spawnRangedDashChargeVfx(character, windupSec)
+		task.delay(windupSec, fireShotNow)
+	end
 end
 
 --------------------------------------------------------------------------------
@@ -5839,7 +6442,12 @@ local function canExecuteLocalBodySlam(now: number): (boolean, boolean, boolean,
 	if not rootPart or not rootPart:IsA("BasePart") then
 		return false, false, false, false
 	end
-	return evaluateLocalSkillActivation(now, isBodySlamSkillReady(now), true)
+	local ok, canCancelAttack, canCancelRecoil, canCancelDodge = evaluateLocalSkillActivation(now, isBodySlamSkillReady(now), true)
+	-- スラムは剣撃キャンセル（および弾かれキャンセル）で発動不可（ニュートラル／ドッジキャンセルのみ可）
+	if not ok or canCancelAttack or canCancelRecoil then
+		return false, false, false, false
+	end
+	return true, false, false, canCancelDodge
 end
 
 -- 格闘投げ技スキル「ボディスラム（Gキー）」：剣＋盾を即時非表示にし掴みモーションを再生してサーバーへ要求
@@ -5854,7 +6462,6 @@ local function executeLocalBodySlam(now: number)
 	local faceDir = Vector3.new(0, 0, -1)
 
 	if not ok or not character or not humanoid or not rootPart or not rootPart:IsA("BasePart") then
-		tryQueueLocalSkillCancel("BodySlam", now, isBodySlamSkillReady(now))
 		return
 	end
 	queuedSkillAction = nil
@@ -6500,215 +7107,467 @@ function stab.execute(now: number)
 	combatActionEvent:FireServer("StabStart")
 end
 
-UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
-	if gameProcessed then
+function inputState.executeLocalStanceSwitch(targetMode: "melee" | "range", now: number, skipSwitchLock: boolean?)
+	local currentMode = localPlayer:GetAttribute("CameraMode")
+	if currentMode == targetMode then
+		return
+	end
+	local camApi: any = (shared :: any).CameraController or (_G :: any).CameraController
+	if camApi and typeof(camApi.SetMode) == "function" then
+		if camApi.State then
+			camApi.State.IsAiming = false
+		end
+		(camApi.SetMode :: (string) -> ())(targetMode)
+	else
+		localPlayer:SetAttribute("CameraMode", targetMode)
+	end
+	-- サーバー側へ即座に RangedModeStart / RangedModeEnd を同期（ダッシュ切替直後のダッシュ攻撃を確実に通す）
+	syncLocalRangedModeState()
+	if not skipSwitchLock then
+		inputState.startStanceSwitchLock(now)
+	end
+end
+
+function inputState.executePreInputAction(action: PreInputAction, now: number)
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not character or not humanoid or humanoid.Health <= 0 then
+		return
+	end
+	if burn.active ~= nil or isLocalGrabbed then
 		return
 	end
 
-	-- 右クリック長押し状態は被弾硬直中でもサーバーへ伝えておき、硬直解除フレームで遅延なくガード復帰できるようにする
-	-- ※ 射撃 (range) / 狙撃 (sniper) カメラモード時は CameraController 側の狙撃ズーム専用とし、盾ガード・蹴りは無効化する
-	if input.UserInputType == Enum.UserInputType.MouseButton2 then
-		if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
-			return
+	local kind = action.kind
+	if kind == "Dodge" then
+		if action.fromDoubleTap and isAnyMovementKeyDown() then
+			inputState.activeDoubleTapSprintKey = action.doubleTapKey
 		end
-		if not isMeleeCameraMode() or burn.active ~= nil then
-			return
+		executeLocalDodge(false, action.dodgeDirXZ, action.dodgeDirKey)
+	elseif kind == "Attack" then
+		if isGunShieldCameraMode() then
+			isLeftMouseDown = inputState.isTouchLeftDown == true or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+			tryFireLocalShot(now)
+		elseif isMeleeCameraMode() then
+			handleLocalAttackInput()
 		end
-		isRightMouseDown = true
-		queuedLandingDodge = false
-		if isLocalSprinting then
-			stopLocalSprint(true)
-		end
-		if queuedNextAttack == "Slash" then
-			queuedNextAttack = nil
-		end
-		if knockdown.active and os.clock() < localStunnedUntil and (knockdown.phase == "Down" or knockdown.phase == "Getup") then
-			knockdown.bufferAction("Guard", nil)
-			return
-		end
-		if canUseCombatInput() and not activeLunge and not activeTackle and not isLocalBodySlamming and not isLocalBlowing and not smiteState.active and not ichimonji.active and not isLocalGrabbed and os.clock() >= localAttackEndTime and os.clock() >= localDodgeEndTime then
-			setLocalGuardState(true)
-		else
-			combatActionEvent:FireServer("GuardStart")
-		end
-		return
-	end
-
-	if isDodgeKeyCode(input.KeyCode) then
-		if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
-			return
-		end
-		if activeTackle ~= nil or isLocalBodySlamming or isLocalBlowing or smiteState.active or ichimonji.active or stab.active or burn.active ~= nil or isLocalGrabbed then
-			return
-		end
-		local now = os.clock()
-		-- 吹っ飛び／浮かし・ダウン中のドッジ入力：空中は着地瞬間受け身判定、着地直後 4F も受け身判定、以降は起き上がり先行予約
-		if knockdown.active and now < localStunnedUntil then
-			local kdCfg = CombatConfig.KNOCKDOWN_SETTINGS
-			if knockdown.phase == "Airborne" then
-				knockdown.lastUkemiPressAt = now
-			elseif
-				knockdown.phase == "Down"
-				and knockdown.canUkemi
-				and knockdown.landedAt > 0
-				and (now - knockdown.landedAt) <= (kdCfg.UKEMI_POST_LAND_WINDOW / FRAME_RATE)
-			then
-				if not knockdown.tryUkemiDodge(now) then
-					knockdown.bufferAction("Dodge", nil)
-				end
-			else
-				knockdown.bufferAction("Dodge", nil)
-			end
-			return
-		end
-		if canUseCombatInput() or canCancelSlashIntoDodge(now) then
-			local character = localPlayer.Character
-			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-			local rootPart = character and character:FindFirstChild("HumanoidRootPart")
-			if character and humanoid and rootPart and rootPart:IsA("BasePart") and isCharacterAirborne(humanoid) then
-				-- ジャンプ上昇中はダッシュを受け付けない。降下中は着地後にダッシュするよう予約する
-				if activeJumpSlash or queuedJumpSlash or isLocalSprinting then
-					return
-				end
-				if rootPart.AssemblyLinearVelocity.Y > 0 then
-					return
-				end
-				queuedLandingDodge = true
-				queuedLandingSlash3 = false
-				return
-			end
-			executeLocalDodge()
-		end
-		return
-	end
-
-	if input.KeyCode == Enum.KeyCode.E or input.KeyCode == Enum.KeyCode.R then
-		if UserInputService:GetFocusedTextBox() or burn.active ~= nil then
-			return
-		end
+	elseif kind == "Skill" then
 		if isMeleeCameraMode() then
-			local slotAttr = if input.KeyCode == Enum.KeyCode.E then "EquippedSkillE" else "EquippedSkillR"
-			local equippedSkill = localPlayer:GetAttribute(slotAttr)
-			local now = os.clock()
-			if knockdown.active and now < localStunnedUntil and (knockdown.phase == "Down" or knockdown.phase == "Getup") then
-				if typeof(equippedSkill) == "string" then
-					knockdown.bufferAction("Skill", equippedSkill)
-				end
-				return
-			end
-			if equippedSkill == "SlashSkill" then
+			local skillName = action.skillName
+			if skillName == "SlashSkill" then
 				executeLocalSlashSkill(now)
-			elseif equippedSkill == "Tackle" then
+			elseif skillName == "Tackle" then
 				executeLocalTackle(now)
-			elseif equippedSkill == "BodySlam" then
+			elseif skillName == "BodySlam" then
 				executeLocalBodySlam(now)
-			elseif equippedSkill == "Blow" then
+			elseif skillName == "Blow" then
 				executeLocalBlow(now)
-			elseif equippedSkill == "Smite" then
+			elseif skillName == "Smite" then
 				smiteApi.execute(now)
-			elseif equippedSkill == "Ichimonji" then
+			elseif skillName == "Ichimonji" then
 				ichimonji.execute(now)
-			elseif equippedSkill == "Stab" then
+			elseif skillName == "Stab" then
 				stab.execute(now)
 			end
 		end
+	elseif kind == "StanceSwitch" then
+		if action.targetMode then
+			inputState.executeLocalStanceSwitch(action.targetMode, now)
+		end
+	end
+end
+
+shared.CombatRequestStanceSwitch = function(targetMode: "melee" | "range")
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
 		return
 	end
-
-	if input.UserInputType == Enum.UserInputType.MouseButton1 then
-		local now = os.clock()
-		if isLocalBodySlamming or isLocalBlowing or smiteState.active or ichimonji.active or stab.active or burn.active ~= nil or isLocalGrabbed then
+	local currentMode = localPlayer:GetAttribute("CameraMode")
+	local isBlocked = (
+		burn.active ~= nil
+		or isLocalGrabbed
+		or activeJumpSlash ~= nil
+		or isLocalBodySlamming
+		or isLocalBlowing
+		or smiteState.active
+		or ichimonji.active
+		or stab.active
+		or not canUseCombatInput()
+	)
+	local now = os.clock()
+	local isPureDodging = (
+		burn.active == nil
+		and not isLocalGrabbed
+		and activeJumpSlash == nil
+		and not isLocalBodySlamming
+		and not isLocalBlowing
+		and not smiteState.active
+		and not ichimonji.active
+		and not stab.active
+		and activeLunge ~= nil
+		and activeLunge.isDodge == true
+		and now >= localStunnedUntil
+		and now >= localGuardStunnedUntil
+	)
+	if isPureDodging then
+		inputState.pendingStanceSwitchMode = nil
+		if currentMode == targetMode then
 			return
 		end
-		-- ダウン中・起き上がり無敵中の左クリック：起き上がり最短攻撃／射撃として最終入力を予約
-		if knockdown.active and now < localStunnedUntil and (knockdown.phase == "Down" or knockdown.phase == "Getup") then
-			knockdown.bufferAction("Attack", nil)
-			return
-		end
-		-- タックル走行中に左クリックするとドロップキックへ派生（後隙歩き中は入力無効）
-		if activeTackle then
-			if activeTackle.phase == "Running" and isMeleeCameraMode() then
-				executeLocalDropKick(now)
-			end
-			return
-		end
-		if isGunShieldCameraMode() then
-			if localPlayer:GetAttribute("IsLoggedIn") == true and not GuiService.MenuIsOpen then
-				isLeftMouseDown = true
-				tryFireLocalShot(now)
-			end
-			return
-		end
-		if isMeleeCameraMode() and canExecuteLocalParry(now) then
-			executeLocalParry(now)
-			return
-		end
-	end
-
-	if not canUseCombatInput() then
+		-- ダッシュ中は移動を継続したまま構え移行ロック無しで即切替する
+		inputState.executeLocalStanceSwitch(targetMode, now, true)
 		return
 	end
+	if not isBlocked and inputState.getActiveLockEndTime(now, true) <= now then
+		inputState.pendingStanceSwitchMode = nil
+		if currentMode == targetMode then
+			return
+		end
+		inputState.executeLocalStanceSwitch(targetMode, now)
+		return
+	end
+	-- 全ての硬直中は他の先行入力（preInputBuffer）と分離した専用枠に保存（現在モードと同じ指定なら予約解除）
+	if currentMode == targetMode then
+		inputState.pendingStanceSwitchMode = nil
+		return
+	end
+	inputState.pendingStanceSwitchMode = targetMode
+end
 
-	if input.UserInputType == Enum.UserInputType.MouseButton1 then
-		local now = os.clock()
-		if not isMeleeCameraMode() or burn.active ~= nil then
-			return
-		end
-		-- ドッジ（ダッシュ）中に攻撃ボタンを押すと方向別のダッシュ攻撃へ即座に派生する
-		if activeLunge and activeLunge.isDodge then
-			executeLocalDashAttack(activeLunge.dodgeDirKey or "Forward", now)
-			return
-		end
-		if now < localDodgeEndTime then
-			return
-		end
-		if activeJumpSlash then
-			return
-		end
-		-- 飛び回し蹴り等の怯み誘発技の後硬直中にブレイクショット条件を満たしている場合は、空中分岐より優先して即キャンセル発動する
-		if
-			localBreakShotCancelStartAt > 0
-			and now >= localBreakShotCancelStartAt
-			and now <= localBreakShotCancelUntil
-			and findBreakShotTarget() ~= nil
+inputState.isTouchLeftDown = false
+inputState.isTouchRightDown = false
+inputState.isTouchDodgeDown = false
+
+function inputState.clearStaleActionAttributes(character: Model, clearDashing: boolean?, clearStunned: boolean?)
+	if clearDashing then
+		localPlayer:SetAttribute("IsDashing", false)
+	end
+	character:SetAttribute("IsSlashing", false)
+	character:SetAttribute("IsJumpSlashing", false)
+	character:SetAttribute("IsTackling", false)
+	character:SetAttribute("IsTacklePostWalking", false)
+	character:SetAttribute("IsDropKicking", false)
+	character:SetAttribute("IsBodySlamming", false)
+	character:SetAttribute("IsKicking", false)
+	character:SetAttribute("IsParrying", false)
+	if clearStunned then
+		character:SetAttribute("IsStunned", false)
+		character:SetAttribute("IsGuardStunned", false)
+		character:SetAttribute("IsGrabbed", false)
+	end
+end
+
+shared.CombatIsLocalActionActive = function(): boolean
+	local now = os.clock()
+	return (activeLunge ~= nil and activeLunge.isDodge)
+		or activeTackle ~= nil
+		or activeJumpSlash ~= nil
+		or isLocalBodySlamming
+		or isLocalBlowing
+		or smiteState.active
+		or ichimonji.active
+		or stab.active
+		or isLocalGrabbed
+		or isLocalKicking
+		or now < localAttackEndTime
+		or now < localDodgeEndTime
+		or now < localStunnedUntil
+		or now < localGuardStunnedUntil
+end
+
+function inputState.handleMouseButton2Began()
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
+		return
+	end
+	if not isMeleeCameraMode() or burn.active ~= nil then
+		return
+	end
+	isRightMouseDown = true
+	queuedLandingDodge = false
+	if isLocalSprinting then
+		stopLocalSprint(true)
+	end
+	if queuedNextAttack == "Slash" then
+		queuedNextAttack = nil
+	end
+	if knockdown.active and os.clock() < localStunnedUntil and (knockdown.phase == "Down" or knockdown.phase == "Getup") then
+		knockdown.bufferAction("Guard", nil)
+		return
+	end
+	if canUseCombatInput() and not activeLunge and not activeTackle and not isLocalBodySlamming and not isLocalBlowing and not smiteState.active and not ichimonji.active and not isLocalGrabbed and os.clock() >= localAttackEndTime and os.clock() >= localDodgeEndTime then
+		setLocalGuardState(true)
+	else
+		combatActionEvent:FireServer("GuardStart")
+	end
+end
+
+function inputState.handleMouseButton2Ended()
+	local wasDown = isRightMouseDown
+	isRightMouseDown = false
+	if queuedNextAttack == "Kick" or queuedNextAttack == "MmaKick" or queuedNextAttack == "SpinKick" then
+		queuedNextAttack = nil
+	end
+	if isLocalGuarding then
+		setLocalGuardState(false)
+	elseif wasDown then
+		combatActionEvent:FireServer("GuardEnd")
+	end
+end
+
+function inputState.handleDodgeInputBegan()
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
+		return
+	end
+	if isSniperCameraMode() then
+		return
+	end
+	local now = os.clock()
+	-- 吹っ飛び／浮かし・ダウン中のドッジ入力：空中は着地瞬間受け身判定、着地直後 4F も受け身判定、以降は残り10F以内のみ先行入力
+	if knockdown.active and now < localStunnedUntil then
+		local kdCfg = CombatConfig.KNOCKDOWN_SETTINGS
+		if knockdown.phase == "Airborne" then
+			knockdown.lastUkemiPressAt = now
+		elseif
+			knockdown.phase == "Down"
+			and knockdown.canUkemi
+			and knockdown.landedAt > 0
+			and (now - knockdown.landedAt) <= (kdCfg.UKEMI_POST_LAND_WINDOW / FRAME_RATE)
 		then
-			handleLocalAttackInput()
-			return
+			if not knockdown.tryUkemiDodge(now) then
+				local dodgeEntry: PreInputAction = { kind = "Dodge", queuedAt = now }
+				local character = localPlayer.Character
+				if character then
+					local dirXZ, dirKey = computeDodgeDirectionAndKey(character)
+					dodgeEntry.dodgeDirXZ = dirXZ
+					dodgeEntry.dodgeDirKey = dirKey
+				end
+				inputState.tryBufferPreInput(dodgeEntry, now, true)
+			end
+		else
+			local dodgeEntry: PreInputAction = { kind = "Dodge", queuedAt = now }
+			local character = localPlayer.Character
+			if character then
+				local dirXZ, dirKey = computeDodgeDirectionAndKey(character)
+				dodgeEntry.dodgeDirXZ = dirXZ
+				dodgeEntry.dodgeDirKey = dirKey
+			end
+			inputState.tryBufferPreInput(dodgeEntry, now, true)
 		end
-		-- ジャンプ中（空中）の左クリック分岐：
-		-- ・上昇中：通常ジャンプ軌道のまま頂点から「ジャンプ斬り」を発動予約
-		-- ・下降中：着地直後に 3 連斬りの 3 発目（回転水平斬り）を発動予約
+		return
+	end
+	if activeTackle ~= nil or isLocalBodySlamming or isLocalBlowing or smiteState.active or ichimonji.active or stab.active or burn.active ~= nil or isLocalGrabbed then
+		local dodgeEntry: PreInputAction = { kind = "Dodge", queuedAt = now }
+		local character = localPlayer.Character
+		if character then
+			local dirXZ, dirKey = computeDodgeDirectionAndKey(character)
+			dodgeEntry.dodgeDirXZ = dirXZ
+			dodgeEntry.dodgeDirKey = dirKey
+		end
+		inputState.tryBufferPreInput(dodgeEntry, now, true)
+		return
+	end
+	if canUseCombatInput() or canCancelSlashIntoDodge(now) or now < inputState.stanceSwitchUntil then
 		local character = localPlayer.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local rootPart = character and character:FindFirstChild("HumanoidRootPart")
 		if character and humanoid and rootPart and rootPart:IsA("BasePart") and isCharacterAirborne(humanoid) then
-			if now < localFinishCooldownUntil then
+			-- ジャンプ上昇中はダッシュを受け付けない。降下中は着地後にダッシュするよう予約する
+			if activeJumpSlash or queuedJumpSlash or isLocalSprinting then
 				return
 			end
-			if isLocalSprinting then
-				stopLocalSprint(true)
+			if rootPart.AssemblyLinearVelocity.Y > 0 then
+				return
 			end
-			local vy = rootPart.AssemblyLinearVelocity.Y
-			if vy > 0 then
-				queuedJumpSlash = true
-				queuedLandingSlash3 = false
-				queuedLandingDodge = false
+			queuedLandingDodge = true
+			queuedLandingSlash3 = false
+			return
+		end
+		executeLocalDodge()
+	else
+		local dodgeEntry: PreInputAction = { kind = "Dodge", queuedAt = now }
+		local character = localPlayer.Character
+		if character then
+			local dirXZ, dirKey = computeDodgeDirectionAndKey(character)
+			dodgeEntry.dodgeDirXZ = dirXZ
+			dodgeEntry.dodgeDirKey = dirKey
+		end
+		inputState.tryBufferPreInput(dodgeEntry, now, true)
+	end
+end
+
+function inputState.handleDodgeInputEnded()
+	if isLocalSprinting and not isDodgeOrDoubleTapKeyDown() then
+		stopLocalSprint(true)
+	end
+end
+
+function inputState.handleSkillInputBegan(slotAttr: "EquippedSkillE" | "EquippedSkillR")
+	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
+		return
+	end
+	if UserInputService:GetFocusedTextBox() or burn.active ~= nil then
+		return
+	end
+	if isMeleeCameraMode() then
+		local equippedSkill = localPlayer:GetAttribute(slotAttr)
+		local now = os.clock()
+		if typeof(equippedSkill) ~= "string" then
+			return
+		end
+		if knockdown.active and now < localStunnedUntil then
+			inputState.tryBufferPreInput({
+				kind = "Skill",
+				skillName = equippedSkill,
+				queuedAt = now,
+			}, now, true)
+			return
+		end
+		if now < inputState.stanceSwitchUntil then
+			inputState.clearStanceSwitchLock(true)
+		end
+		if equippedSkill == "SlashSkill" then
+			executeLocalSlashSkill(now)
+		elseif equippedSkill == "Tackle" then
+			executeLocalTackle(now)
+		elseif equippedSkill == "BodySlam" then
+			executeLocalBodySlam(now)
+		elseif equippedSkill == "Blow" then
+			executeLocalBlow(now)
+		elseif equippedSkill == "Smite" then
+			smiteApi.execute(now)
+		elseif equippedSkill == "Ichimonji" then
+			ichimonji.execute(now)
+		elseif equippedSkill == "Stab" then
+			stab.execute(now)
+		end
+		-- 即時発動も既存キャンセル予約もされず硬直中なら、-10F 以内の先行入力として登録する
+		if inputState.getActiveLockEndTime(now, true) > now and queuedSkillAction == nil then
+			inputState.tryBufferPreInput({
+				kind = "Skill",
+				skillName = equippedSkill,
+				queuedAt = now,
+			}, now, true)
+		end
+	end
+end
+
+function inputState.handleMouseButton1Began()
+	local now = os.clock()
+	if burn.active ~= nil or isLocalGrabbed then
+		return
+	end
+	if isLocalBodySlamming or isLocalBlowing or smiteState.active or ichimonji.active or stab.active then
+		inputState.tryBufferPreInput({ kind = "Attack", queuedAt = now }, now)
+		return
+	end
+	-- 構え移行隙中（12F）は攻撃不可（残り10F以内なら先行入力へ登録）
+	if now < inputState.stanceSwitchUntil then
+		inputState.tryBufferPreInput({ kind = "Attack", queuedAt = now }, now)
+		return
+	end
+	-- ダウン中・起き上がり無敵中の左クリック：残り10F以内のみ先行入力として登録
+	if knockdown.active and now < localStunnedUntil then
+		inputState.tryBufferPreInput({ kind = "Attack", queuedAt = now }, now)
+		return
+	end
+	-- タックル走行中に左クリックするとドロップキックへ派生（後隙歩き中は先行入力チェックへ）
+	if activeTackle then
+		if activeTackle.phase == "Running" and isMeleeCameraMode() then
+			executeLocalDropKick(now)
+		else
+			inputState.tryBufferPreInput({ kind = "Attack", queuedAt = now }, now)
+		end
+		return
+	end
+	if isGunShieldCameraMode() then
+		if localPlayer:GetAttribute("IsLoggedIn") == true and not GuiService.MenuIsOpen then
+			isLeftMouseDown = true
+			if activeLunge and activeLunge.isDodge then
+				inputState.executeLocalRangedDashShot(now)
+			elseif inputState.getActiveLockEndTime(now) > now then
+				inputState.tryBufferPreInput({ kind = "Attack", queuedAt = now }, now)
 			else
-				if not queuedJumpSlash then
-					queuedLandingSlash3 = true
-					queuedLandingDodge = false
-				end
+				tryFireLocalShot(now)
 			end
+		end
+		return
+	end
+	if isMeleeCameraMode() and canExecuteLocalParry(now) then
+		executeLocalParry(now)
+		return
+	end
+
+	if not canUseCombatInput() then
+		if localPlayer:GetAttribute("IsLoggedIn") == true and not GuiService.MenuIsOpen and burn.active == nil and not isLocalGrabbed then
+			inputState.tryBufferPreInput({ kind = "Attack", queuedAt = now }, now)
+		end
+		return
+	end
+
+	if not isMeleeCameraMode() or burn.active ~= nil then
+		return
+	end
+	if now < inputState.stanceSwitchUntil then
+		inputState.tryBufferPreInput({ kind = "Attack", queuedAt = now }, now)
+		return
+	end
+	-- ドッジ（ダッシュ）中に攻撃ボタンを押すと方向別のダッシュ攻撃へ即座に派生する
+	if activeLunge and activeLunge.isDodge then
+		executeLocalDashAttack(activeLunge.dodgeDirKey or "Forward", now)
+		return
+	end
+	if now < localDodgeEndTime then
+		return
+	end
+	if activeJumpSlash then
+		return
+	end
+	-- 飛び回し蹴り等の怯み誘発技の後硬直中にブレイクショット条件を満たしている場合は、空中分岐より優先して即キャンセル発動する
+	if
+		localBreakShotCancelStartAt > 0
+		and now >= localBreakShotCancelStartAt
+		and now <= localBreakShotCancelUntil
+		and findBreakShotTarget() ~= nil
+	then
+		handleLocalAttackInput()
+		return
+	end
+	-- ジャンプ中（空中）の左クリック分岐：
+	-- ・上昇中：通常ジャンプ軌道のまま頂点から「ジャンプ斬り」を発動予約
+	-- ・下降中：着地直後に 3 連斬りの 3 発目（回転水平斬り）を発動予約
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+	if character and humanoid and rootPart and rootPart:IsA("BasePart") and isCharacterAirborne(humanoid) then
+		if now < localFinishCooldownUntil then
 			return
 		end
 		if isLocalSprinting then
 			stopLocalSprint(true)
 		end
-		handleLocalAttackInput()
+		local vy = rootPart.AssemblyLinearVelocity.Y
+		if vy > 0 then
+			queuedJumpSlash = true
+			queuedLandingSlash3 = false
+			queuedLandingDodge = false
+		else
+			if not queuedJumpSlash then
+				queuedLandingSlash3 = true
+				queuedLandingDodge = false
+			end
+		end
+		return
 	end
-end)
+	if isLocalSprinting then
+		stopLocalSprint(true)
+	end
+	handleLocalAttackInput()
+end
 
-UserInputService.JumpRequest:Connect(function()
+function inputState.handleMouseButton1Ended()
+	isLeftMouseDown = false
+end
+
+function inputState.handleJumpInput(triggerNormalJump: boolean)
 	local boostCfg = CombatConfig.JUMP_BOOST_SETTINGS
 	local now = os.clock()
 	local character: Model?
@@ -6717,6 +7576,13 @@ UserInputService.JumpRequest:Connect(function()
 	local heightMult: number
 
 	if not boostCfg.ENABLED then
+		if triggerNormalJump then
+			local ch = localPlayer.Character
+			local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health > 0 then
+				hum.Jump = true
+			end
+		end
 		return
 	end
 	if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen then
@@ -6725,8 +7591,7 @@ UserInputService.JumpRequest:Connect(function()
 	if activeTackle ~= nil or isLocalBodySlamming or isLocalGrabbed or activeJumpSlash ~= nil then
 		return
 	end
-	if knockdown.active and now < localStunnedUntil and (knockdown.phase == "Down" or knockdown.phase == "Getup") then
-		knockdown.bufferAction("Jump", nil)
+	if now < inputState.stanceSwitchUntil then
 		return
 	end
 	if now < localStunnedUntil or now < localGuardStunnedUntil then
@@ -6773,6 +7638,7 @@ UserInputService.JumpRequest:Connect(function()
 		end
 
 		humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+		inputState.clearStaleActionAttributes(character, true, false)
 		combatActionEvent:FireServer("DodgeJump")
 		humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
 		startLocalJumpBoost(character, humanoid, rootPart, dodgeDir, boostCfg.DODGE_HORIZONTAL_SPEED, now)
@@ -6789,26 +7655,168 @@ UserInputService.JumpRequest:Connect(function()
 		end
 		startLocalJumpBoost(character, humanoid, rootPart, launchDir, boostCfg.SPRINT_HORIZONTAL_SPEED, now)
 	end
+
+	if canUseCombatInput() then
+		inputState.clearStaleActionAttributes(character, false, false)
+	end
+
+	if triggerNormalJump then
+		humanoid.Jump = true
+	end
+end
+
+shared.CombatTouchActions = {
+	ActionBegan = function()
+		inputState.isTouchLeftDown = true
+		inputState.handleMouseButton1Began()
+	end,
+	ActionEnded = function()
+		inputState.isTouchLeftDown = false
+		inputState.handleMouseButton1Ended()
+	end,
+	AssistBegan = function()
+		inputState.isTouchRightDown = true
+		local camCtrl = (shared :: any).CameraController
+		if typeof(camCtrl) == "table" and typeof(camCtrl.SetTouchAiming) == "function" then
+			(camCtrl.SetTouchAiming :: (boolean) -> ())(true)
+		end
+		inputState.handleMouseButton2Began()
+	end,
+	AssistEnded = function()
+		inputState.isTouchRightDown = false
+		local camCtrl = (shared :: any).CameraController
+		if typeof(camCtrl) == "table" and typeof(camCtrl.SetTouchAiming) == "function" then
+			(camCtrl.SetTouchAiming :: (boolean) -> ())(false)
+		end
+		inputState.handleMouseButton2Ended()
+	end,
+	SkillPress = function(slot: "E" | "R")
+		local slotAttr: "EquippedSkillE" | "EquippedSkillR" = if slot == "E" then "EquippedSkillE" else "EquippedSkillR"
+		inputState.handleSkillInputBegan(slotAttr)
+	end,
+	DodgeBegan = function()
+		inputState.isTouchDodgeDown = true
+		inputState.handleDodgeInputBegan()
+	end,
+	DodgeEnded = function()
+		inputState.isTouchDodgeDown = false
+		inputState.handleDodgeInputEnded()
+	end,
+	JumpPress = function()
+		inputState.handleJumpInput(true)
+	end,
+}
+
+UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
+	if gameProcessed then
+		return
+	end
+
+	-- 右クリック長押し状態は被弾硬直中でもサーバーへ伝えておき、硬直解除フレームで遅延なくガード復帰できるようにする
+	-- ※ 射撃 (range) / 狙撃 (sniper) カメラモード時は CameraController 側の狙撃ズーム専用とし、盾ガード・蹴りは無効化する
+	if input.UserInputType == Enum.UserInputType.MouseButton2 then
+		inputState.handleMouseButton2Began()
+		return
+	end
+
+	if isDodgeKeyCode(input.KeyCode) then
+		inputState.handleDodgeInputBegan()
+		return
+	end
+
+	-- WASD 20F以内の「離す→押す」でダッシュ＆押し続けでスプリント移行
+	if inputState.isMovementKeyCode(input.KeyCode) then
+		if localPlayer:GetAttribute("IsLoggedIn") ~= true or GuiService.MenuIsOpen or UserInputService:GetFocusedTextBox() then
+			return
+		end
+		if isSniperCameraMode() then
+			return
+		end
+		local now = os.clock()
+		local lastReleased = inputState.wasdLastReleasedAt[input.KeyCode]
+		local doubleTapWindowSec = CombatConfig.INPUT_SETTINGS.WASD_DOUBLE_TAP_WINDOW_FRAMES / FRAME_RATE
+		if lastReleased and (now - lastReleased) <= doubleTapWindowSec then
+			inputState.wasdLastReleasedAt[input.KeyCode] = nil
+			local function makeDoubleTapEntry(): PreInputAction
+				local entry: PreInputAction = {
+					kind = "Dodge",
+					fromDoubleTap = true,
+					doubleTapKey = input.KeyCode,
+					queuedAt = now,
+				}
+				local character = localPlayer.Character
+				if character then
+					local dirXZ, dirKey = computeDodgeDirectionAndKey(character)
+					entry.dodgeDirXZ = dirXZ
+					entry.dodgeDirKey = dirKey
+				end
+				return entry
+			end
+
+			if knockdown.active and now < localStunnedUntil then
+				inputState.tryBufferPreInput(makeDoubleTapEntry(), now, true)
+				return
+			end
+			if activeTackle ~= nil or isLocalBodySlamming or isLocalBlowing or smiteState.active or ichimonji.active or stab.active or burn.active ~= nil or isLocalGrabbed then
+				inputState.tryBufferPreInput(makeDoubleTapEntry(), now, true)
+				return
+			end
+			if canUseCombatInput() or canCancelSlashIntoDodge(now) or now < inputState.stanceSwitchUntil then
+				local character = localPlayer.Character
+				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+				local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+				if character and humanoid and rootPart and rootPart:IsA("BasePart") and isCharacterAirborne(humanoid) then
+					if activeJumpSlash or queuedJumpSlash or isLocalSprinting then
+						return
+					end
+					if rootPart.AssemblyLinearVelocity.Y > 0 then
+						return
+					end
+					inputState.activeDoubleTapSprintKey = input.KeyCode
+					queuedLandingDodge = true
+					queuedLandingSlash3 = false
+					return
+				end
+				inputState.activeDoubleTapSprintKey = input.KeyCode
+				executeLocalDodge()
+			else
+				inputState.tryBufferPreInput(makeDoubleTapEntry(), now, true)
+			end
+		end
+		return
+	end
+
+	if input.KeyCode == Enum.KeyCode.E or input.KeyCode == Enum.KeyCode.R then
+		local slotAttr: "EquippedSkillE" | "EquippedSkillR" = if input.KeyCode == Enum.KeyCode.E then "EquippedSkillE" else "EquippedSkillR"
+		inputState.handleSkillInputBegan(slotAttr)
+		return
+	end
+
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		inputState.handleMouseButton1Began()
+		return
+	end
+end)
+
+UserInputService.JumpRequest:Connect(function()
+	inputState.handleJumpInput(false)
 end)
 
 UserInputService.InputEnded:Connect(function(input: InputObject)
 	if isDodgeKeyCode(input.KeyCode) then
-		if isLocalSprinting and not isDodgeKeyDown() then
-			stopLocalSprint(true)
+		inputState.handleDodgeInputEnded()
+	elseif inputState.isMovementKeyCode(input.KeyCode) then
+		inputState.wasdLastReleasedAt[input.KeyCode] = os.clock()
+		if inputState.activeDoubleTapSprintKey ~= nil and not isAnyMovementKeyDown() then
+			inputState.activeDoubleTapSprintKey = nil
+			if isLocalSprinting and not isDodgeKeyDown() then
+				stopLocalSprint(true)
+			end
 		end
 	elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
-		isLeftMouseDown = false
+		inputState.handleMouseButton1Ended()
 	elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
-		local wasDown = isRightMouseDown
-		isRightMouseDown = false
-		if queuedNextAttack == "Kick" or queuedNextAttack == "MmaKick" or queuedNextAttack == "SpinKick" then
-			queuedNextAttack = nil
-		end
-		if isLocalGuarding then
-			setLocalGuardState(false)
-		elseif wasDown then
-			combatActionEvent:FireServer("GuardEnd")
-		end
+		inputState.handleMouseButton2Ended()
 	end
 end)
 
@@ -6836,6 +7844,7 @@ localPlayer:GetAttributeChangedSignal("CameraMode"):Connect(function()
 		end
 	else
 		isLeftMouseDown = false
+		inputState.rangedDashToken += 1
 		queuedSkillAction = nil
 		if isLocalGunShieldStance then
 			setLocalGunShieldStance(false)
@@ -6848,6 +7857,10 @@ end)
 GuiService.MenuOpened:Connect(function()
 	isLeftMouseDown = false
 	isRightMouseDown = false
+	inputState.isTouchLeftDown = false
+	inputState.isTouchRightDown = false
+	inputState.isTouchDodgeDown = false
+	inputState.rangedDashToken += 1
 	queuedSkillAction = nil
 	queuedNextAttack = nil
 	queuedBreakShotTarget = nil
@@ -6986,7 +7999,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			local targetChar = arg1.Character
 			local blowHitCfg = CombatConfig.getHitboxConfig(CombatConfig.BLOW_SKILL.HIT_KEY)
 			task.delay(math.max(0, blowHitCfg.ACTIVE_START - 8) / FRAME_RATE, function()
-				if targetChar.Parent then
+				if targetChar and targetChar.Parent then
 					playCombatSound("SwordSwing", targetChar, -0.14)
 				end
 			end)
@@ -7005,7 +8018,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		if typeof(arg1) == "Instance" and arg1:IsA("Player") and arg1.Character then
 			local targetChar = arg1.Character
 			task.delay(CombatConfig.SMITE_SKILL.TAKEOFF_FRAME / FRAME_RATE, function()
-				if targetChar.Parent then
+				if targetChar and targetChar.Parent then
 					playCombatSound("SwordSwing", targetChar, 0.08)
 				end
 			end)
@@ -7036,7 +8049,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			local ichiHitCfg = CombatConfig.getHitboxConfig(CombatConfig.ICHIMONJI_SKILL.HIT_KEY)
 			ichimonji.scheduleFlame(targetChar, false, nil)
 			task.delay(math.max(0, ichiHitCfg.ACTIVE_START - 8) / FRAME_RATE, function()
-				if targetChar.Parent and targetChar:GetAttribute("IsStunned") ~= true then
+				if targetChar and targetChar.Parent and targetChar:GetAttribute("IsStunned") ~= true then
 					playCombatSound("SwordSwing", targetChar, -0.10)
 				end
 			end)
@@ -7558,6 +8571,7 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 		local now = os.clock()
 		localHitReactToken += 1
 		localSlashSkillToken += 1
+		inputState.rangedDashToken += 1
 		local myHitReactToken = localHitReactToken
 		localStunnedUntil = now + stunDuration
 		knockdown.clear(false)
@@ -7616,6 +8630,25 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 
 		local character = localPlayer.Character
 		if character then
+			local hrp = character:FindFirstChild("HumanoidRootPart")
+			if hrp and hrp:IsA("BasePart") then
+				for _, child in hrp:GetChildren() do
+					if
+						child:IsA("LinearVelocity")
+						and (
+							child.Name == "SlashLungeVelocity"
+							or child.Name == "JumpBoostVelocity"
+							or child.Name == "TackleMoveVelocity"
+							or child.Name == "StabMoveVelocity"
+							or child.Name == "SmiteJumpVelocity"
+						)
+					then
+						child:Destroy()
+					end
+				end
+				local curVel = hrp.AssemblyLinearVelocity
+				hrp.AssemblyLinearVelocity = Vector3.new(0, curVel.Y, 0)
+			end
 			activeTrails[character] = nil
 			local swordModel = character:FindFirstChild("EquippedMedievalSword")
 			local trail = swordModel and swordModel:FindFirstChild("SlashTrail", true)
@@ -7673,6 +8706,18 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 
 			if reactionKey == "Stagger" then
 				applyLocalStaggerWalk(pushDir)
+			elseif reactionKey == "Nokezori" and pushSpeed > 0 and pushDuration > 0 then
+				local nokeDelaySec = 10 / FRAME_RATE
+				task.delay(nokeDelaySec, function()
+					if localHitReactToken == myHitReactToken then
+						applyLocalPushback(pushDir, pushSpeed, pushDuration, arcHeight, isSlam)
+						task.delay(pushDuration, function()
+							if localHitReactToken == myHitReactToken then
+								applyLocalPushback(pushDir, 10, 12 / FRAME_RATE, 0, false)
+							end
+						end)
+					end
+				end)
 			elseif (pushSpeed > 0 and pushDuration > 0) or (arcHeight > 0 and pushDuration > 0) or isSlam then
 				local landCb = if (isBlowback and not isSlam and pushDuration > 0)
 					then function()
@@ -7680,13 +8725,6 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 					end
 					else nil
 				applyLocalPushback(pushDir, pushSpeed, pushDuration, arcHeight, isSlam, landCb)
-				if reactionKey == "Nokezori" then
-					task.delay(pushDuration, function()
-						if localHitReactToken == myHitReactToken then
-							applyLocalPushback(pushDir, 10, 12 / FRAME_RATE, 0, false)
-						end
-					end)
-				end
 			elseif isBlowback and not isSlam then
 				knockdown.onLanded(myKdToken)
 			end
@@ -7757,6 +8795,30 @@ combatActionEvent.OnClientEvent:Connect(function(action: unknown, arg1: unknown,
 			then (now + guardStun + CombatConfig.GUARD_SETTINGS.JUST_GUARD_FORCE_SLASH_WINDOW / FRAME_RATE)
 			else 0
 		applyLocalPushback(pushDir, pushSpeed, pushDuration)
+	elseif action == "RangedDashCharge" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
+			return
+		end
+		local otherChar = arg1.Character
+		if otherChar then
+			local windupSec = CombatConfig.RANGED_DASH_ATTACK.WINDUP_FRAMES / FRAME_RATE
+			inputState.spawnRangedDashChargeVfx(otherChar, windupSec)
+		end
+	elseif action == "RangedDashFire" then
+		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
+			return
+		end
+		local otherChar = arg1.Character
+		local muzzlePos = if typeof(arg2) == "Vector3" then arg2 else nil
+		local unitDir = if typeof(arg3) == "Vector3" and arg3.Magnitude > 1e-4 then arg3.Unit else nil
+		if muzzlePos and unitDir then
+			inputState.spawnRangedDashBlastVfx(otherChar, muzzlePos, unitDir)
+			if otherChar then
+				playCombatSound("GunShot", otherChar, -0.15)
+			else
+				playWorldCombatSound("GunShot", muzzlePos)
+			end
+		end
 	elseif action == "BulletFired" then
 		-- 他プレイヤーの銃弾発射演出（実体弾・マズルフラッシュ・射撃音）
 		if typeof(arg1) ~= "Instance" or not arg1:IsA("Player") then
@@ -7898,24 +8960,27 @@ end
 RunService.Stepped:Connect(function(_, dt: number)
 	local now = os.clock()
 
-	-- 硬直・ガード硬直終了時の移動速度・ガード復帰処理＆ダウン先行予約の最短 0F 発動
+	-- 硬直・ガード硬直・構え移行隙終了時の移動速度復帰＆先行入力（-10F〜0F）の最短 0F 発動
+	if inputState.stanceSwitchUntil > 0 and now >= inputState.stanceSwitchUntil then
+		inputState.clearStanceSwitchLock(true)
+	end
 	if localStunnedUntil > 0 and now >= localStunnedUntil then
 		localStunnedUntil = 0
 		isLocalRecoilStunned = false
 		localSlashDodgeCancelStartAt = 0
 		localSlashDodgeCancelUntil = 0
-		local buffered = knockdown.bufferedAction
+		local hasBuffered = (preInputBuffer ~= nil)
 		local wasKnockdown = knockdown.active
 		if wasKnockdown then
-			knockdown.clear(buffered ~= nil)
+			knockdown.clear(hasBuffered)
 		end
 		local character = localPlayer.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		if humanoid and humanoid.Health > 0 and not activeLunge and burn.active == nil then
 			humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
 		end
-		if wasKnockdown and buffered and burn.active == nil and not isLocalGrabbed and humanoid and humanoid.Health > 0 then
-			-- 起き上がり残余モーションを即停止し、ダウン中最終入力を 0F 隙間で即実行する
+		if wasKnockdown and hasBuffered and burn.active == nil and not isLocalGrabbed and humanoid and humanoid.Health > 0 then
+			-- 起き上がり残余モーションを即停止し、先行入力を 0F 隙間で即実行する
 			if localBundle and localBundle.character == character then
 				for _, oldTrack in localBundle.hitReactTracks do
 					if oldTrack.IsPlaying then
@@ -7924,42 +8989,6 @@ RunService.Stepped:Connect(function(_, dt: number)
 				end
 				if localBundle.bodySlamVictimTrack and localBundle.bodySlamVictimTrack.IsPlaying then
 					localBundle.bodySlamVictimTrack:Stop(2 / FRAME_RATE)
-				end
-			end
-			local kind = buffered.kind
-			if kind == "Dodge" then
-				executeLocalDodge(false, buffered.dodgeDirXZ, buffered.dodgeDirKey)
-			elseif kind == "Attack" then
-				if isGunShieldCameraMode() then
-					isLeftMouseDown = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
-					tryFireLocalShot(now)
-				elseif isMeleeCameraMode() then
-					handleLocalAttackInput()
-				end
-			elseif kind == "Skill" and isMeleeCameraMode() then
-				local skillName = buffered.skillName
-				if skillName == "SlashSkill" then
-					executeLocalSlashSkill(now)
-				elseif skillName == "Tackle" then
-					executeLocalTackle(now)
-				elseif skillName == "BodySlam" then
-					executeLocalBodySlam(now)
-				elseif skillName == "Blow" then
-					executeLocalBlow(now)
-				elseif skillName == "Smite" then
-					smiteApi.execute(now)
-				elseif skillName == "Ichimonji" then
-					ichimonji.execute(now)
-				elseif skillName == "Stab" then
-					stab.execute(now)
-				end
-			elseif kind == "Jump" then
-				if not isCharacterAirborne(humanoid) then
-					humanoid.Jump = true
-				end
-			elseif kind == "Guard" then
-				if isRightClickHeld() and isMeleeCameraMode() and canUseCombatInput() then
-					setLocalGuardState(true)
 				end
 			end
 		end
@@ -7973,6 +9002,33 @@ RunService.Stepped:Connect(function(_, dt: number)
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		if humanoid and humanoid.Health > 0 and not activeLunge and now >= localStunnedUntil then
 			humanoid.WalkSpeed = getDesiredLocalWalkSpeed()
+		end
+	end
+	-- 構えチェンジ専用の先行入力を、他の先行入力と分離して全硬直解除の瞬間（0F）に消費する
+	if
+		inputState.pendingStanceSwitchMode ~= nil
+		and burn.active == nil
+		and not isLocalGrabbed
+		and activeJumpSlash == nil
+		and not isLocalBodySlamming
+		and not isLocalBlowing
+		and not smiteState.active
+		and not ichimonji.active
+		and not stab.active
+		and canUseCombatInput()
+		and inputState.getActiveLockEndTime(now, true) <= now
+	then
+		local targetMode = inputState.pendingStanceSwitchMode :: ("melee" | "range")
+		inputState.pendingStanceSwitchMode = nil
+		inputState.executeLocalStanceSwitch(targetMode, now)
+	end
+	-- いずれかの硬直が切れた瞬間（0F）に先行入力バッファがあれば消費する（スキル／ダッシュは構え移行隙も即発動可）
+	if preInputBuffer and burn.active == nil and not isLocalGrabbed and activeJumpSlash == nil then
+		local excludeStance = (preInputBuffer.kind == "Skill" or preInputBuffer.kind == "Dodge")
+		if inputState.getActiveLockEndTime(now, excludeStance) <= now then
+			local bufferedAction = preInputBuffer
+			preInputBuffer = nil
+			inputState.executePreInputAction(bufferedAction, now)
 		end
 	end
 	-- いずれかの硬直が解除された時点で右クリックが継続入力中なら即座にガードへ移行する
@@ -8335,7 +9391,7 @@ RunService.Stepped:Connect(function(_, dt: number)
 			or isLocalGuarding
 			or isSniperCameraMode()
 			or activeLunge ~= nil
-			or not isDodgeKeyDown()
+			or not isDodgeOrDoubleTapKeyDown()
 			or StaminaManager.IsBurnout()
 			or not StaminaManager.CanConsume(staminaCfg.SPRINT_STAMINA_COST)
 		then

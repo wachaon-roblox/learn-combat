@@ -89,18 +89,22 @@ local currentRenderer: StaminaRenderer
 --------------------------------------------------------------------------------
 TextSymbolRenderer.__index = TextSymbolRenderer
 
-function TextSymbolRenderer.new(parentFrame: Frame, config: typeof(CONFIG.Renderer), maxStamina: number)
-	local self = setmetatable({}, TextSymbolRenderer)
+function TextSymbolRenderer.new(parentFrame: Frame, config: typeof(CONFIG.Renderer), maxStamina: number): StaminaRenderer
+	local self: any = setmetatable({}, TextSymbolRenderer)
 	self.config = config
 	self.maxStamina = maxStamina
 
-	local label = parentFrame:FindFirstChild("StaminaPipes") :: TextLabel?
-	if not label then
-		label = Instance.new("TextLabel")
-		label.Name = "StaminaPipes"
-		label.Size = UDim2.new(1, 0, 1, 0)
-		label.BackgroundTransparency = 1
-		label.Parent = parentFrame
+	local existing = parentFrame:FindFirstChild("StaminaPipes")
+	local label: TextLabel
+	if existing and existing:IsA("TextLabel") then
+		label = existing
+	else
+		local created = Instance.new("TextLabel")
+		created.Name = "StaminaPipes"
+		created.Size = UDim2.new(1, 0, 1, 0)
+		created.BackgroundTransparency = 1
+		created.Parent = parentFrame
+		label = created
 	end
 
 	label.RichText = true
@@ -160,7 +164,7 @@ end
 --------------------------------------------------------------------------------
 
 local function getOrCreateScreenGui(): ScreenGui
-	local foundGuis = {}
+	local foundGuis: { ScreenGui } = {}
 	for _, child in ipairs(PlayerGui:GetChildren()) do
 		if child.Name == "StaminaBarGui" and child:IsA("ScreenGui") then
 			table.insert(foundGuis, child)
